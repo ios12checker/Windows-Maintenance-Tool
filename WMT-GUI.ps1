@@ -18,6 +18,9 @@ param(
 # 1. SETUP
 # ==========================================
 $AppVersion = "6.12"
+# The WinGet package that installs this EXE. It is used only to recognize
+# WMT's own update row, not as the primary update path.
+$script:WmtWingetPackageId = "Chaython.WindowsMaintenanceTool"
 $ErrorActionPreference = "SilentlyContinue"
 # Theme/DWM diagnostics are opt-in: launch WMT with -Debug to write HRESULTs.
 $script:WmtThemeDebug = [bool]$Debug
@@ -55,6 +58,53 @@ finally {
 return $null
 }
 
+function Get-WmtResolvedPath {
+# WinGet exposes portable packages through a symlink in its Links directory.
+# A process started from that link reports the link path, not the package
+# EXE. Resolve symbolic links (and chains of links) so self-update cleanup and
+# detection operate on the file WinGet actually replaces. Hard links have no
+# canonical target and are returned unchanged.
+param([string]$Path)
+if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
+$current = $Path
+try {
+    for ($depth = 0; $depth -lt 8; $depth++) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if ($item.LinkType -ne 'SymbolicLink' -or -not $item.Target) { break }
+        $target = [string](@($item.Target)[0])
+        if ([string]::IsNullOrWhiteSpace($target)) { break }
+        if (-not [System.IO.Path]::IsPathRooted($target)) {
+            $target = Join-Path (Split-Path -Parent $current) $target
+        }
+        $current = [System.IO.Path]::GetFullPath($target)
+    }
+}
+catch {}
+return $current
+}
+
+function Remove-WmtSelfUpdateExeBackup {
+# WinGet cannot replace a running portable EXE. Before a self-upgrade, WMT
+# moves its running image to <exe>.bak so WinGet can install the new EXE at
+# the original path. The old image stays in use until this process exits, so
+# the next launch removes the leftover backup. Never delete the image this
+# process is actually running from.
+param(
+    [string]$ProcessPath,
+    [bool]$IsCompiledExe
+)
+if (-not $IsCompiledExe -or [string]::IsNullOrWhiteSpace($ProcessPath)) { return }
+try {
+    if ($ProcessPath.EndsWith('.bak', [System.StringComparison]::OrdinalIgnoreCase)) { return }
+    $backupPath = "$ProcessPath.bak"
+    if ((Test-Path -LiteralPath $backupPath -PathType Leaf) -and
+        (Test-Path -LiteralPath $ProcessPath -PathType Leaf)) {
+        Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
+    }
+}
+catch {}
+}
+
 $script:WmtScriptPath = if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
 $PSCommandPath
 }
@@ -71,6 +121,10 @@ if (-not [string]::IsNullOrWhiteSpace($script:WmtProcessPath)) {
 $hostExe = Split-Path -Leaf $script:WmtProcessPath
 $script:WmtIsCompiledExe = @("powershell.exe", "pwsh.exe", "powershell_ise.exe") -notcontains $hostExe
 }
+# Resolve the WinGet Links symlink so the next-launch cleanup and the
+# self-update worker both see the package EXE rather than the link.
+$script:WmtSelfUpdateExePath = Get-WmtResolvedPath -Path $script:WmtProcessPath
+Remove-WmtSelfUpdateExeBackup -ProcessPath $script:WmtSelfUpdateExePath -IsCompiledExe $script:WmtIsCompiledExe
 
 $script:WmtLaunchPath = if ($script:WmtIsCompiledExe) {
 $script:WmtProcessPath
@@ -49154,6 +49208,9 @@ $jobArgs = @{
     LegendaryExePath           = Get-WmtLegendaryExePath
     GogdlExePath               = Get-WmtGogdlExePath
     GogdlAuthConfigPath        = Get-WmtGogdlAuthConfigPath
+    WmtProcessPath             = [string]$script:WmtSelfUpdateExePath
+    WmtIsCompiledExe           = [bool]$script:WmtIsCompiledExe
+    WmtWingetPackageId         = [string]$script:WmtWingetPackageId
 }
 
 # 2. Start the background worker on the shared in-process runspace pool.
@@ -49219,6 +49276,9 @@ $wingetWorkerScript = {
     $legendaryExePath = [string]$ArgsDict.LegendaryExePath
     $gogdlExePath = [string]$ArgsDict.GogdlExePath
     $gogdlAuthConfigPath = [string]$ArgsDict.GogdlAuthConfigPath
+    $wmtProcessPath = [string]$ArgsDict.WmtProcessPath
+    $wmtIsCompiledExe = [bool]$ArgsDict.WmtIsCompiledExe
+    $wmtWingetPackageId = [string]$ArgsDict.WmtWingetPackageId
 
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
@@ -49280,6 +49340,81 @@ $wingetWorkerScript = {
         if ([string]::IsNullOrWhiteSpace($safeAction)) { $safeAction = "action" }
         $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss-fff")
         return (Join-Path $root "$stamp-$safeAction-$safeId")
+    }
+
+    # WinGet's portable installer deletes the target EXE before installing the
+    # new one, so a running WMT cannot be upgraded in place. When this row is
+    # WMT's own package and the running image is the installed package EXE,
+    # move it aside first. WinGet then installs the new EXE at the original
+    # path while this process keeps running from the .bak image. The next
+    # launch removes the leftover .bak.
+    function Get-WmtSelfUpdateExePath {
+        param(
+            [string]$PackageId,
+            [string]$ProcessPath,
+            [bool]$IsCompiledExe
+        )
+        if (-not $IsCompiledExe -or
+            [string]::IsNullOrWhiteSpace($PackageId) -or
+            [string]::IsNullOrWhiteSpace($ProcessPath)) {
+            return ""
+        }
+        try {
+            $fullPath = [System.IO.Path]::GetFullPath($ProcessPath)
+            if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { return "" }
+            # Never treat the backup image as the WinGet package EXE.
+            if ($fullPath.EndsWith('.bak', [System.StringComparison]::OrdinalIgnoreCase)) { return "" }
+            $directoryName = Split-Path -Leaf (Split-Path -Parent $fullPath)
+            # WinGet stores portable packages in a directory named
+            # <package-id>_<source>. Do not rename a manual/dev copy.
+            if (-not ($directoryName.Equals($PackageId, [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $directoryName.StartsWith($PackageId + '_', [System.StringComparison]::OrdinalIgnoreCase))) {
+                return ""
+            }
+            return $fullPath
+        }
+        catch { return "" }
+    }
+
+    function Move-WmtSelfUpdateExeAside {
+        param([string]$ExePath)
+        if ([string]::IsNullOrWhiteSpace($ExePath)) { return "" }
+        $backupPath = "$ExePath.bak"
+        try {
+            if (Test-Path -LiteralPath $backupPath -PathType Leaf) {
+                if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+                    # A previous attempt already moved the image aside. WinGet
+                    # can install at the free original path; the caller's
+                    # finally block restores it if the upgrade fails.
+                    return $backupPath
+                }
+                Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
+            }
+            [System.IO.File]::Move($ExePath, $backupPath)
+            return $backupPath
+        }
+        catch {
+            Write-Output "LOG:[Update] Could not move the running WMT EXE aside for the WinGet self-upgrade: $($_.Exception.Message)"
+            return ""
+        }
+    }
+
+    function Restore-WmtSelfUpdateExe {
+        param([string]$ExePath)
+        if ([string]::IsNullOrWhiteSpace($ExePath)) { return }
+        $backupPath = "$ExePath.bak"
+        try {
+            if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) { return }
+            if (Test-Path -LiteralPath $ExePath -PathType Leaf) {
+                Write-Output "LOG:[Update] WinGet installed the new WMT EXE. The previous EXE remains at $backupPath and will be removed on the next launch."
+                return
+            }
+            [System.IO.File]::Move($backupPath, $ExePath)
+            Write-Output "LOG:[Update] The WinGet self-upgrade did not replace the WMT EXE; the running EXE was restored."
+        }
+        catch {
+            Write-Output "LOG:[Update] Could not restore the WMT EXE from its .bak image: $($_.Exception.Message)"
+        }
     }
 
     # Current pnpm stores each global install in an isolated group. Neither
@@ -52382,6 +52517,8 @@ exit /b %WMT_EXIT%
         $id = ""
         $name = ""
         $src = ""
+        $selfUpdateExePath = ""
+        $selfUpdateBackupPath = ""
         try {
             # Resolve the global action index before reading any package
             # properties. A property getter failure must still report the
@@ -53000,6 +53137,29 @@ exit /b %WMT_EXIT%
 
             if ($wingetArgs) { $wingetAttemptStartedAt = Get-Date }
 
+            # A WinGet portable upgrade deletes the target EXE before installing
+            # the new one. If this row is WMT's own package and the running image
+            # is the installed package EXE, move it aside so the upgrade can
+            # proceed without exiting WMT or interrupting the rest of the batch.
+            if ($srcKey -eq "winget" -and $act -eq "Update" -and
+                -not $isCustomUpdateCommand -and
+                [string]::IsNullOrWhiteSpace([string]$tmpl) -and
+                [string]::Equals($id, $wmtWingetPackageId, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $selfUpdateExePath = Get-WmtSelfUpdateExePath `
+                    -PackageId $wmtWingetPackageId `
+                    -ProcessPath $wmtProcessPath `
+                    -IsCompiledExe $wmtIsCompiledExe
+                if (-not [string]::IsNullOrWhiteSpace($selfUpdateExePath)) {
+                    $selfUpdateBackupPath = Move-WmtSelfUpdateExeAside -ExePath $selfUpdateExePath
+                    if (-not [string]::IsNullOrWhiteSpace($selfUpdateBackupPath)) {
+                        Write-Output "LOG:[Update] WMT is updating its own WinGet package. The running EXE was moved aside to: $selfUpdateBackupPath"
+                    }
+                    else {
+                        Write-Output "LOG:[Update] WMT could not move its running EXE aside; the WinGet self-upgrade may fail because Windows locks the running image."
+                    }
+                }
+            }
+
             if ($useVisibleWindow) {
                 $windowTag = switch -Regex ($src) {
                     "^(winget)$" { "Winget"; break }
@@ -53371,6 +53531,14 @@ exit /b %WMT_EXIT%
             $failedItemName = if ([string]::IsNullOrWhiteSpace($name)) { "item $index" } else { $name }
             Write-Output "LOG:[$act][$index/$total] FAILED: $failedItemName ($itemError)"
             Write-Output "RESULT:${index}:FAILED:$failedItemName"
+        }
+        finally {
+            # If WinGet did not install the new EXE, put the running image back
+            # so the original launch path keeps working. A successful install
+            # leaves the .bak for the next launch to remove.
+            if (-not [string]::IsNullOrWhiteSpace($selfUpdateBackupPath)) {
+                Restore-WmtSelfUpdateExe -ExePath $selfUpdateExePath
+            }
         }
     }
 }

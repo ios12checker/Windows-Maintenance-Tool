@@ -1553,6 +1553,150 @@ jobs:
               try { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
           }
 
+      - name: Test WinGet self-update EXE handoff
+        shell: powershell
+        run: |
+          # WinGet's portable installer deletes the target EXE before installing
+          # the new one. WMT must move its own running image aside, let WinGet
+          # install at the original path, and clean up the .bak on the next run.
+          $ErrorActionPreference = 'Stop'
+          $repoRoot = (Get-Location).Path
+          $sourcePath = Join-Path $repoRoot 'WMT-GUI.ps1'
+          $source = [System.IO.File]::ReadAllText($sourcePath)
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors -and $parseErrors.Count -gt 0) {
+              throw ('Parse failed: ' + (($parseErrors | ForEach-Object { $_.Message }) -join '; '))
+          }
+
+          function Assert-True([bool]$Condition, [string]$Message) {
+              if (-not $Condition) { throw $Message }
+          }
+
+          function Get-WmtFunctionSource([string]$Name) {
+              $functionAst = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq $Name
+                  }, $true)
+              if (-not $functionAst) { throw "Missing function $Name" }
+              return $functionAst.Extent.Text
+          }
+
+          Invoke-Expression (Get-WmtFunctionSource 'Get-WmtResolvedPath')
+          Invoke-Expression (Get-WmtFunctionSource 'Remove-WmtSelfUpdateExeBackup')
+
+          # The worker is a scriptblock assigned to $wingetWorkerScript. Load
+          # only its self-update helpers so the fixture can exercise their file
+          # operations without running a provider batch.
+          $workerAssignment = $ast.FindAll({
+                  param($node)
+                  $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $node.Left.Extent.Text -eq '$wingetWorkerScript'
+              }, $true) | Select-Object -First 1
+          if (-not $workerAssignment) { throw 'Missing $wingetWorkerScript assignment.' }
+          $workerText = $workerAssignment.Right.Extent.Text
+          $workerTokens = $null
+          $workerErrors = $null
+          $workerAst = [System.Management.Automation.Language.Parser]::ParseInput($workerText, [ref]$workerTokens, [ref]$workerErrors)
+          if ($workerErrors -and $workerErrors.Count -gt 0) {
+              throw ('Worker parse failed: ' + (($workerErrors | ForEach-Object { $_.Message }) -join '; '))
+          }
+          foreach ($name in @('Get-WmtSelfUpdateExePath', 'Move-WmtSelfUpdateExeAside', 'Restore-WmtSelfUpdateExe')) {
+              $functionAst = $workerAst.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq $name
+                  }, $true)
+              if (-not $functionAst) { throw "Missing worker function $name" }
+              Invoke-Expression $functionAst.Extent.Text
+          }
+
+          Assert-True ($source -match 'Get-WmtResolvedPath -Path \$script:WmtProcessPath') 'The WinGet Links symlink is not resolved before self-update handling.'
+          Assert-True ($source -match 'Remove-WmtSelfUpdateExeBackup -ProcessPath \$script:WmtSelfUpdateExePath') 'The next-launch .bak cleanup is not wired into startup.'
+          Assert-True ($workerText -match '-not \$isCustomUpdateCommand') 'A custom WMT update command can trigger the EXE rename.'
+          Assert-True ($workerText -match '\[string\]::Equals\(\$id, \$wmtWingetPackageId') 'The self-update handoff is not limited to the WMT package id.'
+          Assert-True ($workerText -match 'Move-WmtSelfUpdateExeAside -ExePath \$selfUpdateExePath') 'The WinGet worker does not move the running WMT EXE aside.'
+          Assert-True ($workerText -match 'Restore-WmtSelfUpdateExe -ExePath \$selfUpdateExePath') 'The WinGet worker does not restore the EXE after a failed self-upgrade.'
+
+          $fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-self-update-' + [Guid]::NewGuid().ToString('N'))
+          $packageDir = Join-Path $fixtureRoot 'Chaython.WindowsMaintenanceTool_Microsoft.Winget.Source_fixture'
+          $devDir = Join-Path $fixtureRoot 'dist'
+          [void][System.IO.Directory]::CreateDirectory($packageDir)
+          [void][System.IO.Directory]::CreateDirectory($devDir)
+          $exe = Join-Path $packageDir 'WindowsMaintenanceTool.exe'
+          $devExe = Join-Path $devDir 'WindowsMaintenanceTool.exe'
+          $bak = "$exe.bak"
+          try {
+              [System.IO.File]::WriteAllText($exe, 'old', [System.Text.UTF8Encoding]::new($false))
+              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Remove-WmtSelfUpdateExeBackup -ProcessPath $exe -IsCompiledExe $true
+              Assert-True (-not (Test-Path -LiteralPath $bak)) 'The startup cleanup did not delete the leftover .bak.'
+
+              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Remove-WmtSelfUpdateExeBackup -ProcessPath $exe -IsCompiledExe $false
+              Assert-True (Test-Path -LiteralPath $bak) 'The startup cleanup ran for a script host.'
+              Remove-Item -LiteralPath $bak -Force
+
+              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Remove-Item -LiteralPath $exe -Force
+              Remove-WmtSelfUpdateExeBackup -ProcessPath $exe -IsCompiledExe $true
+              Assert-True (Test-Path -LiteralPath $bak) 'The startup cleanup deleted the only remaining copy of the EXE.'
+
+              [System.IO.File]::WriteAllText($exe, 'old', [System.Text.UTF8Encoding]::new($false))
+              Assert-True ((Get-WmtResolvedPath -Path $exe) -eq $exe) 'A normal EXE path was changed by link resolution.'
+              $linksDir = Join-Path $fixtureRoot 'Links'
+              [void][System.IO.Directory]::CreateDirectory($linksDir)
+              $linkPath = Join-Path $linksDir 'wmt.exe'
+              $linkCreated = $false
+              try {
+                  New-Item -ItemType SymbolicLink -Path $linkPath -Target $exe -ErrorAction Stop | Out-Null
+                  $linkCreated = $true
+              }
+              catch {
+                  Write-Warning "Could not create a file symlink; skipping WinGet Links resolution assertions: $($_.Exception.Message)"
+              }
+              if ($linkCreated) {
+                  Assert-True ((Get-WmtResolvedPath -Path $linkPath) -eq $exe) 'The WinGet Links symlink was not resolved to the package EXE.'
+                  [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+                  Remove-WmtSelfUpdateExeBackup -ProcessPath (Get-WmtResolvedPath -Path $linkPath) -IsCompiledExe $true
+                  Assert-True (-not (Test-Path -LiteralPath $bak)) 'The startup cleanup did not remove the package .bak when launched through the WinGet link.'
+              }
+              [System.IO.File]::WriteAllText($devExe, 'old', [System.Text.UTF8Encoding]::new($false))
+              Assert-True ((Get-WmtSelfUpdateExePath -PackageId 'Chaython.WindowsMaintenanceTool' -ProcessPath $exe -IsCompiledExe $true) -eq $exe) 'The installed package EXE was not recognized.'
+              Assert-True ((Get-WmtSelfUpdateExePath -PackageId 'Chaython.WindowsMaintenanceTool' -ProcessPath $exe -IsCompiledExe $false) -eq '') 'A script host was treated as the package EXE.'
+              Assert-True ((Get-WmtSelfUpdateExePath -PackageId 'Chaython.WindowsMaintenanceTool' -ProcessPath $devExe -IsCompiledExe $true) -eq '') 'A dev copy was treated as the installed package EXE.'
+              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Assert-True ((Get-WmtSelfUpdateExePath -PackageId 'Chaython.WindowsMaintenanceTool' -ProcessPath $bak -IsCompiledExe $true) -eq '') 'The .bak image was treated as the installed package EXE.'
+              Remove-Item -LiteralPath $bak -Force
+
+              $moved = Move-WmtSelfUpdateExeAside -ExePath $exe
+              Assert-True ($moved -eq $bak) 'The self-update EXE was not moved to the expected .bak path.'
+              Assert-True (-not (Test-Path -LiteralPath $exe)) 'The original EXE still exists after moving it aside.'
+              Assert-True (Test-Path -LiteralPath $bak) 'The .bak image was not created.'
+              Restore-WmtSelfUpdateExe -ExePath $exe
+              Assert-True (Test-Path -LiteralPath $exe) 'The original EXE was not restored after a failed upgrade.'
+              Assert-True (-not (Test-Path -LiteralPath $bak)) 'The .bak image remained after restoring the original EXE.'
+
+              $moved = Move-WmtSelfUpdateExeAside -ExePath $exe
+              [System.IO.File]::WriteAllText($exe, 'new', [System.Text.UTF8Encoding]::new($false))
+              Restore-WmtSelfUpdateExe -ExePath $exe
+              Assert-True ([System.IO.File]::ReadAllText($exe) -eq 'new') 'The new EXE was overwritten after a successful upgrade.'
+              Assert-True ((Test-Path -LiteralPath $bak) -and [System.IO.File]::ReadAllText($bak) -eq 'old') 'The previous EXE was not retained as .bak.'
+
+              Remove-Item -LiteralPath $exe -Force
+              $moved = Move-WmtSelfUpdateExeAside -ExePath $exe
+              Assert-True ($moved -eq $bak) 'A leftover .bak was not reused for the self-upgrade.'
+              Restore-WmtSelfUpdateExe -ExePath $exe
+              Assert-True (Test-Path -LiteralPath $exe) 'A leftover .bak was not restored after a failed upgrade.'
+
+              Write-Host 'PASS: WinGet self-update EXE detection, Links resolution, move-aside, restore, and next-launch cleanup.'
+          }
+          finally {
+              try { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+          }
+
       - name: Test shared WPF controls
         shell: powershell -NoProfile -STA -ExecutionPolicy Bypass -File {0}
         run: |
