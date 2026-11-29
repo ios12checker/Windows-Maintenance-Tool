@@ -48660,8 +48660,30 @@ foreach ($item in @($Items)) {
         }
     }
     catch {}
-    Write-GuiLog "[$($script:WingetActiveAction)][$provider] FAILED: $itemName ($detail)"
-    try { & $script:SetWingetLastResultUi "FAILED" $itemName $actionIndex $script:WingetProgressTotal $detail } catch {}
+    $attemptedWithRunningApps = $false
+    $runningSummary = ""
+    try {
+        if ($item.PSObject.Properties["WmtAttemptedWithRunningApps"]) {
+            $attemptedWithRunningApps = [bool]$item.WmtAttemptedWithRunningApps
+        }
+        if ($item.PSObject.Properties["WmtRunningAppSummary"]) {
+            $runningSummary = ([string]$item.WmtRunningAppSummary).Trim()
+        }
+    }
+    catch {}
+    $itemDetail = $detail
+    if ($attemptedWithRunningApps) {
+        $attemptContext = if (-not [string]::IsNullOrWhiteSpace($runningSummary)) {
+            "Attempted while $($runningSummary) remained running."
+        }
+        else {
+            'Attempted with running applications.'
+        }
+        if ([string]::IsNullOrWhiteSpace($itemDetail)) { $itemDetail = $attemptContext }
+        elseif (-not $itemDetail.Contains($attemptContext)) { $itemDetail = "$itemDetail $attemptContext" }
+    }
+    Write-GuiLog "[$($script:WingetActiveAction)][$provider] FAILED: $itemName ($itemDetail)"
+    try { & $script:SetWingetLastResultUi "FAILED" $itemName $actionIndex $script:WingetProgressTotal $itemDetail -Attempted:$attemptedWithRunningApps } catch {}
 }
 
 try { & $script:RefreshWingetProgressUi } catch {}
@@ -48707,7 +48729,7 @@ $providerKey = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$ActionJob
 if ([string]::IsNullOrWhiteSpace($providerKey)) { $providerKey = "provider" }
 $items = @($ActionJob.Items)
 
-# Drain once before deciding whether the provider is complete. A result may
+# Receive once before deciding whether the provider is complete. A result may
 # have been queued in the small interval between the previous UI tick and the
 # invocation's completion signal.
 [void](Receive-WmtUpdateActionProviderOutput -ActionJob $ActionJob -ProcessLines $ProcessLines)
@@ -48967,7 +48989,7 @@ if ($ActionName -eq "Update") {
         Set-WmtUpdateCompletionSummaryUi `
             -TotalCount $preflightBlockedCount `
             -SuccessCount 0 `
-            -SkippedCount $preflightBlockedCount `
+            -SkippedCount 0 `
             -FailedCount 0 `
             -PreflightSkippedCount $preflightBlockedCount `
             -Issues @($preflightIssues.ToArray())
@@ -53735,8 +53757,9 @@ $script:ProcessWingetLines = {
                 }
                 $actionItems = @($script:WingetActionItems)
                 $actionItem = if ($doneIndex -ge 1 -and $doneIndex -le $actionItems.Count) { $actionItems[$doneIndex - 1] } else { $null }
+                $attemptedWithRunningApps = $false
+                $runningSummary = ""
                 if ($actionItem) {
-                    $attemptedWithRunningApps = $false
                     try {
                         if ($actionItem.PSObject.Properties["WmtAttemptedWithRunningApps"]) {
                             $attemptedWithRunningApps = [bool]$actionItem.WmtAttemptedWithRunningApps
@@ -53744,7 +53767,6 @@ $script:ProcessWingetLines = {
                     }
                     catch {}
                     if ($attemptedWithRunningApps) {
-                        $runningSummary = ""
                         try {
                             if ($actionItem.PSObject.Properties["WmtRunningAppSummary"]) {
                                 $runningSummary = ([string]$actionItem.WmtRunningAppSummary).Trim()

@@ -2693,7 +2693,7 @@ jobs:
               'Initialize-WmtUpdateActionItems',
               'Group-WmtUpdateActionItemsByProvider',
               'Complete-WmtUpdateActionProviderFailure',
-              'Drain-WmtUpdateActionProviderOutput',
+              'Receive-WmtUpdateActionProviderOutput',
               'Receive-WmtUpdateActionProviderWorker',
               'Complete-WmtUpdateActionFinalization',
               'Get-WmtProviderEnabledIntent',
@@ -3090,7 +3090,7 @@ jobs:
           $script:WingetProgressSkipped = 0
           $script:WingetProgressFailed = 0
           $script:WingetCompletedIndexes = @{}
-          $script:SetWingetLastResultUi = { param($ResultCode, $PackageName, $DoneIndex, $TotalCount) }
+          $script:SetWingetLastResultUi = { param($ResultCode, $PackageName, $DoneIndex, $TotalCount, [switch]$Attempted) }
           $script:RefreshWingetProgressUi = { }
           $processActionLines = {
               param($lines, $ActionJob)
