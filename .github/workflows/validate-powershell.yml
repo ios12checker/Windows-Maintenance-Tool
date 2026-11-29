@@ -2697,6 +2697,8 @@ jobs:
               'Receive-WmtUpdateActionProviderWorker',
               'Complete-WmtUpdateActionFinalization',
               'Get-WmtProviderEnabledIntent',
+              'Resolve-WmtProviderCommandPath',
+              'Get-WmtProviderActionPath',
               'New-WmtProviderSettingsUiState',
               'Get-WmtProviderSettingsRegisteredState',
               'Test-WmtProviderSettingsOperationCurrent',
