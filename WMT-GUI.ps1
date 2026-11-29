@@ -21,6 +21,10 @@ $AppVersion = "6.12"
 # The WinGet package that installs this EXE. It is used only to recognize
 # WMT's own update row, not as the primary update path.
 $script:WmtWingetPackageId = "Chaython.WindowsMaintenanceTool"
+# WinGet installs the package payload as WindowsMaintenanceTool.exe and, because
+# the manifest declares Commands: [wmt], creates wmt.exe as a hardlink alias.
+$script:WmtWingetExeName = "WindowsMaintenanceTool.exe"
+$script:WmtWingetCommandExeName = "wmt.exe"
 $ErrorActionPreference = "SilentlyContinue"
 # Theme/DWM diagnostics are opt-in: launch WMT with -Debug to write HRESULTs.
 $script:WmtThemeDebug = [bool]$Debug
@@ -87,19 +91,48 @@ function Remove-WmtSelfUpdateExeBackup {
 # WinGet cannot replace a running portable EXE. Before a self-upgrade, WMT
 # moves its running image to <exe>.bak so WinGet can install the new EXE at
 # the original path. The old image stays in use until this process exits, so
-# the next launch removes the leftover backup. Never delete the image this
-# process is actually running from.
+# the next launch removes the leftover backup. A package can also contain the
+# wmt.exe command alias as a hardlink, so clean up backups for both the main
+# EXE and the alias. Never delete the image this process is actually running
+# from, and never delete a backup when its original is missing.
 param(
     [string]$ProcessPath,
-    [bool]$IsCompiledExe
+    [bool]$IsCompiledExe,
+    [string]$PackageId,
+    [string]$PackageExeName,
+    [string]$CommandExeName
 )
 if (-not $IsCompiledExe -or [string]::IsNullOrWhiteSpace($ProcessPath)) { return }
 try {
-    if ($ProcessPath.EndsWith('.bak', [System.StringComparison]::OrdinalIgnoreCase)) { return }
-    $backupPath = "$ProcessPath.bak"
-    if ((Test-Path -LiteralPath $backupPath -PathType Leaf) -and
-        (Test-Path -LiteralPath $ProcessPath -PathType Leaf)) {
-        Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
+    $runningPath = $ProcessPath
+    $candidates = @()
+    if (-not $runningPath.EndsWith('.bak', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $candidates += $runningPath
+    }
+    $directory = Split-Path -Parent $runningPath
+    $directoryName = Split-Path -Leaf $directory
+    if (-not [string]::IsNullOrWhiteSpace($directory) -and
+        -not [string]::IsNullOrWhiteSpace($PackageId) -and
+        ($directoryName.Equals($PackageId, [System.StringComparison]::OrdinalIgnoreCase) -or
+         $directoryName.StartsWith($PackageId + '_', [System.StringComparison]::OrdinalIgnoreCase))) {
+        foreach ($name in @($PackageExeName, $CommandExeName)) {
+            if ([string]::IsNullOrWhiteSpace($name)) { continue }
+            $candidate = Join-Path $directory $name
+            if ($candidates -notcontains $candidate) { $candidates += $candidate }
+        }
+    }
+    foreach ($candidate in $candidates) {
+        $backupPath = "$candidate.bak"
+        # A process can be running from its own .bak after an interrupted
+        # handoff. Leave that image alone; other backups are still removable.
+        if ([string]::Equals($backupPath, $runningPath, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        try {
+            if ((Test-Path -LiteralPath $backupPath -PathType Leaf) -and
+                (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
+            }
+        }
+        catch {}
     }
 }
 catch {}
@@ -124,7 +157,7 @@ $script:WmtIsCompiledExe = @("powershell.exe", "pwsh.exe", "powershell_ise.exe")
 # Resolve the WinGet Links symlink so the next-launch cleanup and the
 # self-update worker both see the package EXE rather than the link.
 $script:WmtSelfUpdateExePath = Get-WmtResolvedPath -Path $script:WmtProcessPath
-Remove-WmtSelfUpdateExeBackup -ProcessPath $script:WmtSelfUpdateExePath -IsCompiledExe $script:WmtIsCompiledExe
+Remove-WmtSelfUpdateExeBackup -ProcessPath $script:WmtSelfUpdateExePath -IsCompiledExe $script:WmtIsCompiledExe -PackageId $script:WmtWingetPackageId -PackageExeName $script:WmtWingetExeName -CommandExeName $script:WmtWingetCommandExeName
 
 $script:WmtLaunchPath = if ($script:WmtIsCompiledExe) {
 $script:WmtProcessPath
@@ -49211,6 +49244,8 @@ $jobArgs = @{
     WmtProcessPath             = [string]$script:WmtSelfUpdateExePath
     WmtIsCompiledExe           = [bool]$script:WmtIsCompiledExe
     WmtWingetPackageId         = [string]$script:WmtWingetPackageId
+    WmtWingetExeName           = [string]$script:WmtWingetExeName
+    WmtWingetCommandExeName    = [string]$script:WmtWingetCommandExeName
 }
 
 # 2. Start the background worker on the shared in-process runspace pool.
@@ -49279,6 +49314,8 @@ $wingetWorkerScript = {
     $wmtProcessPath = [string]$ArgsDict.WmtProcessPath
     $wmtIsCompiledExe = [bool]$ArgsDict.WmtIsCompiledExe
     $wmtWingetPackageId = [string]$ArgsDict.WmtWingetPackageId
+    $wmtWingetExeName = [string]$ArgsDict.WmtWingetExeName
+    $wmtWingetCommandExeName = [string]$ArgsDict.WmtWingetCommandExeName
 
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
@@ -49352,7 +49389,9 @@ $wingetWorkerScript = {
         param(
             [string]$PackageId,
             [string]$ProcessPath,
-            [bool]$IsCompiledExe
+            [bool]$IsCompiledExe,
+            [string]$PackageExeName,
+            [string]$CommandExeName
         )
         if (-not $IsCompiledExe -or
             [string]::IsNullOrWhiteSpace($PackageId) -or
@@ -49364,6 +49403,16 @@ $wingetWorkerScript = {
             if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { return "" }
             # Never treat the backup image as the WinGet package EXE.
             if ($fullPath.EndsWith('.bak', [System.StringComparison]::OrdinalIgnoreCase)) { return "" }
+            $fileName = Split-Path -Leaf $fullPath
+            $isPackageFile = $false
+            foreach ($name in @($PackageExeName, $CommandExeName)) {
+                if (-not [string]::IsNullOrWhiteSpace($name) -and
+                    $fileName.Equals($name, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $isPackageFile = $true
+                    break
+                }
+            }
+            if (-not $isPackageFile) { return "" }
             $directoryName = Split-Path -Leaf (Split-Path -Parent $fullPath)
             # WinGet stores portable packages in a directory named
             # <package-id>_<source>. Do not rename a manual/dev copy.
@@ -49403,14 +49452,56 @@ $wingetWorkerScript = {
         param([string]$ExePath)
         if ([string]::IsNullOrWhiteSpace($ExePath)) { return }
         $backupPath = "$ExePath.bak"
+        $directory = Split-Path -Parent $ExePath
+        $mainExePath = if ([string]::IsNullOrWhiteSpace($wmtWingetExeName)) { "" } else { Join-Path $directory $wmtWingetExeName }
+        $aliasExePath = if ([string]::IsNullOrWhiteSpace($wmtWingetCommandExeName)) { "" } else { Join-Path $directory $wmtWingetCommandExeName }
+        $isAliasRun = (-not [string]::IsNullOrWhiteSpace($aliasExePath) -and
+            [string]::Equals($ExePath, $aliasExePath, [System.StringComparison]::OrdinalIgnoreCase))
+        $isMainRun = (-not [string]::IsNullOrWhiteSpace($mainExePath) -and
+            [string]::Equals($ExePath, $mainExePath, [System.StringComparison]::OrdinalIgnoreCase))
         try {
-            if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) { return }
             if (Test-Path -LiteralPath $ExePath -PathType Leaf) {
+                # The renamed path exists. WinGet may have installed the new
+                # main EXE but not recreated the command alias (or the reverse).
+                if ($isAliasRun -and -not [string]::IsNullOrWhiteSpace($mainExePath) -and
+                    -not (Test-Path -LiteralPath $mainExePath -PathType Leaf)) {
+                    New-Item -ItemType HardLink -Path $mainExePath -Target $ExePath -ErrorAction Stop | Out-Null
+                    Write-Output "LOG:[Update] Recreated the WMT package EXE as a hardlink to the command alias."
+                }
+                elseif ($isMainRun -and -not [string]::IsNullOrWhiteSpace($aliasExePath) -and
+                        -not (Test-Path -LiteralPath $aliasExePath -PathType Leaf)) {
+                    New-Item -ItemType HardLink -Path $aliasExePath -Target $ExePath -ErrorAction Stop | Out-Null
+                    Write-Output "LOG:[Update] Recreated the WMT command alias as a hardlink to the package EXE."
+                }
                 Write-Output "LOG:[Update] WinGet installed the new WMT EXE. The previous EXE remains at $backupPath and will be removed on the next launch."
                 return
             }
+
+            # The renamed path is missing. If WinGet installed the main EXE,
+            # recreate the alias from it instead of restoring the old alias.
+            if ($isAliasRun -and -not [string]::IsNullOrWhiteSpace($mainExePath) -and
+                (Test-Path -LiteralPath $mainExePath -PathType Leaf)) {
+                New-Item -ItemType HardLink -Path $ExePath -Target $mainExePath -ErrorAction Stop | Out-Null
+                Write-Output "LOG:[Update] The WMT command alias was recreated from the package EXE. The previous alias remains at $backupPath and will be removed on the next launch."
+                return
+            }
+
+            if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) { return }
             [System.IO.File]::Move($backupPath, $ExePath)
             Write-Output "LOG:[Update] The WinGet self-upgrade did not replace the WMT EXE; the running EXE was restored."
+
+            # WinGet may have deleted the companion hardlink before failing.
+            # Recreate it from the restored image so both package names work.
+            if ($isAliasRun -and -not [string]::IsNullOrWhiteSpace($mainExePath) -and
+                -not (Test-Path -LiteralPath $mainExePath -PathType Leaf)) {
+                New-Item -ItemType HardLink -Path $mainExePath -Target $ExePath -ErrorAction Stop | Out-Null
+                Write-Output "LOG:[Update] Recreated the WMT package EXE as a hardlink to the restored command alias."
+            }
+            elseif ($isMainRun -and -not [string]::IsNullOrWhiteSpace($aliasExePath) -and
+                    -not (Test-Path -LiteralPath $aliasExePath -PathType Leaf)) {
+                New-Item -ItemType HardLink -Path $aliasExePath -Target $ExePath -ErrorAction Stop | Out-Null
+                Write-Output "LOG:[Update] Recreated the WMT command alias as a hardlink to the restored EXE."
+            }
         }
         catch {
             Write-Output "LOG:[Update] Could not restore the WMT EXE from its .bak image: $($_.Exception.Message)"
@@ -53148,7 +53239,9 @@ exit /b %WMT_EXIT%
                 $selfUpdateExePath = Get-WmtSelfUpdateExePath `
                     -PackageId $wmtWingetPackageId `
                     -ProcessPath $wmtProcessPath `
-                    -IsCompiledExe $wmtIsCompiledExe
+                    -IsCompiledExe $wmtIsCompiledExe `
+                    -PackageExeName $wmtWingetExeName `
+                    -CommandExeName $wmtWingetCommandExeName
                 if (-not [string]::IsNullOrWhiteSpace($selfUpdateExePath)) {
                     $selfUpdateBackupPath = Move-WmtSelfUpdateExeAside -ExePath $selfUpdateExePath
                     if (-not [string]::IsNullOrWhiteSpace($selfUpdateBackupPath)) {

@@ -1587,6 +1587,11 @@ jobs:
           Invoke-Expression (Get-WmtFunctionSource 'Get-WmtResolvedPath')
           Invoke-Expression (Get-WmtFunctionSource 'Remove-WmtSelfUpdateExeBackup')
 
+          # The worker functions read the package file names from the worker
+          # scope. Define the same values here so the extracted helpers can run.
+          $wmtWingetExeName = 'WindowsMaintenanceTool.exe'
+          $wmtWingetCommandExeName = 'wmt.exe'
+
           # The worker is a scriptblock assigned to $wingetWorkerScript. Load
           # only its self-update helpers so the fixture can exercise their file
           # operations without running a provider batch.
@@ -1615,10 +1620,16 @@ jobs:
 
           Assert-True ($source -match 'Get-WmtResolvedPath -Path \$script:WmtProcessPath') 'The WinGet Links symlink is not resolved before self-update handling.'
           Assert-True ($source -match 'Remove-WmtSelfUpdateExeBackup -ProcessPath \$script:WmtSelfUpdateExePath') 'The next-launch .bak cleanup is not wired into startup.'
+          Assert-True ($source -match 'Remove-WmtSelfUpdateExeBackup[^\r\n]*-PackageExeName') 'The startup cleanup does not clean up the package EXE backup.'
+          Assert-True ($source -match 'Remove-WmtSelfUpdateExeBackup[^\r\n]*-CommandExeName') 'The startup cleanup does not clean up the command alias backup.'
           Assert-True ($workerText -match '-not \$isCustomUpdateCommand') 'A custom WMT update command can trigger the EXE rename.'
           Assert-True ($workerText -match '\[string\]::Equals\(\$id, \$wmtWingetPackageId') 'The self-update handoff is not limited to the WMT package id.'
+          Assert-True ($workerText -match 'Get-WmtSelfUpdateExePath[\s\S]*?-PackageExeName \$wmtWingetExeName') 'The self-update detection does not verify the package EXE name.'
+          Assert-True ($workerText -match 'Get-WmtSelfUpdateExePath[\s\S]*?-CommandExeName \$wmtWingetCommandExeName') 'The self-update detection does not verify the command alias name.'
           Assert-True ($workerText -match 'Move-WmtSelfUpdateExeAside -ExePath \$selfUpdateExePath') 'The WinGet worker does not move the running WMT EXE aside.'
           Assert-True ($workerText -match 'Restore-WmtSelfUpdateExe -ExePath \$selfUpdateExePath') 'The WinGet worker does not restore the EXE after a failed self-upgrade.'
+          Assert-True ($workerText -match 'New-Item -ItemType HardLink -Path \$mainExePath') 'The WinGet worker cannot recreate the package EXE after the alias was moved aside.'
+          Assert-True ($workerText -match 'New-Item -ItemType HardLink -Path \$aliasExePath') 'The WinGet worker cannot recreate the command alias after the package EXE was moved aside.'
 
           $fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-self-update-' + [Guid]::NewGuid().ToString('N'))
           $packageDir = Join-Path $fixtureRoot 'Chaython.WindowsMaintenanceTool_Microsoft.Winget.Source_fixture'
@@ -1629,26 +1640,79 @@ jobs:
           $devExe = Join-Path $devDir 'WindowsMaintenanceTool.exe'
           $bak = "$exe.bak"
           try {
-              [System.IO.File]::WriteAllText($exe, 'old', [System.Text.UTF8Encoding]::new($false))
-              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
-              Remove-WmtSelfUpdateExeBackup -ProcessPath $exe -IsCompiledExe $true
-              Assert-True (-not (Test-Path -LiteralPath $bak)) 'The startup cleanup did not delete the leftover .bak.'
+              $packageId = 'Chaython.WindowsMaintenanceTool'
+              $alias = Join-Path $packageDir $wmtWingetCommandExeName
+              $aliasBak = "$alias.bak"
+              $devExe = Join-Path $devDir $wmtWingetExeName
 
+              function Reset-WmtSelfUpdateFixture {
+                  foreach ($path in @($exe, $alias, $bak, $aliasBak)) {
+                      Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                  }
+                  [System.IO.File]::WriteAllText($exe, 'old', [System.Text.UTF8Encoding]::new($false))
+                  New-Item -ItemType HardLink -Path $alias -Target $exe -ErrorAction Stop | Out-Null
+              }
+
+              function Remove-WmtFixtureBackups {
+                  param([string]$ProcessPath, [bool]$IsCompiledExe = $true)
+                  Remove-WmtSelfUpdateExeBackup -ProcessPath $ProcessPath -IsCompiledExe $IsCompiledExe -PackageId $packageId -PackageExeName $wmtWingetExeName -CommandExeName $wmtWingetCommandExeName
+              }
+
+              # Main-EXE launch: both the package EXE and command alias backups
+              # are removed once their originals exist.
+              Reset-WmtSelfUpdateFixture
               [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
-              Remove-WmtSelfUpdateExeBackup -ProcessPath $exe -IsCompiledExe $false
+              [System.IO.File]::WriteAllText($aliasBak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Remove-WmtFixtureBackups -ProcessPath $exe
+              Assert-True (-not (Test-Path -LiteralPath $bak)) 'The startup cleanup did not delete the leftover package EXE .bak.'
+              Assert-True (-not (Test-Path -LiteralPath $aliasBak)) 'The startup cleanup did not delete the leftover command alias .bak.'
+
+              # Alias launch: the same cleanup must cover both names.
+              Reset-WmtSelfUpdateFixture
+              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              [System.IO.File]::WriteAllText($aliasBak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Remove-WmtFixtureBackups -ProcessPath $alias
+              Assert-True (-not (Test-Path -LiteralPath $bak)) 'The alias-launched cleanup did not delete the package EXE .bak.'
+              Assert-True (-not (Test-Path -LiteralPath $aliasBak)) 'The alias-launched cleanup did not delete the command alias .bak.'
+
+              # Script hosts must never run cleanup.
+              Reset-WmtSelfUpdateFixture
+              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Remove-WmtFixtureBackups -ProcessPath $exe -IsCompiledExe $false
               Assert-True (Test-Path -LiteralPath $bak) 'The startup cleanup ran for a script host.'
               Remove-Item -LiteralPath $bak -Force
 
-              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              # A backup is the only copy when its original is missing.
+              Reset-WmtSelfUpdateFixture
               Remove-Item -LiteralPath $exe -Force
-              Remove-WmtSelfUpdateExeBackup -ProcessPath $exe -IsCompiledExe $true
+              Remove-Item -LiteralPath $alias -Force
+              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Remove-WmtFixtureBackups -ProcessPath $exe
               Assert-True (Test-Path -LiteralPath $bak) 'The startup cleanup deleted the only remaining copy of the EXE.'
+              Remove-Item -LiteralPath $bak -Force
 
-              [System.IO.File]::WriteAllText($exe, 'old', [System.Text.UTF8Encoding]::new($false))
+              # A process can be running from its own .bak. That image must be
+              # skipped while the other package backup is still removed.
+              Reset-WmtSelfUpdateFixture
+              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              [System.IO.File]::WriteAllText($aliasBak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Remove-WmtFixtureBackups -ProcessPath $bak
+              Assert-True (Test-Path -LiteralPath $bak) 'The startup cleanup deleted the running .bak image.'
+              Assert-True (-not (Test-Path -LiteralPath $aliasBak)) 'The startup cleanup did not remove the other package backup while running from a .bak image.'
+              Reset-WmtSelfUpdateFixture
+              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              [System.IO.File]::WriteAllText($aliasBak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Remove-WmtFixtureBackups -ProcessPath $aliasBak
+              Assert-True (Test-Path -LiteralPath $aliasBak) 'The startup cleanup deleted the running command alias .bak image.'
+              Assert-True (-not (Test-Path -LiteralPath $bak)) 'The startup cleanup did not remove the other package backup while running from the alias .bak image.'
+
+              # Link resolution still maps the WinGet Links symlink to the
+              # package EXE, and cleanup then removes both backups.
+              Reset-WmtSelfUpdateFixture
               Assert-True ((Get-WmtResolvedPath -Path $exe) -eq $exe) 'A normal EXE path was changed by link resolution.'
               $linksDir = Join-Path $fixtureRoot 'Links'
               [void][System.IO.Directory]::CreateDirectory($linksDir)
-              $linkPath = Join-Path $linksDir 'wmt.exe'
+              $linkPath = Join-Path $linksDir $wmtWingetCommandExeName
               $linkCreated = $false
               try {
                   New-Item -ItemType SymbolicLink -Path $linkPath -Target $exe -ErrorAction Stop | Out-Null
@@ -1660,38 +1724,109 @@ jobs:
               if ($linkCreated) {
                   Assert-True ((Get-WmtResolvedPath -Path $linkPath) -eq $exe) 'The WinGet Links symlink was not resolved to the package EXE.'
                   [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
-                  Remove-WmtSelfUpdateExeBackup -ProcessPath (Get-WmtResolvedPath -Path $linkPath) -IsCompiledExe $true
+                  [System.IO.File]::WriteAllText($aliasBak, 'old', [System.Text.UTF8Encoding]::new($false))
+                  Remove-WmtFixtureBackups -ProcessPath (Get-WmtResolvedPath -Path $linkPath)
                   Assert-True (-not (Test-Path -LiteralPath $bak)) 'The startup cleanup did not remove the package .bak when launched through the WinGet link.'
+                  Assert-True (-not (Test-Path -LiteralPath $aliasBak)) 'The startup cleanup did not remove the alias .bak when launched through the WinGet link.'
               }
-              [System.IO.File]::WriteAllText($devExe, 'old', [System.Text.UTF8Encoding]::new($false))
-              Assert-True ((Get-WmtSelfUpdateExePath -PackageId 'Chaython.WindowsMaintenanceTool' -ProcessPath $exe -IsCompiledExe $true) -eq $exe) 'The installed package EXE was not recognized.'
-              Assert-True ((Get-WmtSelfUpdateExePath -PackageId 'Chaython.WindowsMaintenanceTool' -ProcessPath $exe -IsCompiledExe $false) -eq '') 'A script host was treated as the package EXE.'
-              Assert-True ((Get-WmtSelfUpdateExePath -PackageId 'Chaython.WindowsMaintenanceTool' -ProcessPath $devExe -IsCompiledExe $true) -eq '') 'A dev copy was treated as the installed package EXE.'
-              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
-              Assert-True ((Get-WmtSelfUpdateExePath -PackageId 'Chaython.WindowsMaintenanceTool' -ProcessPath $bak -IsCompiledExe $true) -eq '') 'The .bak image was treated as the installed package EXE.'
-              Remove-Item -LiteralPath $bak -Force
 
+              # Detection accepts only the two package names in the package
+              # directory and rejects script hosts, dev copies, .bak images,
+              # and unrelated files in the package directory.
+              Reset-WmtSelfUpdateFixture
+              [System.IO.File]::WriteAllText($devExe, 'old', [System.Text.UTF8Encoding]::new($false))
+              $getPath = {
+                  param([string]$Path, [bool]$IsCompiled = $true)
+                  Get-WmtSelfUpdateExePath -PackageId $packageId -ProcessPath $Path -IsCompiledExe $IsCompiled -PackageExeName $wmtWingetExeName -CommandExeName $wmtWingetCommandExeName
+              }
+              Assert-True ((& $getPath $exe) -eq $exe) 'The installed package EXE was not recognized.'
+              Assert-True ((& $getPath $alias) -eq $alias) 'The installed command alias was not recognized.'
+              Assert-True ((& $getPath $exe $false) -eq '') 'A script host was treated as the package EXE.'
+              Assert-True ((& $getPath $devExe) -eq '') 'A dev copy was treated as the installed package EXE.'
+              [System.IO.File]::WriteAllText($bak, 'old', [System.Text.UTF8Encoding]::new($false))
+              Assert-True ((& $getPath $bak) -eq '') 'The .bak image was treated as the installed package EXE.'
+              Remove-Item -LiteralPath $bak -Force
+              $helperExe = Join-Path $packageDir 'helper.exe'
+              [System.IO.File]::WriteAllText($helperExe, 'old', [System.Text.UTF8Encoding]::new($false))
+              Assert-True ((& $getPath $helperExe) -eq '') 'An unrelated package-directory EXE was treated as the installed package EXE.'
+              Remove-Item -LiteralPath $helperExe -Force
+
+              # Main-EXE launch: move aside, then restore after a failed
+              # upgrade. The alias was deleted by WinGet and must be recreated.
+              Reset-WmtSelfUpdateFixture
               $moved = Move-WmtSelfUpdateExeAside -ExePath $exe
               Assert-True ($moved -eq $bak) 'The self-update EXE was not moved to the expected .bak path.'
               Assert-True (-not (Test-Path -LiteralPath $exe)) 'The original EXE still exists after moving it aside.'
               Assert-True (Test-Path -LiteralPath $bak) 'The .bak image was not created.'
+              Remove-Item -LiteralPath $alias -Force
               Restore-WmtSelfUpdateExe -ExePath $exe
               Assert-True (Test-Path -LiteralPath $exe) 'The original EXE was not restored after a failed upgrade.'
               Assert-True (-not (Test-Path -LiteralPath $bak)) 'The .bak image remained after restoring the original EXE.'
+              Assert-True ((Test-Path -LiteralPath $alias) -and [System.IO.File]::ReadAllText($alias) -eq 'old') 'The command alias was not recreated after WinGet deleted it.'
 
+              # Main-EXE launch: WinGet installs the new EXE but not the alias.
+              Reset-WmtSelfUpdateFixture
               $moved = Move-WmtSelfUpdateExeAside -ExePath $exe
+              Remove-Item -LiteralPath $alias -Force
               [System.IO.File]::WriteAllText($exe, 'new', [System.Text.UTF8Encoding]::new($false))
               Restore-WmtSelfUpdateExe -ExePath $exe
               Assert-True ([System.IO.File]::ReadAllText($exe) -eq 'new') 'The new EXE was overwritten after a successful upgrade.'
               Assert-True ((Test-Path -LiteralPath $bak) -and [System.IO.File]::ReadAllText($bak) -eq 'old') 'The previous EXE was not retained as .bak.'
+              Assert-True ((Test-Path -LiteralPath $alias) -and [System.IO.File]::ReadAllText($alias) -eq 'new') 'The command alias was not recreated from the new EXE.'
+              Remove-WmtFixtureBackups -ProcessPath $exe
+              Assert-True (-not (Test-Path -LiteralPath $bak)) 'The next-launch cleanup did not remove the main-EXE backup.'
 
+              # Alias launch: WinGet installs the new EXE and alias. The old
+              # alias .bak must be left for the next launch and then removed.
+              Reset-WmtSelfUpdateFixture
+              $moved = Move-WmtSelfUpdateExeAside -ExePath $alias
+              Assert-True ($moved -eq $aliasBak) 'The command alias was not moved to the expected .bak path.'
+              Assert-True (-not (Test-Path -LiteralPath $alias)) 'The command alias still exists after moving it aside.'
+              Assert-True (Test-Path -LiteralPath $aliasBak) 'The command alias .bak image was not created.'
               Remove-Item -LiteralPath $exe -Force
-              $moved = Move-WmtSelfUpdateExeAside -ExePath $exe
-              Assert-True ($moved -eq $bak) 'A leftover .bak was not reused for the self-upgrade.'
-              Restore-WmtSelfUpdateExe -ExePath $exe
-              Assert-True (Test-Path -LiteralPath $exe) 'A leftover .bak was not restored after a failed upgrade.'
+              [System.IO.File]::WriteAllText($exe, 'new', [System.Text.UTF8Encoding]::new($false))
+              New-Item -ItemType HardLink -Path $alias -Target $exe -ErrorAction Stop | Out-Null
+              Restore-WmtSelfUpdateExe -ExePath $alias
+              Assert-True ((Test-Path -LiteralPath $alias) -and [System.IO.File]::ReadAllText($alias) -eq 'new') 'The new command alias was overwritten after a successful alias-launched upgrade.'
+              Assert-True ((Test-Path -LiteralPath $aliasBak) -and [System.IO.File]::ReadAllText($aliasBak) -eq 'old') 'The previous command alias was not retained as .bak.'
+              Remove-WmtFixtureBackups -ProcessPath $exe
+              Assert-True (-not (Test-Path -LiteralPath $aliasBak)) 'The next launch did not remove the alias .bak left by an alias-launched upgrade.'
 
-              Write-Host 'PASS: WinGet self-update EXE detection, Links resolution, move-aside, restore, and next-launch cleanup.'
+              # Alias launch: WinGet installs the new EXE but fails before
+              # recreating the alias. The alias must be recreated from the new
+              # EXE, not restored from the old alias .bak.
+              Reset-WmtSelfUpdateFixture
+              $moved = Move-WmtSelfUpdateExeAside -ExePath $alias
+              Remove-Item -LiteralPath $exe -Force
+              [System.IO.File]::WriteAllText($exe, 'new', [System.Text.UTF8Encoding]::new($false))
+              Restore-WmtSelfUpdateExe -ExePath $alias
+              Assert-True ((Test-Path -LiteralPath $alias) -and [System.IO.File]::ReadAllText($alias) -eq 'new') 'The alias was not recreated from the new EXE.'
+              Assert-True ((Test-Path -LiteralPath $aliasBak) -and [System.IO.File]::ReadAllText($aliasBak) -eq 'old') 'The old alias .bak was not retained for the next launch.'
+              Remove-WmtFixtureBackups -ProcessPath $exe
+              Assert-True (-not (Test-Path -LiteralPath $aliasBak)) 'The next launch did not remove the old alias .bak.'
+
+              # Alias launch: WinGet deletes the main EXE and then fails. The
+              # alias .bak is restored and the main EXE is recreated from it.
+              Reset-WmtSelfUpdateFixture
+              $moved = Move-WmtSelfUpdateExeAside -ExePath $alias
+              Remove-Item -LiteralPath $exe -Force
+              Restore-WmtSelfUpdateExe -ExePath $alias
+              Assert-True ((Test-Path -LiteralPath $alias) -and [System.IO.File]::ReadAllText($alias) -eq 'old') 'The command alias was not restored after a failed alias-launched upgrade.'
+              Assert-True ((Test-Path -LiteralPath $exe) -and [System.IO.File]::ReadAllText($exe) -eq 'old') 'The package EXE was not recreated from the restored alias.'
+              Assert-True (-not (Test-Path -LiteralPath $aliasBak)) 'The alias .bak remained after restoring the package.'
+
+              # A leftover alias .bak is reused when both package names are
+              # missing, matching the existing main-EXE behavior.
+              Reset-WmtSelfUpdateFixture
+              [System.IO.File]::Move($alias, $aliasBak)
+              Remove-Item -LiteralPath $exe -Force
+              $moved = Move-WmtSelfUpdateExeAside -ExePath $alias
+              Assert-True ($moved -eq $aliasBak) 'A leftover alias .bak was not reused for the self-upgrade.'
+              Restore-WmtSelfUpdateExe -ExePath $alias
+              Assert-True (Test-Path -LiteralPath $alias) 'A leftover alias .bak was not restored after a failed upgrade.'
+              Assert-True (Test-Path -LiteralPath $exe) 'The package EXE was not recreated from the restored alias .bak.'
+
+              Write-Host 'PASS: WinGet self-update EXE detection, alias handling, Links resolution, move-aside, restore, and next-launch cleanup.'
           }
           finally {
               try { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
