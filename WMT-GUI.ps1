@@ -47780,16 +47780,16 @@ try { Set-WmtThemedBrush -Object $attemptButton -Property ([System.Windows.Contr
 try { Set-WmtThemedBrush -Object $attemptButton -Property ([System.Windows.Controls.Control]::ForegroundProperty) -ColorOrKey 'AccentText' } catch {}
 try { Set-WmtThemedBrush -Object $closeButton -Property ([System.Windows.Controls.Control]::BorderBrushProperty) -ColorOrKey 'Danger' } catch {}
 
-$skipButton.Add_Click({ param($sender, $eventArgs) $null = $sender; $null = $eventArgs; $dialog.Tag = 'Skip'; $dialog.Close() }.GetNewClosure())
-$attemptButton.Add_Click({ param($sender, $eventArgs) $null = $sender; $null = $eventArgs; $dialog.Tag = 'Attempt'; $dialog.Close() }.GetNewClosure())
-$closeButton.Add_Click({ param($sender, $eventArgs) $null = $sender; $null = $eventArgs; $dialog.Tag = 'Terminate'; $dialog.Close() }.GetNewClosure())
-$dialog.Add_Closing({ param($sender, $eventArgs) $null = $sender; if ([string]::IsNullOrWhiteSpace([string]$sender.Tag)) { $sender.Tag = 'Skip' }; $null = $eventArgs }.GetNewClosure())
+$skipButton.Add_Click({ param($s, $e) $null = $s; $null = $e; $dialog.Tag = 'Skip'; $dialog.Close() }.GetNewClosure())
+$attemptButton.Add_Click({ param($s, $e) $null = $s; $null = $e; $dialog.Tag = 'Attempt'; $dialog.Close() }.GetNewClosure())
+$closeButton.Add_Click({ param($s, $e) $null = $s; $null = $e; $dialog.Tag = 'Terminate'; $dialog.Close() }.GetNewClosure())
+$dialog.Add_Closing({ param($s, $e) $null = $s; if ([string]::IsNullOrWhiteSpace([string]$s.Tag)) { $s.Tag = 'Skip' }; $null = $e }.GetNewClosure())
 $dialog.Add_KeyDown({
-    param($sender, $eventArgs)
-    if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
-        $sender.Tag = 'Skip'
-        $sender.Close()
-        $eventArgs.Handled = $true
+    param($s, $e)
+    if ($e.Key -eq [System.Windows.Input.Key]::Escape) {
+        $s.Tag = 'Skip'
+        $s.Close()
+        $e.Handled = $true
     }
 }.GetNewClosure())
 $dialog.Add_ContentRendered({
@@ -48668,7 +48668,7 @@ try { & $script:RefreshWingetProgressUi } catch {}
 return $failedCount
 }
 
-function Drain-WmtUpdateActionProviderOutput {
+function Receive-WmtUpdateActionProviderOutput {
 param(
     [Parameter(Mandatory = $true)]$ActionJob,
     [scriptblock]$ProcessLines
@@ -48710,7 +48710,7 @@ $items = @($ActionJob.Items)
 # Drain once before deciding whether the provider is complete. A result may
 # have been queued in the small interval between the previous UI tick and the
 # invocation's completion signal.
-[void](Drain-WmtUpdateActionProviderOutput -ActionJob $ActionJob -ProcessLines $ProcessLines)
+[void](Receive-WmtUpdateActionProviderOutput -ActionJob $ActionJob -ProcessLines $ProcessLines)
 
 $isCompleted = $false
 try { $isCompleted = [bool]$ActionJob.Invocation.IsCompleted } catch {}
@@ -48773,7 +48773,7 @@ if ($finalOutput.Count -gt 0 -and $ProcessLines) {
         [void](Complete-WmtUpdateActionProviderFailure -ProviderKey $providerKey -Items $items -Message $failureMessage)
     }
 }
-[void](Drain-WmtUpdateActionProviderOutput -ActionJob $ActionJob -ProcessLines $ProcessLines)
+[void](Receive-WmtUpdateActionProviderOutput -ActionJob $ActionJob -ProcessLines $ProcessLines)
 $ActionJob.Completed = $true
 
 # A provider worker must account for every item it owns. If it exited without
@@ -48866,7 +48866,6 @@ $providerCapsForAction = Get-WmtProviderCapabilities
 $preflightErrorMessage = ""
 $preflightBlockedItems = @()
 $preflightBlockedCount = 0
-$preflightAttemptedItems = @()
 $preflightBlockers = @()
 $preflightIssues = New-Object System.Collections.Generic.List[string]
 # Reset completion state before preflight so an all-blocked action cannot
@@ -48911,7 +48910,6 @@ if ($ActionName -eq "Update") {
         $uniqueItems = @($processPreflight.AllowedItems)
         try { $preflightErrorMessage = [string]$processPreflight.ErrorMessage } catch {}
         try { $preflightBlockedItems = @($processPreflight.BlockedItems) } catch { $preflightBlockedItems = @() }
-        try { $preflightAttemptedItems = @($processPreflight.AttemptedItems) } catch { $preflightAttemptedItems = @() }
         try { $preflightBlockers = @($processPreflight.Blockers) } catch { $preflightBlockers = @() }
     }
     catch {
@@ -53857,7 +53855,7 @@ $script:ProcessWingetLines = {
 $script:DrainWingetOutputQueue = {
     foreach ($actionJob in @($script:WingetActionJobs)) {
         if (-not $actionJob -or -not $actionJob.Queue) { continue }
-        [void](Drain-WmtUpdateActionProviderOutput -ActionJob $actionJob -ProcessLines $script:ProcessWingetLines)
+        [void](Receive-WmtUpdateActionProviderOutput -ActionJob $actionJob -ProcessLines $script:ProcessWingetLines)
     }
 }
 
@@ -55255,12 +55253,12 @@ $Dialog.Add_Closed({
 # the user can retry. A close explicitly requested by the verified save path
 # is allowed through by CloseRequested.
 $Dialog.Add_Closing({
-    param($sender, $eventArgs)
+    param($s, $e)
     $closingState = Get-WmtProviderSettingsRegisteredState -Registry $Registry -StateId $StateId
     if ($null -ne $closingState -and
         [bool]$closingState.SavePending -and
         -not [bool]$closingState.CloseRequested) {
-        $eventArgs.Cancel = $true
+        $e.Cancel = $true
         try {
             Write-GuiLog "[$StateId] Provider Settings cannot close while its settings are still saving."
         }
