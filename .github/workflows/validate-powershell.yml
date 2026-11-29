@@ -1999,6 +1999,7 @@ jobs:
               'Get-WmtProviderCapabilities',
               'Get-WmtProviderToggleDefaults',
               'Get-WmtProviderToggles',
+              'Set-WmtProviderToggles',
               'Get-WmtProviderToggle',
               'Get-WmtProviderToggleOverride',
               'Get-WmtUpdateAutoInstallEnabled',
@@ -2135,15 +2136,50 @@ jobs:
               EnabledProviders = @('winget', 'windowsupdate', 'pip')
               UpdateAutoInstallEnabled = $false
               ProviderToggles = [pscustomobject]@{
-                  winget = [pscustomobject]@{ Search = $true; Scan = $true; Logs = $true }
+                  winget = [pscustomobject]@{
+                      Search = $true
+                      Scan = $true
+                      Logs = $true
+                      IgnoreRunningAppWarning = $true
+                      AttemptWithRunningApps = $true
+                  }
                   windowsupdate = [pscustomobject]@{ Search = $false; Scan = $true; Logs = $true }
                   pip = [pscustomobject]@{ Search = $true; Scan = $true; Logs = $true }
               }
               ProviderExecutionOverrides = [pscustomobject]@{}
           }
           $script:ciGuiLog = [System.Collections.Generic.List[string]]::new()
+          $script:ciSavedProviderSettings = $null
           function Get-WmtSettings { return $script:ciAutoInstallSettings }
+          function Save-WmtSettings { param($Settings) $script:ciSavedProviderSettings = $Settings }
           function Write-GuiLog { param($Message) [void]$script:ciGuiLog.Add([string]$Message) }
+          $providerToggleDefaults = Get-WmtProviderToggleDefaults -ProviderKey 'winget'
+          if (-not $providerToggleDefaults.Contains('IgnoreRunningAppWarning') -or
+              -not $providerToggleDefaults.Contains('AttemptWithRunningApps') -or
+              [bool]$providerToggleDefaults.IgnoreRunningAppWarning -or
+              [bool]$providerToggleDefaults.AttemptWithRunningApps) {
+              throw 'The provider running-application bypass defaults are missing or unsafe.'
+          }
+          if (-not (Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'winget' -ToggleName 'IgnoreRunningAppWarning') -or
+              -not (Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'winget' -ToggleName 'AttemptWithRunningApps')) {
+              throw 'The provider running-application bypass settings were not preserved.'
+          }
+          $script:ciAutoInstallSettings.ProviderToggles.pip |
+              Add-Member -MemberType NoteProperty -Name 'IgnoreRunningAppWarning' -Value $true -Force
+          $script:ciAutoInstallSettings.ProviderToggles.pip |
+              Add-Member -MemberType NoteProperty -Name 'AttemptWithRunningApps' -Value $true -Force
+          if ((Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'pip' -ToggleName 'IgnoreRunningAppWarning') -or
+              (Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'pip' -ToggleName 'AttemptWithRunningApps')) {
+              throw 'A non-WinGet provider accepted a running-application bypass.'
+          }
+          $providerToggleRoundTrip = Get-WmtProviderToggles -Settings $script:ciAutoInstallSettings
+          Set-WmtProviderToggles -Toggles $providerToggleRoundTrip
+          if ($null -eq $script:ciSavedProviderSettings -or
+              -not [bool](Get-WmtProviderToggle -Settings $script:ciSavedProviderSettings -ProviderKey 'winget' -ToggleName 'IgnoreRunningAppWarning') -or
+              -not [bool](Get-WmtProviderToggle -Settings $script:ciSavedProviderSettings -ProviderKey 'winget' -ToggleName 'AttemptWithRunningApps') -or
+              [bool](Get-WmtProviderToggle -Settings $script:ciSavedProviderSettings -ProviderKey 'pip' -ToggleName 'AttemptWithRunningApps')) {
+              throw 'The provider running-application bypasses did not survive a settings save/load round trip.'
+          }
           if (Test-WmtAnyProviderAutoUpdateEnabled -Settings $script:ciAutoInstallSettings) {
               throw 'The production resolver enabled auto install while the global switch was off.'
           }
@@ -2197,11 +2233,13 @@ jobs:
           # Scoop provider must not block Pip.
           $script:ciAutoInstallAction = $null
           $Script:StartWingetAction = {
-              param($ListItems, $ActionName, $CmdTemplate)
+              param($ListItems, $ActionName, $CmdTemplate, [switch]$NonInteractive)
               $script:ciAutoInstallAction = [pscustomobject]@{
                   Items = @($ListItems)
                   ActionName = [string]$ActionName
+                  NonInteractive = [bool]$NonInteractive
               }
+              return $true
           }
           function Test-WingetRestartRiskItem { param($Item) return $false }
           function Show-WmtBackgroundInstallNotification {
@@ -2245,16 +2283,56 @@ jobs:
           $script:WmtScanProviderFailures = @{ scoop = 'simulated provider failure' }
           $script:WmtAutoInstallActive = $false
           $script:WingetActiveAction = $null
+          $script:WmtUpdateActionReserved = $true
+          $script:ciAutoInstallAction = $null
+          $script:ciGuiLog.Clear()
+          Invoke-WmtAutoInstallAvailableUpdates
+          if ($null -ne $script:ciAutoInstallAction -or $script:WmtAutoInstallActive) {
+              throw 'The production auto-install path raced a manually reserved update action.'
+          }
+          $script:WmtUpdateActionReserved = $false
+
+          $script:ciAutoInstallAction = $null
           $script:ciGuiLog.Clear()
           Invoke-WmtAutoInstallAvailableUpdates
           if ($null -eq $script:ciAutoInstallAction -or
               $script:ciAutoInstallAction.ActionName -ne 'Update' -or
+              -not [bool]$script:ciAutoInstallAction.NonInteractive -or
               @($script:ciAutoInstallAction.Items).Count -ne 1 -or
               [string]$script:ciAutoInstallAction.Items[0].Id -ne 'simulated-pip-update') {
-              throw 'The enabled production auto-install path did not dispatch the eligible Pip update while excluding Windows Update and failed Scoop.'
+              throw 'The enabled production auto-install path did not dispatch the eligible Pip update in non-interactive mode while excluding Windows Update and failed Scoop.'
           }
           if (@($script:ciGuiLog | Where-Object { $_ -eq 'Auto install starting 1 available update(s).' }).Count -ne 1) {
               throw 'The enabled production auto-install path did not report that it started an update.'
+          }
+
+          # If the preflight leaves no eligible updates, the dispatcher must
+          # release its auto-install ownership instead of suppressing later scans.
+          $successfulAutoLauncher = $Script:StartWingetAction
+          $Script:StartWingetAction = {
+              param($ListItems, $ActionName, $CmdTemplate, [switch]$NonInteractive)
+              $script:ciAutoInstallAction = [pscustomobject]@{
+                  Items = @($ListItems)
+                  ActionName = [string]$ActionName
+                  NonInteractive = [bool]$NonInteractive
+              }
+              return $false
+          }
+          $script:ciAutoInstallAction = $null
+          $script:WmtAutoInstallActive = $false
+          $script:WingetActiveAction = $null
+          $script:ciGuiLog.Clear()
+          try {
+              Invoke-WmtAutoInstallAvailableUpdates
+              if ($null -eq $script:ciAutoInstallAction -or $script:WmtAutoInstallActive) {
+                  throw 'The production auto-install path did not release ownership when no action started.'
+              }
+              if (@($script:ciGuiLog | Where-Object { $_ -eq 'Auto install stopped because no eligible updates could be started.' }).Count -ne 1) {
+                  throw 'The production auto-install path did not report that no action started.'
+              }
+          }
+          finally {
+              $Script:StartWingetAction = $successfulAutoLauncher
           }
 
           # Repeat with the global switch off. The production dispatcher must

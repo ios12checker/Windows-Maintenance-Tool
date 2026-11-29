@@ -373,7 +373,8 @@ jobs:
                       }, $true))
           Assert-True (@($logGuards | Where-Object { $_.Clauses[0].Item1.Extent.Text -match 'SteamOwnershipEnabled' }).Count -gt 0) 'The Steam ownership diagnostics log is not gated by the duplicate-hiding setting.'
           Assert-True ($source -match '-Enabled \$HideCrossProviderDuplicates') 'Scan preparation does not pass the duplicate-hiding setting to the ownership seed.'
-          Assert-True ($source -match '\$preparationArguments\s*=\s*\[object\[\]\]::new\(4\)') 'Scan preparation does not carry the duplicate-hiding setting.'
+          Assert-True ($source -match '\$preparationArguments\s*=\s*\[object\[\]\]::new\(\d+\)' -and
+            $source -match '\$preparationArguments\[3\]\s*=\s*\$hideCrossProviderDuplicates') 'Scan preparation does not carry the duplicate-hiding setting.'
           Assert-True ($source -match 'if \(\$hideCrossProviderDuplicates\) \{') 'Steam ownership cache work is not gated by the duplicate-hiding setting.'
 
           $fixtureRows = @(
@@ -503,8 +504,8 @@ jobs:
           $npmEnd = $source.IndexOf('# D. CHOCOLATEY WORKER')
           Assert-True ($npmStart -ge 0 -and $npmEnd -gt $npmStart) 'Could not locate the npm worker block.'
           $npmBlock = $source.Substring($npmStart, $npmEnd - $npmStart)
-          $npmLocalStart = $npmBlock.IndexOf('$localEntry = Start-WmtProviderProcess -FileName "cmd" -Arguments "/c npm outdated --json 2>nul"')
-          $npmGlobalStart = $npmBlock.IndexOf('$globalEntry = Start-WmtProviderProcess -FileName "cmd" -Arguments "/c npm outdated -g --json 2>nul"')
+          $npmLocalStart = $npmBlock.IndexOf('$localEntry = Start-WmtProviderCommand -Name "npm" -Arguments "outdated --json" -CaptureError')
+          $npmGlobalStart = $npmBlock.IndexOf('$globalEntry = Start-WmtProviderCommand -Name "npm" -Arguments "outdated -g --json" -CaptureError')
           $npmLocalComplete = $npmBlock.IndexOf('$localResult = Complete-WmtProviderProcess -Entry $localEntry -TimeoutMs 30000')
           $npmGlobalComplete = $npmBlock.IndexOf('$globalResult = Complete-WmtProviderProcess -Entry $globalEntry -TimeoutMs 30000')
           Assert-True ($npmLocalStart -ge 0) 'The npm worker does not start its local check.'
@@ -516,8 +517,8 @@ jobs:
           $pnpmEnd = $source.IndexOf('# I. LEGENDARY / EPIC GAMES WORKER')
           Assert-True ($pnpmStart -ge 0 -and $pnpmEnd -gt $pnpmStart) 'Could not locate the pnpm worker block.'
           $pnpmBlock = $source.Substring($pnpmStart, $pnpmEnd - $pnpmStart)
-          $pnpmLocalStart = $pnpmBlock.IndexOf('$localEntry = Start-WmtProviderProcess -FileName "cmd" -Arguments "/c pnpm outdated --format json 2>nul"')
-          $pnpmGlobalStart = $pnpmBlock.IndexOf('$globalEntry = Start-WmtProviderProcess -FileName "cmd" -Arguments "/c pnpm outdated -g --format json 2>nul"')
+          $pnpmLocalStart = $pnpmBlock.IndexOf('$localEntry = Start-WmtProviderCommand -Name "pnpm" -Arguments "outdated --format json" -CaptureError')
+          $pnpmGlobalStart = $pnpmBlock.IndexOf('$globalEntry = Start-WmtProviderCommand -Name "pnpm" -Arguments "outdated -g --format json" -CaptureError')
           $pnpmLocalComplete = $pnpmBlock.IndexOf('$localResult = Complete-WmtProviderProcess -Entry $localEntry -TimeoutMs 35000')
           $pnpmGlobalComplete = $pnpmBlock.IndexOf('$globalResult = Complete-WmtProviderProcess -Entry $globalEntry -TimeoutMs 15000')
           Assert-True ($pnpmLocalStart -ge 0) 'The pnpm worker does not start its local check.'
@@ -612,6 +613,946 @@ jobs:
 
           Write-Host 'PASS: concurrent provider helpers, parallel npm/pnpm startup, bounded .NET searches, and early deferred winget setup.'
 
+      - name: Test running-application update preflight
+        shell: powershell
+        run: |
+          # The update preflight must map packages to exact installed paths,
+          # expose dependent process trees, protect WMT and its ancestors, and
+          # run before any provider worker starts.
+          $ErrorActionPreference = 'Stop'
+          $repoRoot = (Get-Location).Path
+          $sourcePath = Join-Path $repoRoot 'WMT-GUI.ps1'
+          $source = [System.IO.File]::ReadAllText($sourcePath)
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors -and $parseErrors.Count -gt 0) {
+              throw ('Parse failed: ' + (($parseErrors | ForEach-Object { $_.Message }) -join '; '))
+          }
+
+          function Get-WmtFunctionSource([string]$Name) {
+              $functionAst = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq $Name
+                  }, $true)
+              if (-not $functionAst) { throw "Missing function $Name" }
+              return $functionAst.Extent.Text
+          }
+
+          function Assert-True([bool]$Condition, [string]$Message) {
+              if (-not $Condition) { throw $Message }
+          }
+
+          foreach ($name in @(
+                  'Get-WmtUpdateItemKey',
+                  'Test-WmtUpdateStandardWingetItem',
+                  'Get-WmtUpdateInstalledApplicationEntries',
+                  'Get-WmtUpdateWingetPackageIdFromProductCode',
+                  'Get-WmtUpdateWingetPackageDirectories',
+                  'Get-WmtUpdateExecutablePathFromIcon',
+                  'ConvertFrom-WmtWingetDetailsText',
+                  'Invoke-WmtWingetDetailsCommand',
+                  'Get-WmtUpdateWingetPackageDetails',
+                  'Get-WmtUpdateMsiExecutablePaths',
+                  'Get-WmtUpdatePackageMetadata',
+                  'Test-WmtUpdatePathWithinDirectory',
+                  'Test-WmtUpdatePathEqual',
+                  'Get-WmtUpdateProcessCreationTicks',
+                  'Test-WmtUpdateProcessChildRelationship',
+                  'Test-WmtUpdateProcessIdentityPresent',
+                  'Get-WmtUpdateProtectedProcessIds',
+                  'Get-WmtUpdateDescendantProcessIds',
+                  'Get-WmtUpdateDisconnectedDescendantProcessIds',
+                  'Test-WmtUpdateBlockerTreeTerminationSafety',
+                  'Get-WmtRunningUpdateBlockers',
+                  'Get-WmtUpdateBlockerMessage',
+                  'New-WmtRunningApplicationDialog',
+                  'Show-WmtRunningApplicationDialog',
+                  'Add-WmtUpdateCompletionIssue',
+                  'Set-WmtUpdateLastResultUi',
+                  'Set-WmtUpdateCompletionSummaryUi',
+                  'Clear-WmtUpdateLastResultUi',
+                  'Stop-WmtUpdateBlockerProcesses',
+                  'Invoke-WmtUpdateRunningProcessPreflight'
+              )) {
+              Invoke-Expression (Get-WmtFunctionSource $name)
+          }
+
+          $fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-update-preflight-' + [Guid]::NewGuid().ToString('N'))
+          $packageRoot = Join-Path $fixtureRoot 'Packages'
+          $packageDirectory = Join-Path $packageRoot 'Acme.Tool_Microsoft.Winget.Source_fixture'
+          $ambiguousPackageDirectory = Join-Path $packageRoot 'Acme.Tool_Extra_Microsoft.Winget.Source_fixture'
+          $otherDirectory = Join-Path $fixtureRoot 'Other'
+          $installerDirectory = Join-Path $fixtureRoot 'Installer'
+          $childPackageDirectory = Join-Path $fixtureRoot 'ChildPackage'
+          $msiFixtureDirectory = Join-Path $fixtureRoot 'MsiPackage'
+          $normalExeFixtureDirectory = Join-Path $fixtureRoot 'NormalExePackage'
+          [void][System.IO.Directory]::CreateDirectory($packageDirectory)
+          [void][System.IO.Directory]::CreateDirectory($ambiguousPackageDirectory)
+          [void][System.IO.Directory]::CreateDirectory($otherDirectory)
+          [void][System.IO.Directory]::CreateDirectory($installerDirectory)
+          [void][System.IO.Directory]::CreateDirectory($childPackageDirectory)
+          [void][System.IO.Directory]::CreateDirectory($msiFixtureDirectory)
+          [void][System.IO.Directory]::CreateDirectory($normalExeFixtureDirectory)
+          try {
+              # Installed-application metadata must fail closed. Treating an
+              # unreadable uninstall registry as an empty registry could let
+              # an update start without checking its running executable.
+              $metadataFailureObserved = $false
+              function Get-ChildItem { throw 'simulated installed-metadata failure' }
+              try {
+                  [void](Get-WmtUpdateInstalledApplicationEntries)
+              }
+              catch {
+                  $metadataFailureObserved = ([string]$_.Exception.Message) -match 'Installed application metadata could not be read'
+              }
+              finally {
+                  Remove-Item -LiteralPath 'Function:\Get-ChildItem' -Force -ErrorAction SilentlyContinue
+              }
+              Assert-True $metadataFailureObserved 'Unreadable installed-application metadata did not fail closed.'
+
+              # WinGet details are parsed by exact package id. Display names and
+              # package-id prefixes must never create an installed-path mapping.
+              $detailsFixtureText = @(
+                  '(1/2) Sample Tool [Acme.Sample]'
+                  'Version: 1.0'
+                  'Product Code: {11111111-2222-3333-4444-555555555555}'
+                  'Installer Category: msi'
+                  'Installed Location: C:\Fixture\Sample'
+                  'Origin Source: winget'
+                  'Available Upgrades:'
+                  '  winget [2.0.0]'
+                  '(2/2) Other Tool [Acme.Other]'
+                  'Version: 3.0'
+                  'Product Code: other-product'
+                  'Installer Category: exe'
+                  'Installed Location: C:\Fixture\Other'
+              ) -join [Environment]::NewLine
+              $parsedDetails = @(ConvertFrom-WmtWingetDetailsText -Text $detailsFixtureText)
+              Assert-True ($parsedDetails.Count -eq 2) 'WinGet details parsing did not retain exactly the two package records.'
+              Assert-True ([string]$parsedDetails[0].Id -eq 'Acme.Sample') 'WinGet details parsing did not use the exact package id.'
+              Assert-True ([string]$parsedDetails[0].InstallerCategory -eq 'msi') 'The WinGet installer category was not parsed.'
+              Assert-True ([string]$parsedDetails[0].ProductCode -eq '{11111111-2222-3333-4444-555555555555}') 'The WinGet product code was not parsed.'
+              Assert-True ([string]$parsedDetails[0].InstalledLocation -eq 'C:\Fixture\Sample') 'The WinGet installed location was not parsed.'
+              Assert-True (@($parsedDetails | Where-Object { [string]$_.Id -eq '2.0.0' }).Count -eq 0) 'An available-upgrade version was parsed as a package id.'
+
+              # A normal MSI is mapped through its exact product code and the
+              # Windows Installer component table, not through its display name.
+              $msiFixtureProductCode = '{FEDCBA98-7654-3210-ABCD-EF0123456789}'
+              $msiFixtureExecutable = Join-Path $msiFixtureDirectory 'tool.exe'
+              [System.IO.File]::WriteAllText($msiFixtureExecutable, 'fixture', [System.Text.UTF8Encoding]::new($false))
+              function Get-WmtUpdateMsiExecutablePaths {
+                  param([string]$ProductCode)
+                  if ($ProductCode -eq $msiFixtureProductCode) { return @($msiFixtureExecutable) }
+                  throw 'unexpected MSI product code'
+              }
+              try {
+                  $msiDetailsFixture = [pscustomobject]@{
+                      Id = 'Acme.Msi'
+                      Name = 'Unrelated Display Name'
+                      ProductCode = $msiFixtureProductCode
+                      InstallerCategory = 'msi'
+                      InstalledLocation = ''
+                  }
+                  $msiMetadata = Get-WmtUpdatePackageMetadata `
+                      -Item ([pscustomobject]@{ Source = 'winget'; Name = 'Completely Different Name'; Id = 'Acme.Msi' }) `
+                      -InstalledEntries @() `
+                      -WingetDetails @($msiDetailsFixture)
+                  Assert-True ([bool]$msiMetadata.MappingVerified) 'The exact MSI product-code mapping was not verified.'
+                  Assert-True (@($msiMetadata.ExecutablePaths) -contains $msiFixtureExecutable) 'The exact MSI executable path was not retained.'
+
+                  $unmatchedMsiMetadata = Get-WmtUpdatePackageMetadata `
+                      -Item ([pscustomobject]@{ Source = 'winget'; Name = 'Unrelated Display Name'; Id = 'Acme.NotMapped' }) `
+                      -InstalledEntries @() `
+                      -WingetDetails @($msiDetailsFixture)
+                  Assert-True (-not [bool]$unmatchedMsiMetadata.MappingVerified) 'A display-name-only MSI registration was treated as an exact package mapping.'
+                  Assert-True (@($unmatchedMsiMetadata.ExecutablePaths).Count -eq 0) 'A display-name-only MSI registration exposed an executable path.'
+              }
+              finally {
+                  Remove-Item -LiteralPath 'Function:\Get-WmtUpdateMsiExecutablePaths' -Force -ErrorAction SilentlyContinue
+                  Invoke-Expression (Get-WmtFunctionSource 'Get-WmtUpdateMsiExecutablePaths')
+              }
+
+              $normalExeDetailsFixture = [pscustomobject]@{
+                  Id = 'Acme.NormalExe'
+                  Name = 'Normal EXE'
+                  ProductCode = 'normal-exe-product'
+                  InstallerCategory = 'exe'
+                  InstalledLocation = $normalExeFixtureDirectory
+              }
+              $normalExeMetadata = Get-WmtUpdatePackageMetadata `
+                  -Item ([pscustomobject]@{ Source = 'winget'; Name = 'Normal EXE'; Id = 'Acme.NormalExe' }) `
+                  -InstalledEntries @() `
+                  -WingetDetails @($normalExeDetailsFixture)
+              Assert-True ([bool]$normalExeMetadata.MappingVerified) 'The exact normal EXE installed-location mapping was not verified.'
+              Assert-True (@($normalExeMetadata.Directories) -contains $normalExeFixtureDirectory) 'The exact normal EXE installed location was not retained.'
+
+              $identityProcess = [pscustomobject]@{
+                  ProcessId = 321
+                  Name = 'identity-fixture.exe'
+                  ExecutablePath = 'C:\fixture\identity-fixture.exe'
+                  CreationDate = ([datetime]'2026-01-01T00:00:00Z')
+              }
+              $identitySnapshot = @($identityProcess)
+              $identityTicks = Get-WmtUpdateProcessCreationTicks -Process $identityProcess
+              Assert-True (Test-WmtUpdateProcessIdentityPresent `
+                      -ProcessSnapshot $identitySnapshot `
+                      -ProcessId 321 `
+                      -ExpectedPath 'C:\fixture\identity-fixture.exe' `
+                      -ExpectedCreationTicks $identityTicks) 'The exact process identity was not recognized.'
+              Assert-True (-not (Test-WmtUpdateProcessIdentityPresent `
+                      -ProcessSnapshot $identitySnapshot `
+                      -ProcessId 321 `
+                      -ExpectedPath 'C:\fixture\other-fixture.exe' `
+                      -ExpectedCreationTicks $identityTicks)) 'A mismatched executable path was accepted as the same process.'
+              Assert-True (-not (Test-WmtUpdateProcessIdentityPresent `
+                      -ProcessSnapshot $identitySnapshot `
+                      -ProcessId 321 `
+                      -ExpectedPath 'C:\fixture\identity-fixture.exe' `
+                      -ExpectedCreationTicks 0)) 'A process without a verified start time was accepted.'
+
+              # Parent/child relationships must be time-ordered and cycle-safe.
+              # A stale reused parent PID must never become a termination tree.
+              $parentFixture = [pscustomobject]@{
+                  ProcessId = 400; ParentProcessId = 0; Name = 'parent.exe'
+                  ExecutablePath = 'C:\fixture\parent.exe'
+                  CreationDate = ([datetime]'2026-01-01T00:00:00Z')
+              }
+              $childFixture = [pscustomobject]@{
+                  ProcessId = 401; ParentProcessId = 400; Name = 'child.exe'
+                  ExecutablePath = 'C:\fixture\child.exe'
+                  CreationDate = ([datetime]'2026-01-01T00:00:01Z')
+              }
+              $staleChildFixture = [pscustomobject]@{
+                  ProcessId = 402; ParentProcessId = 400; Name = 'stale.exe'
+                  ExecutablePath = 'C:\fixture\stale.exe'
+                  CreationDate = ([datetime]'2025-12-31T23:59:59Z')
+              }
+              Assert-True (Test-WmtUpdateProcessChildRelationship -ParentProcess $parentFixture -ChildProcess $childFixture) 'A valid child relationship was rejected.'
+              Assert-True (-not (Test-WmtUpdateProcessChildRelationship -ParentProcess $parentFixture -ChildProcess $staleChildFixture)) 'A stale parent PID relationship was accepted.'
+              $cycleSnapshot = @(
+                  $parentFixture,
+                  ([pscustomobject]@{
+                      ProcessId = 401; ParentProcessId = 400; Name = 'child.exe'
+                      ExecutablePath = 'C:\fixture\child.exe'
+                      CreationDate = ([datetime]'2026-01-01T00:00:00Z')
+                  }),
+                  ([pscustomobject]@{
+                      ProcessId = 400; ParentProcessId = 401; Name = 'parent.exe'
+                      ExecutablePath = 'C:\fixture\parent.exe'
+                      CreationDate = ([datetime]'2026-01-01T00:00:00Z')
+                  })
+              )
+              $cycleWatch = [Diagnostics.Stopwatch]::StartNew()
+              $cycleProtectedIds = @(Get-WmtUpdateProtectedProcessIds -ProcessSnapshot $cycleSnapshot -CurrentProcessId 400)
+              $cycleWatch.Stop()
+              Assert-True ($cycleWatch.Elapsed.TotalSeconds -lt 2) 'A cyclic parent chain stalled protected-process discovery.'
+              Assert-True ($cycleProtectedIds -contains 400 -and $cycleProtectedIds -contains 401) 'A cyclic parent chain did not protect every discovered ancestor.'
+              $unsafeTree = Test-WmtUpdateBlockerTreeTerminationSafety `
+                  -RootProcessId 400 `
+                  -RootExpectedPath 'C:\fixture\parent.exe' `
+                  -RootExpectedCreationTicks (Get-WmtUpdateProcessCreationTicks -Process $parentFixture) `
+                  -ProcessSnapshot @($parentFixture, $staleChildFixture)
+              Assert-True (-not [bool]$unsafeTree.Safe) 'A stale child PID made an approved termination tree safe.'
+
+              # A successful taskkill exit code is not enough to continue an
+              # update. If the post-kill process snapshot cannot be read, the
+              # affected package must remain blocked.
+              $verificationFixtureScript = Join-Path $fixtureRoot 'verification-fixture.ps1'
+              [System.IO.File]::WriteAllText(
+                  $verificationFixtureScript,
+                  "Start-Sleep -Seconds 30`r`n",
+                  [System.Text.UTF8Encoding]::new($false)
+              )
+              $verificationFixtureProcess = $null
+              $script:testVerificationSnapshot = @()
+              $script:testCimCallCount = 0
+              try {
+                  $verificationFixtureProcess = Start-Process `
+                      -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+                      -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $verificationFixtureScript) `
+                      -WindowStyle Hidden `
+                      -PassThru
+                  Start-Sleep -Milliseconds 300
+                  $script:testVerificationSnapshot = @(Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $verificationFixtureProcess.Id))
+                  Assert-True ($script:testVerificationSnapshot.Count -eq 1) 'The verification fixture process could not be inspected.'
+                  $verificationFixtureRecord = $script:testVerificationSnapshot[0]
+                  $verificationFixtureTicks = Get-WmtUpdateProcessCreationTicks -Process $verificationFixtureRecord
+                  $verificationBlocker = [pscustomobject]@{
+                      ProcessId = [int]$verificationFixtureProcess.Id
+                      ProcessName = [string]$verificationFixtureRecord.Name
+                      ExecutablePath = [string]$verificationFixtureRecord.ExecutablePath
+                      CreationTicks = $verificationFixtureTicks
+                      PackageKeys = @('winget|acme.verification')
+                      DependentProcesses = @()
+                  }
+
+                  function Get-CimInstance {
+                      [CmdletBinding()]
+                      param([Parameter(Position = 0)][string]$ClassName)
+                      $script:testCimCallCount++
+                      if ($script:testCimCallCount -eq 1) {
+                          return @($script:testVerificationSnapshot)
+                      }
+                      throw 'simulated post-kill snapshot failure'
+                  }
+                  function Get-WmtUpdateProtectedProcessIds {
+                      param($ProcessSnapshot, [int]$CurrentProcessId = 0)
+                      return @()
+                  }
+                  $verificationStopResults = @(Stop-WmtUpdateBlockerProcesses -Blockers @($verificationBlocker))
+                  Assert-True ($verificationStopResults.Count -eq 1) 'The verification fixture did not produce one termination result.'
+                  Assert-True (-not [bool]$verificationStopResults[0].Stopped) 'An unverifiable post-kill process state allowed the update to continue.'
+                  Assert-True ([string]$verificationStopResults[0].Error -match 'could not be confirmed stopped') 'The unverifiable post-kill process state did not report a confirmation failure.'
+                  Assert-True (-not (Get-Process -Id $verificationFixtureProcess.Id -ErrorAction SilentlyContinue)) 'The validated taskkill operation did not terminate the test-owned fixture process.'
+              }
+              finally {
+                  Remove-Item -LiteralPath 'Function:\Get-CimInstance' -Force -ErrorAction SilentlyContinue
+                  Remove-Item -LiteralPath 'Function:\Get-WmtUpdateProtectedProcessIds' -Force -ErrorAction SilentlyContinue
+                  Invoke-Expression (Get-WmtFunctionSource 'Get-WmtUpdateProtectedProcessIds')
+                  if ($verificationFixtureProcess) {
+                      Stop-Process -Id $verificationFixtureProcess.Id -Force -ErrorAction SilentlyContinue
+                  }
+              }
+
+              # A fully verified termination must report success and allow the
+              # affected update to continue.
+              $successfulFixtureProcess = $null
+              $script:testSuccessfulSnapshot = @()
+              $script:testSuccessfulCimCallCount = 0
+              try {
+                  $successfulFixtureProcess = Start-Process `
+                      -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+                      -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $verificationFixtureScript) `
+                      -WindowStyle Hidden `
+                      -PassThru
+                  Start-Sleep -Milliseconds 300
+                  $script:testSuccessfulSnapshot = @(Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $successfulFixtureProcess.Id))
+                  Assert-True ($script:testSuccessfulSnapshot.Count -eq 1) 'The successful verification fixture process could not be inspected.'
+                  $successfulFixtureRecord = $script:testSuccessfulSnapshot[0]
+                  $successfulBlocker = [pscustomobject]@{
+                      ProcessId = [int]$successfulFixtureProcess.Id
+                      ProcessName = [string]$successfulFixtureRecord.Name
+                      ExecutablePath = [string]$successfulFixtureRecord.ExecutablePath
+                      CreationTicks = (Get-WmtUpdateProcessCreationTicks -Process $successfulFixtureRecord)
+                      PackageKeys = @('winget|acme.successful')
+                      DependentProcesses = @()
+                  }
+                  function Get-CimInstance {
+                      [CmdletBinding()]
+                      param([Parameter(Position = 0)][string]$ClassName)
+                      $script:testSuccessfulCimCallCount++
+                      if ($script:testSuccessfulCimCallCount -eq 1) {
+                          return @($script:testSuccessfulSnapshot)
+                      }
+                      return @()
+                  }
+                  function Get-WmtUpdateProtectedProcessIds {
+                      param($ProcessSnapshot, [int]$CurrentProcessId = 0)
+                      return @()
+                  }
+                  $successfulStopResults = @(Stop-WmtUpdateBlockerProcesses -Blockers @($successfulBlocker))
+                  Assert-True ($successfulStopResults.Count -eq 1 -and [bool]$successfulStopResults[0].Stopped) 'A fully verified process-tree termination did not report success.'
+                  Assert-True (-not (Get-Process -Id $successfulFixtureProcess.Id -ErrorAction SilentlyContinue)) 'The successful verification fixture process was not terminated.'
+              }
+              finally {
+                  Remove-Item -LiteralPath 'Function:\Get-CimInstance' -Force -ErrorAction SilentlyContinue
+                  Remove-Item -LiteralPath 'Function:\Get-WmtUpdateProtectedProcessIds' -Force -ErrorAction SilentlyContinue
+                  Invoke-Expression (Get-WmtFunctionSource 'Get-WmtUpdateProtectedProcessIds')
+                  if ($successfulFixtureProcess) {
+                      Stop-Process -Id $successfulFixtureProcess.Id -Force -ErrorAction SilentlyContinue
+                  }
+              }
+
+              # If the root exits before taskkill but a dependent remains, the
+              # affected update must still be blocked.
+              $survivingDependent = [pscustomobject]@{
+                  ProcessId = 1001
+                  ParentProcessId = 1000
+                  Name = 'surviving-dependent.exe'
+                  ExecutablePath = 'C:\fixture\surviving-dependent.exe'
+                  CreationDate = ([datetime]'2026-01-01T00:00:01Z')
+              }
+              $script:testSurvivingSnapshot = @($survivingDependent)
+              function Get-CimInstance {
+                  [CmdletBinding()]
+                  param([Parameter(Position = 0)][string]$ClassName)
+                  return @($script:testSurvivingSnapshot)
+              }
+              try {
+                  $survivingBlocker = [pscustomobject]@{
+                      ProcessId = 1000
+                      ProcessName = 'exited-root.exe'
+                      ExecutablePath = 'C:\fixture\exited-root.exe'
+                      CreationTicks = (Get-WmtUpdateProcessCreationTicks -Process $survivingDependent)
+                      PackageKeys = @('winget|acme.surviving')
+                      DependentProcesses = @([pscustomobject]@{
+                              ProcessId = 1001
+                              ProcessName = 'surviving-dependent.exe'
+                              ExecutablePath = 'C:\fixture\surviving-dependent.exe'
+                              CreationTicks = (Get-WmtUpdateProcessCreationTicks -Process $survivingDependent)
+                          })
+                  }
+                  $survivingStopResults = @(Stop-WmtUpdateBlockerProcesses -Blockers @($survivingBlocker))
+                  Assert-True ($survivingStopResults.Count -eq 1 -and -not [bool]$survivingStopResults[0].Stopped) 'A surviving dependent process did not block the affected update.'
+                  Assert-True ([string]$survivingStopResults[0].Error -match 'surviving-dependent\.exe') 'The surviving dependent process was not reported in the termination failure.'
+              }
+              finally {
+                  Remove-Item -LiteralPath 'Function:\Get-CimInstance' -Force -ErrorAction SilentlyContinue
+              }
+
+              # A reused PID whose executable path changed must never be sent
+              # to taskkill.
+              $changedPathProcess = [pscustomobject]@{
+                  ProcessId = 1100
+                  ParentProcessId = 0
+                  Name = 'replacement.exe'
+                  ExecutablePath = 'C:\fixture\replacement.exe'
+                  CreationDate = ([datetime]'2026-01-01T00:00:02Z')
+              }
+              $script:testChangedPathSnapshot = @($changedPathProcess)
+              function Get-CimInstance {
+                  [CmdletBinding()]
+                  param([Parameter(Position = 0)][string]$ClassName)
+                  return @($script:testChangedPathSnapshot)
+              }
+              try {
+                  $changedPathBlocker = [pscustomobject]@{
+                      ProcessId = 1100
+                      ProcessName = 'original.exe'
+                      ExecutablePath = 'C:\fixture\original.exe'
+                      CreationTicks = (Get-WmtUpdateProcessCreationTicks -Process $changedPathProcess)
+                      PackageKeys = @('winget|acme.changed')
+                      DependentProcesses = @()
+                  }
+                  $changedPathStopResults = @(Stop-WmtUpdateBlockerProcesses -Blockers @($changedPathBlocker))
+                  Assert-True ($changedPathStopResults.Count -eq 1 -and -not [bool]$changedPathStopResults[0].Stopped) 'A reused PID with a changed executable path was not blocked.'
+                  Assert-True ([string]$changedPathStopResults[0].Error -match 'executable path changed') 'A reused PID with a changed executable path did not report the validation failure.'
+              }
+              finally {
+                  Remove-Item -LiteralPath 'Function:\Get-CimInstance' -Force -ErrorAction SilentlyContinue
+              }
+
+              # A surviving grandchild can become disconnected when its parent
+              # exits during taskkill. It must still be found through the known
+              # tree membership instead of a walk from the dead root.
+              $disconnectedSnapshot = @([pscustomobject]@{
+                      ProcessId = 1302
+                      ParentProcessId = 1301
+                      Name = 'disconnected-grandchild.exe'
+                      ExecutablePath = 'C:\fixture\disconnected-grandchild.exe'
+                      CreationDate = ([datetime]'2026-01-01T00:00:02Z')
+                  })
+              $disconnectedIds = @(Get-WmtUpdateDisconnectedDescendantProcessIds `
+                      -RootProcessId 1300 `
+                      -KnownProcessIds @(1301) `
+                      -ProcessSnapshot $disconnectedSnapshot)
+              Assert-True ($disconnectedIds -contains 1302) 'A grandchild with an exited parent was not discovered as a disconnected descendant.'
+
+              $disconnectedFixtureProcess = $null
+              $script:testDisconnectedFirstSnapshot = @()
+              $script:testDisconnectedCimCallCount = 0
+              try {
+                  $disconnectedFixtureProcess = Start-Process `
+                      -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+                      -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $verificationFixtureScript) `
+                      -WindowStyle Hidden `
+                      -PassThru
+                  Start-Sleep -Milliseconds 300
+                  $script:testDisconnectedFirstSnapshot = @(Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $disconnectedFixtureProcess.Id))
+                  Assert-True ($script:testDisconnectedFirstSnapshot.Count -eq 1) 'The disconnected-grandchild fixture process could not be inspected.'
+                  $disconnectedRootRecord = $script:testDisconnectedFirstSnapshot[0]
+                  $script:testDisconnectedGrandchild = [pscustomobject]@{
+                      ProcessId = 1402
+                      ParentProcessId = 1401
+                      Name = 'disconnected-grandchild.exe'
+                      ExecutablePath = 'C:\fixture\disconnected-grandchild.exe'
+                      CreationDate = ([datetime]'2026-01-01T00:00:02Z')
+                  }
+                  function Get-CimInstance {
+                      [CmdletBinding()]
+                      param([Parameter(Position = 0)][string]$ClassName)
+                      $script:testDisconnectedCimCallCount++
+                      if ($script:testDisconnectedCimCallCount -eq 1) {
+                          return @($script:testDisconnectedFirstSnapshot)
+                      }
+                      return @($script:testDisconnectedGrandchild)
+                  }
+                  function Get-WmtUpdateProtectedProcessIds {
+                      param($ProcessSnapshot, [int]$CurrentProcessId = 0)
+                      return @()
+                  }
+                  $disconnectedBlocker = [pscustomobject]@{
+                      ProcessId = [int]$disconnectedFixtureProcess.Id
+                      ProcessName = [string]$disconnectedRootRecord.Name
+                      ExecutablePath = [string]$disconnectedRootRecord.ExecutablePath
+                      CreationTicks = (Get-WmtUpdateProcessCreationTicks -Process $disconnectedRootRecord)
+                      PackageKeys = @('winget|acme.disconnected')
+                      DependentProcesses = @([pscustomobject]@{
+                              ProcessId = 1401
+                              ProcessName = 'exited-child.exe'
+                              ExecutablePath = 'C:\fixture\exited-child.exe'
+                              CreationTicks = 1
+                          })
+                  }
+                  $disconnectedStopResults = @(Stop-WmtUpdateBlockerProcesses -Blockers @($disconnectedBlocker))
+                  Assert-True ($disconnectedStopResults.Count -eq 1 -and -not [bool]$disconnectedStopResults[0].Stopped) 'A disconnected surviving grandchild did not block the affected update.'
+                  Assert-True ([string]$disconnectedStopResults[0].Error -match 'disconnected-grandchild\.exe') 'The disconnected surviving grandchild was not reported in the termination failure.'
+              }
+              finally {
+                  Remove-Item -LiteralPath 'Function:\Get-CimInstance' -Force -ErrorAction SilentlyContinue
+                  Remove-Item -LiteralPath 'Function:\Get-WmtUpdateProtectedProcessIds' -Force -ErrorAction SilentlyContinue
+                  Invoke-Expression (Get-WmtFunctionSource 'Get-WmtUpdateProtectedProcessIds')
+                  if ($disconnectedFixtureProcess) {
+                      Stop-Process -Id $disconnectedFixtureProcess.Id -Force -ErrorAction SilentlyContinue
+                  }
+              }
+
+              $primaryItem = [pscustomobject]@{ Source = 'winget'; Name = 'Acme Tool'; Id = 'Acme.Tool' }
+              $aliasItem = [pscustomobject]@{ Source = 'winget'; Name = 'Acme Tool Alias'; Id = 'Acme.Alias' }
+              $childItem = [pscustomobject]@{ Source = 'winget'; Name = 'Acme Child Tool'; Id = 'Acme.Child' }
+              $customItem = [pscustomobject]@{
+                  Source = 'winget'
+                  Name = 'Acme Tool'
+                  Id = 'Acme.Tool'
+                  CustomUpdateCommand = 'custom update command'
+              }
+              $nonWingetItem = [pscustomobject]@{ Source = 'npm (global)'; Name = 'acme-tool'; Id = 'acme-tool' }
+
+              $installedEntries = @(
+                  [pscustomobject]@{
+                      DisplayName = 'Acme Tool'
+                      ProductCode = 'Acme.Tool_Microsoft.Winget.Source_fixture'
+                      InstallLocation = $packageDirectory
+                      DisplayIcon = (Join-Path $packageDirectory 'acme-tool.exe')
+                      UninstallString = 'winget uninstall --product-code Acme.Tool_Microsoft.Winget.Source_fixture'
+                      WinGetPackageIdentifier = 'Acme.Tool'
+                      WinGetSourceIdentifier = 'Microsoft.Winget.Source_fixture'
+                  },
+                  [pscustomobject]@{
+                      DisplayName = 'Acme Tool Alias'
+                      ProductCode = 'Acme.Alias_Microsoft.Winget.Source_fixture'
+                      InstallLocation = $packageDirectory
+                      DisplayIcon = ''
+                      UninstallString = 'winget uninstall --product-code Acme.Alias_Microsoft.Winget.Source_fixture'
+                      WinGetPackageIdentifier = 'Acme.Alias'
+                      WinGetSourceIdentifier = 'Microsoft.Winget.Source_fixture'
+                  },
+                  [pscustomobject]@{
+                      DisplayName = 'Acme Tool'
+                      ProductCode = 'Different.Product'
+                      InstallLocation = $otherDirectory
+                      DisplayIcon = (Join-Path $otherDirectory 'acme-tool.exe')
+                      UninstallString = ''
+                  },
+                  [pscustomobject]@{
+                      DisplayName = 'Acme Tool Extra'
+                      ProductCode = 'Acme.Tool_Extra_Microsoft.Winget.Source_fixture'
+                      InstallLocation = $otherDirectory
+                      DisplayIcon = ''
+                      UninstallString = ''
+                      WinGetPackageIdentifier = 'Acme.Tool_Extra'
+                      WinGetSourceIdentifier = 'Microsoft.Winget.Source_fixture'
+                  },
+                  [pscustomobject]@{
+                      DisplayName = 'Acme Installer'
+                      ProductCode = '{01234567-89AB-CDEF-0123-456789ABCDEF}'
+                      InstallLocation = $installerDirectory
+                      DisplayIcon = (Join-Path $installerDirectory 'installer.exe')
+                      UninstallString = 'MsiExec.exe /x {01234567-89AB-CDEF-0123-456789ABCDEF}'
+                      WinGetPackageIdentifier = 'Acme.Installer'
+                      WinGetSourceIdentifier = 'Microsoft.Winget.Source_fixture'
+                  },
+                  [pscustomobject]@{
+                      DisplayName = 'Acme Child Tool'
+                      ProductCode = 'Acme.Child_Microsoft.Winget.Source_fixture'
+                      InstallLocation = $childPackageDirectory
+                      DisplayIcon = (Join-Path $childPackageDirectory 'helper.exe')
+                      UninstallString = 'winget uninstall --product-code Acme.Child_Microsoft.Winget.Source_fixture'
+                      WinGetPackageIdentifier = 'Acme.Child'
+                      WinGetSourceIdentifier = 'Microsoft.Winget.Source_fixture'
+                  }
+              )
+
+              $primaryMetadata = Get-WmtUpdatePackageMetadata `
+                  -Item $primaryItem `
+                  -InstalledEntries $installedEntries `
+                  -WingetPackageRoot $packageRoot
+              Assert-True (@($primaryMetadata.Directories) -contains $packageDirectory) 'The WinGet package directory was not resolved from installed metadata.'
+              Assert-True (-not (@($primaryMetadata.Directories) -contains $ambiguousPackageDirectory)) 'A package-id prefix claimed another package''s WinGet directory.'
+              Assert-True (@($primaryMetadata.ExecutablePaths).Count -eq 1) 'The registry icon was not retained as one exact executable path.'
+
+              $installerMetadata = Get-WmtUpdatePackageMetadata `
+                  -Item ([pscustomobject]@{ Source = 'winget'; Name = 'Acme Installer'; Id = 'Acme.Installer' }) `
+                  -InstalledEntries $installedEntries `
+                  -WingetPackageRoot $packageRoot
+              Assert-True (@($installerMetadata.Directories) -contains $installerDirectory) 'A standard installer with a GUID product code was not mapped through WinGetPackageIdentifier.'
+              Assert-True (@($installerMetadata.ExecutablePaths) -contains (Join-Path $installerDirectory 'installer.exe')) 'The standard installer icon was not retained as an exact executable path.'
+
+              $displayOnlyMetadata = Get-WmtUpdatePackageMetadata `
+                  -Item ([pscustomobject]@{ Source = 'winget'; Name = 'Acme Tool'; Id = 'Acme.DisplayOnly' }) `
+                  -InstalledEntries $installedEntries `
+                  -WingetPackageRoot $packageRoot
+              Assert-True (@($displayOnlyMetadata.Directories).Count -eq 0 -and @($displayOnlyMetadata.ExecutablePaths).Count -eq 0) 'A display-name-only registry entry was treated as an exact package mapping.'
+
+              $prefixMetadata = Get-WmtUpdatePackageMetadata `
+                  -Item ([pscustomobject]@{ Source = 'winget'; Name = 'Acme Tool Extra'; Id = 'Acme.Tool' }) `
+                  -InstalledEntries $installedEntries `
+                  -WingetPackageRoot $packageRoot
+              Assert-True (-not (@($prefixMetadata.Directories) -contains $otherDirectory)) 'A partial package-id prefix was treated as an exact product-code match.'
+
+              $uninstallMetadata = Get-WmtUpdatePackageMetadata `
+                  -Item ([pscustomobject]@{ Source = 'winget'; Name = 'Uninstall Metadata'; Id = 'Acme.Uninstall' }) `
+                  -InstalledEntries @([pscustomobject]@{
+                          DisplayName = 'Uninstall Metadata'
+                          ProductCode = ''
+                          InstallLocation = $packageDirectory
+                          DisplayIcon = ''
+                          UninstallString = 'winget uninstall --product-code Acme.Uninstall_Microsoft.Winget.Source_fixture'
+                      }) `
+                  -WingetPackageRoot $packageRoot
+              Assert-True (@($uninstallMetadata.Directories) -contains $packageDirectory) 'The exact WinGet product code in UninstallString was not resolved.'
+
+              $processSnapshot = @(
+                  [pscustomobject]@{
+                      ProcessId = 10; ParentProcessId = 0; Name = 'wmt-host.exe'
+                      ExecutablePath = (Join-Path $packageDirectory 'wmt-host.exe')
+                      CreationDate = ([datetime]'2026-01-01T00:00:00Z')
+                  },
+                  [pscustomobject]@{
+                      ProcessId = 50; ParentProcessId = 10; Name = 'wmt.exe'
+                      ExecutablePath = (Join-Path $packageDirectory 'wmt.exe')
+                      CreationDate = ([datetime]'2026-01-01T00:00:01Z')
+                  },
+                  [pscustomobject]@{
+                      ProcessId = 51; ParentProcessId = 50; Name = 'wmt-helper.exe'
+                      ExecutablePath = (Join-Path $packageDirectory 'wmt-helper.exe')
+                      CreationDate = ([datetime]'2026-01-01T00:00:01Z')
+                  },
+                  [pscustomobject]@{
+                      ProcessId = 100; ParentProcessId = 10; Name = 'acme-tool.exe'
+                      ExecutablePath = (Join-Path $packageDirectory 'acme-tool.exe')
+                      CreationDate = ([datetime]'2026-01-01T00:00:02Z')
+                  },
+                  [pscustomobject]@{
+                      ProcessId = 101; ParentProcessId = 100; Name = 'helper.exe'
+                      ExecutablePath = (Join-Path $childPackageDirectory 'helper.exe')
+                      CreationDate = ([datetime]'2026-01-01T00:00:03Z')
+                  },
+                  [pscustomobject]@{
+                      ProcessId = 102; ParentProcessId = 101; Name = 'shell.exe'
+                      ExecutablePath = (Join-Path $fixtureRoot 'shell.exe')
+                      CreationDate = ([datetime]'2026-01-01T00:00:04Z')
+                  },
+                  [pscustomobject]@{
+                      ProcessId = 200; ParentProcessId = 0; Name = 'acme-tool.exe'
+                      ExecutablePath = (Join-Path $otherDirectory 'acme-tool.exe')
+                      CreationDate = ([datetime]'2026-01-01T00:00:05Z')
+                  }
+              )
+
+              $protectedIds = @(Get-WmtUpdateProtectedProcessIds -ProcessSnapshot $processSnapshot -CurrentProcessId 50)
+              Assert-True ($protectedIds -contains 50 -and $protectedIds -contains 51 -and $protectedIds -contains 10) 'WMT, its child helper, or its ancestor process was not protected.'
+
+              $blockers = @(Get-WmtRunningUpdateBlockers `
+                      -Items @($primaryItem, $aliasItem) `
+                      -ProcessSnapshot $processSnapshot `
+                      -InstalledEntries $installedEntries `
+                      -WingetPackageRoot $packageRoot `
+                      -CurrentProcessId 50)
+              Assert-True ($blockers.Count -eq 1) 'The shared running process was not deduplicated to one blocker.'
+              Assert-True ([int]$blockers[0].ProcessId -eq 100) 'The exact installed-path match selected the wrong process.'
+              Assert-True (@($blockers[0].PackageNames).Count -eq 2) 'The shared blocker did not retain both package associations.'
+              Assert-True (@($blockers[0].PackageIds) -contains 'Acme.Tool' -and @($blockers[0].PackageIds) -contains 'Acme.Alias') 'The shared blocker did not retain both package IDs.'
+              Assert-True (@($blockers[0].DependentProcessIds) -contains 101 -and @($blockers[0].DependentProcessIds) -contains 102) 'Dependent process descendants were not discovered.'
+              Assert-True (@($blockers[0].DependentProcessNames) -contains 'helper.exe' -and @($blockers[0].DependentProcessNames) -contains 'shell.exe') 'Dependent process names were not retained.'
+              Assert-True (@($blockers[0].ProcessId) -notcontains 50 -and @($blockers[0].ProcessId) -notcontains 51 -and @($blockers[0].ProcessId) -notcontains 10) 'A protected WMT process was reported as an update blocker.'
+              Assert-True (@($blockers[0].ProcessId) -notcontains 200) 'A same-named process outside the installed path was reported as a blocker.'
+
+              $treeBlockers = @(Get-WmtRunningUpdateBlockers `
+                      -Items @($primaryItem, $childItem) `
+                      -ProcessSnapshot $processSnapshot `
+                      -InstalledEntries $installedEntries `
+                      -WingetPackageRoot $packageRoot `
+                      -CurrentProcessId 50)
+              Assert-True ($treeBlockers.Count -eq 1 -and [int]$treeBlockers[0].ProcessId -eq 100) 'An ancestor and descendant blocker were not collapsed to their root process.'
+              Assert-True (@($treeBlockers[0].PackageIds) -contains 'Acme.Tool' -and @($treeBlockers[0].PackageIds) -contains 'Acme.Child') 'Collapsing a descendant blocker discarded its package ownership.'
+
+              $customBlockers = @(Get-WmtRunningUpdateBlockers `
+                      -Items @($customItem) `
+                      -ProcessSnapshot $processSnapshot `
+                      -InstalledEntries $installedEntries `
+                      -WingetPackageRoot $packageRoot `
+                      -CurrentProcessId 50)
+              Assert-True ($customBlockers.Count -eq 0) 'A package with a custom update command was included in process preflight.'
+
+              $nonWingetBlockers = @(Get-WmtRunningUpdateBlockers `
+                      -Items @($nonWingetItem) `
+                      -ProcessSnapshot $processSnapshot `
+                      -InstalledEntries $installedEntries `
+                      -WingetPackageRoot $packageRoot `
+                      -CurrentProcessId 50)
+              Assert-True ($nonWingetBlockers.Count -eq 0) 'A non-WinGet package was included in the WinGet process preflight.'
+
+              $message = Get-WmtUpdateBlockerMessage -Blockers $blockers
+              Assert-True ($message -match 'Acme Tool' -and $message -match 'PID 100') 'The approval prompt omitted the package or PID.'
+              Assert-True ($message -match 'helper\.exe \(PID 101\)') 'The approval prompt omitted dependent process details.'
+
+              # Exercise the decision flow without touching a real process. The
+              # unattended path must skip blockers, No must skip them, a failed
+              # approved termination must skip them, and a successful approved
+              # termination must allow the update to continue.
+              Add-Type -AssemblyName PresentationFramework
+              $script:testBlockerMode = 'block'
+              $script:testStopSucceeds = $true
+              $script:testPromptAnswer = 'Skip'
+              $script:testPreflightLog = [System.Collections.Generic.List[string]]::new()
+              function Get-WmtUpdateInstalledApplicationEntries { return @() }
+              $script:testMetadataFailureIds = @()
+              function Get-WmtUpdateWingetPackageDetails {
+                  param([string[]]$PackageIds = @())
+                  return @()
+              }
+              function Get-WmtUpdatePackageMetadata {
+                  param(
+                      $Item,
+                      [object[]]$InstalledEntries = @(),
+                      [string]$WingetPackageRoot = '',
+                      [object[]]$WingetDetails = @(),
+                      [string]$WingetDetailsError = ''
+                  )
+                  $mappingFailed = @($script:testMetadataFailureIds) -contains [string]$Item.Id
+                  return [pscustomobject]@{
+                      PackageKey = Get-WmtUpdateItemKey -Item $Item
+                      Source = [string]$Item.Source
+                      Id = [string]$Item.Id
+                      Name = [string]$Item.Name
+                      Directories = @()
+                      ExecutablePaths = @()
+                      MappingVerified = -not $mappingFailed
+                      MappingError = if ($mappingFailed) { 'simulated package mapping failure' } else { '' }
+                  }
+              }
+              function Get-WmtUpdateProcessSnapshot { return @([pscustomobject]@{ ProcessId = 1; ParentProcessId = 0; Name = 'fixture.exe'; ExecutablePath = 'C:\fixture.exe'; CreationDate = [datetime]::UtcNow }) }
+              function Get-WmtRunningUpdateBlockers {
+                  param(
+                      [object[]]$Items,
+                      [object[]]$ProcessSnapshot = @(),
+                      [object[]]$InstalledEntries = @(),
+                      [string]$WingetPackageRoot = '',
+                      [int]$CurrentProcessId = 0,
+                      [object[]]$PackageMetadata = @()
+                  )
+                  if ($script:testBlockerMode -ne 'block') { return @() }
+                  $blockedItem = @($Items | Where-Object { [string]$_.Id -eq 'Acme.Blocked' })
+                  if ($blockedItem.Count -eq 0) { return @() }
+                  return @([pscustomobject]@{
+                      ProcessId = 100
+                      ProcessName = 'blocked.exe'
+                      ExecutablePath = 'C:\fixture\blocked.exe'
+                      CreationTicks = 1
+                      PackageKeys = @('winget|acme.blocked')
+                      PackageNames = @('Blocked App')
+                      PackageIds = @('Acme.Blocked')
+                      DependentProcessIds = @()
+                      DependentProcessNames = @()
+                      DependentProcesses = @()
+                  })
+              }
+              function Show-WmtRunningApplicationDialog {
+                  param([object[]]$Blockers)
+                  return $script:testPromptAnswer
+              }
+              function Stop-WmtUpdateBlockerProcesses {
+                  param([object[]]$Blockers)
+                  # Simulate the root exiting even when a dependent remains.
+                  $script:testBlockerMode = 'none'
+                  return @($Blockers | ForEach-Object {
+                      [pscustomobject]@{
+                          ProcessId = [int]$_.ProcessId
+                          ProcessName = [string]$_.ProcessName
+                          PackageKeys = @($_.PackageKeys)
+                          Stopped = [bool]$script:testStopSucceeds
+                          Error = if ($script:testStopSucceeds) { '' } else { 'simulated termination failure' }
+                      }
+                  })
+              }
+              function Write-GuiLog { param($Message) [void]$script:testPreflightLog.Add([string]$Message) }
+
+              # Metadata failure must block only standard WinGet work. An
+              # unrelated provider remains eligible and may continue.
+              function Get-WmtUpdateInstalledApplicationEntries { throw 'simulated metadata failure' }
+              $metadataBlockedUpdate = [pscustomobject]@{ Source = 'winget'; Name = 'Blocked App'; Id = 'Acme.Blocked' }
+              $unrelatedUpdate = [pscustomobject]@{ Source = 'npm (global)'; Name = 'Unrelated App'; Id = 'acme.unrelated' }
+              $metadataFailureResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($metadataBlockedUpdate, $unrelatedUpdate)
+              Assert-True (@($metadataFailureResult.AllowedItems).Count -eq 1 -and [string]$metadataFailureResult.AllowedItems[0].Id -eq 'acme.unrelated') 'Unreadable metadata did not leave an unrelated provider eligible.'
+              Assert-True (@($metadataFailureResult.BlockedItems).Count -eq 1 -and [string]$metadataFailureResult.BlockedItems[0].Id -eq 'Acme.Blocked') 'Unreadable metadata did not block the affected standard WinGet update.'
+              function Get-WmtUpdateInstalledApplicationEntries { return @() }
+
+              # A package-to-path mapping failure blocks only the affected
+              # standard WinGet item. Other standard WinGet work and unrelated
+              # providers remain eligible.
+              $script:testMetadataFailureIds = @('Acme.MappingFailure')
+              $script:testBlockerMode = 'none'
+              $mappingFailedUpdate = [pscustomobject]@{ Source = 'winget'; Name = 'Mapping Failed App'; Id = 'Acme.MappingFailure' }
+              $mappingUnaffectedUpdate = [pscustomobject]@{ Source = 'winget'; Name = 'Mapping Unaffected App'; Id = 'Acme.MappingUnaffected' }
+              $mappingUnrelatedUpdate = [pscustomobject]@{ Source = 'npm (global)'; Name = 'Mapping Unrelated App'; Id = 'acme.mapping-unrelated' }
+              $mappingFailureResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($mappingFailedUpdate, $mappingUnaffectedUpdate, $mappingUnrelatedUpdate)
+              Assert-True (@($mappingFailureResult.BlockedItems).Count -eq 1 -and [string]$mappingFailureResult.BlockedItems[0].Id -eq 'Acme.MappingFailure') 'A package mapping failure did not block only the affected standard WinGet update.'
+              Assert-True (@($mappingFailureResult.AllowedItems).Count -eq 2) 'A package mapping failure blocked unaffected updates.'
+              Assert-True ([string]$mappingFailureResult.ErrorMessage -match 'mapping failure') 'A package mapping failure was not reported.'
+              $script:testMetadataFailureIds = @()
+
+              $blockedUpdate = [pscustomobject]@{ Source = 'winget'; Name = 'Blocked App'; Id = 'Acme.Blocked' }
+              $unaffectedUpdate = [pscustomobject]@{ Source = 'winget'; Name = 'Unaffected App'; Id = 'Acme.Unaffected' }
+              $script:testBlockerMode = 'block'
+              $script:testPreflightLog.Clear()
+              $unattendedResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate)
+              Assert-True (@($unattendedResult.AllowedItems).Count -eq 1 -and [string]$unattendedResult.AllowedItems[0].Id -eq 'Acme.Unaffected') 'The unattended preflight did not skip only the blocked update.'
+              Assert-True (@($unattendedResult.BlockedItems).Count -eq 1 -and [string]$unattendedResult.BlockedItems[0].Id -eq 'Acme.Blocked') 'The unattended preflight did not report the blocked update.'
+              Assert-True (@($script:testPreflightLog | Where-Object { $_ -match 'Auto-update skipped' }).Count -eq 1) 'The unattended preflight did not log the skipped blocker.'
+
+              $script:testBlockerMode = 'block'
+              $script:testPromptAnswer = 'Skip'
+              $declinedResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -Prompt
+              Assert-True (@($declinedResult.AllowedItems).Count -eq 1 -and @($declinedResult.BlockedItems).Count -eq 1) 'Declining the approval prompt did not skip the blocked update.'
+
+              $script:testBlockerMode = 'block'
+              $script:testPromptAnswer = 'Terminate'
+              $script:testStopSucceeds = $false
+              $failedStopResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -Prompt
+              Assert-True (@($failedStopResult.AllowedItems).Count -eq 1 -and @($failedStopResult.BlockedItems).Count -eq 1) 'A failed approved termination did not skip the blocked update.'
+
+              $script:testBlockerMode = 'block'
+              $script:testPromptAnswer = 'Terminate'
+              $script:testStopSucceeds = $true
+              $successfulStopResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -Prompt
+              Assert-True (@($successfulStopResult.AllowedItems).Count -eq 2 -and @($successfulStopResult.BlockedItems).Count -eq 0) 'A successful approved termination did not allow the update to continue.'
+
+              # Attempt-anyway leaves the process tree running, but only the
+              # affected package is marked for an attempted update.
+              $script:testBlockerMode = 'block'
+              $script:testPromptAnswer = 'Attempt'
+              $attemptResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -Prompt
+              Assert-True (@($attemptResult.AllowedItems).Count -eq 2 -and @($attemptResult.BlockedItems).Count -eq 0) 'Attempting an update with a running application did not keep the affected update eligible.'
+              Assert-True (@($attemptResult.AttemptedItems).Count -eq 1 -and [string]$attemptResult.AttemptedItems[0].Id -eq 'Acme.Blocked') 'The attempt-anyway decision did not mark only the affected update.'
+              Assert-True ([bool]$attemptResult.AttemptedItems[0].WmtAttemptedWithRunningApps) 'The attempt-anyway update was not marked for completion error reporting.'
+
+              # The persistent Provider Settings attempt toggle is a manual
+              # bypass. Unattended auto-install must still skip the blocker.
+              $script:testBlockerMode = 'block'
+              $unattendedAttemptResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -AttemptWithRunningApps
+              Assert-True (@($unattendedAttemptResult.AllowedItems).Count -eq 1 -and @($unattendedAttemptResult.BlockedItems).Count -eq 1) 'Unattended auto-install bypassed a running-application blocker.'
+
+              $script:testBlockerMode = 'block'
+              $persistentAttemptResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -Prompt -AttemptWithRunningApps
+              Assert-True (@($persistentAttemptResult.AllowedItems).Count -eq 2 -and @($persistentAttemptResult.AttemptedItems).Count -eq 1) 'The manual Provider Settings attempt-install bypass did not retain the affected update.'
+
+              $script:testBlockerMode = 'block'
+              $suppressedWarningResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -Prompt -IgnoreWarning
+              Assert-True (@($suppressedWarningResult.AllowedItems).Count -eq 1 -and @($suppressedWarningResult.BlockedItems).Count -eq 1) 'Suppressing only the running-application warning did not preserve the strict skip behavior.'
+
+              $launcherAssignment = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $node.Left.Extent.Text -eq '$Script:StartWingetAction'
+                  }, $true)
+              Assert-True ($null -ne $launcherAssignment) 'The shared update launcher assignment is missing.'
+              $launcherText = $launcherAssignment.Extent.Text
+              $customMetadataIndex = $launcherText.IndexOf('CustomUpdateCommand')
+              $reservationIndex = $launcherText.IndexOf('$script:WmtUpdateActionReserved = $true')
+              $preflightIndex = $launcherText.IndexOf('Invoke-WmtUpdateRunningProcessPreflight')
+              $uiDisableIndex = $launcherText.IndexOf('$btnWingetScan.IsEnabled = $false')
+              $workerStartIndex = $launcherText.IndexOf('foreach ($providerGroup in @($providerActionGroups))')
+              Assert-True ($customMetadataIndex -ge 0 -and $preflightIndex -gt $customMetadataIndex) 'The process preflight does not run after custom-command metadata is attached.'
+              Assert-True ($reservationIndex -ge 0 -and $reservationIndex -lt $preflightIndex) 'The update action is not reserved before the modal process preflight.'
+              Assert-True ($launcherText -match 'finally\s*\{[\s\S]*\$script:WmtUpdateActionReserved\s*=\s*\$false') 'The update action reservation is not released on every exit path.'
+              Assert-True ($uiDisableIndex -gt $preflightIndex) 'The process preflight does not run before the update UI is disabled.'
+              Assert-True ($workerStartIndex -gt $preflightIndex) 'A provider worker can start before the process preflight.'
+              Assert-True ($launcherText -match '-Prompt:\(-not \$NonInteractive\)') 'The update launcher does not distinguish interactive and unattended preflight.'
+              Assert-True ($launcherText -match '-IgnoreWarning:\$ignoreRunningAppWarning' -and $launcherText -match '-AttemptWithRunningApps:\$attemptWithRunningApps') 'The update launcher does not pass the Provider Settings running-application bypasses to preflight.'
+              Assert-True ($launcherText -match '\$uniqueItems\s*=\s*@\(\$processPreflight\.AllowedItems\)') 'The update launcher does not remove blocked items after preflight filtering.'
+              Assert-True ($launcherText -match 'WmtActionIndex[^\r\n]+\$actionIndex\s*\+\s*1') 'The update launcher does not reindex action items after preflight filtering.'
+              Assert-True ($launcherText -match 'Group-WmtUpdateActionItemsByProvider -Items \$uniqueItems') 'The update launcher does not regroup items after preflight filtering.'
+              $rootScriptBlock = $ast.EndBlock
+              $topLevelReturns = @($ast.FindAll({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.ReturnStatementAst]
+                  }, $true) | Where-Object {
+                      $owner = $_.Parent
+                      while ($owner -and $owner -isnot [System.Management.Automation.Language.ScriptBlockAst]) {
+                          $owner = $owner.Parent
+                      }
+                      $owner -and [object]::ReferenceEquals($owner, $rootScriptBlock)
+                  })
+              Assert-True ($topLevelReturns.Count -eq 0) 'A top-level return exits WMT before the GUI can start.'
+              $workerMutexGuard = $ast.Find({
+                      param($node)
+                      if ($node -isnot [System.Management.Automation.Language.IfStatementAst] -or
+                          $node.Clauses.Count -eq 0) {
+                          return $false
+                      }
+                      $node.Clauses[0].Item1.Extent.Text -eq '-not $script:WmtBackgroundWorkerMode' -and
+                      $node.Extent.Text -match 'WmtSingleInstanceActivationEventName' -and
+                      $node.Extent.Text -match 'WmtSingleInstanceMutexName'
+                  }, $true)
+              Assert-True ($null -ne $workerMutexGuard) 'Background workers can own the GUI singleton mutex and block later GUI launches.'
+              $launcherScriptBlock = $launcherAssignment.Right.Expression.ScriptBlock
+              $launcherReturns = @($ast.FindAll({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.ReturnStatementAst]
+                  }, $true) | Where-Object {
+                      $owner = $_.Parent
+                      while ($owner -and $owner -isnot [System.Management.Automation.Language.ScriptBlockAst]) {
+                          $owner = $owner.Parent
+                      }
+                      $owner -and
+                      [object]::ReferenceEquals($owner, $launcherScriptBlock) -and
+                      $_.Extent.Text -eq 'return $true'
+                  })
+              Assert-True ($launcherReturns.Count -eq 1) 'The update launcher does not return its explicit action-started result from inside the launcher.'
+
+              $autoInstallFunction = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq 'Invoke-WmtAutoInstallAvailableUpdates'
+                  }, $true)
+              Assert-True ($null -ne $autoInstallFunction) 'The automatic update dispatcher is missing.'
+              $autoInstallText = $autoInstallFunction.Extent.Text
+              Assert-True ($autoInstallText -match '\$Script:StartWingetAction[^\r\n]+-NonInteractive') 'Automatic updates do not use non-interactive preflight.'
+              Assert-True ($autoInstallText -match '\$script:WmtUpdateActionReserved') 'Automatic updates can race a modal manual preflight.'
+              Assert-True ($autoInstallText -match '\$script:WmtAutoInstallActive\s*=\s*\$false') 'Automatic updates do not clear their active state when no action starts.'
+
+              $preflightFunctionText = Get-WmtFunctionSource 'Invoke-WmtUpdateRunningProcessPreflight'
+              Assert-True ($preflightFunctionText -notmatch 'Show-WmtMessageBox') 'The process-termination prompt still uses the laggy monolithic MessageBox.'
+              Assert-True ($preflightFunctionText -match 'Show-WmtRunningApplicationDialog') 'The process-termination prompt does not use the virtualized running-application dialog.'
+              $runningApplicationDialogText = Get-WmtFunctionSource 'New-WmtRunningApplicationDialog'
+              Assert-True ($runningApplicationDialogText -match 'ListView' -and $runningApplicationDialogText -match 'VirtualizingPanel\.IsVirtualizing' -and $runningApplicationDialogText -match 'VirtualizingPanel\.VirtualizationMode="Recycling"') 'The running-application dialog does not virtualize its process list.'
+              Assert-True ($runningApplicationDialogText -match 'DependentProcesses' -and $runningApplicationDialogText -match 'RoleText\s*=\s*"Dependent of') 'The running-application dialog does not retain dependent-process details as bounded rows.'
+              Assert-True ($runningApplicationDialogText -match 'btnSkipRunningApplications' -and $runningApplicationDialogText -match 'btnAttemptRunningApplications' -and $runningApplicationDialogText -match 'btnCloseRunningApplications') 'The running-application dialog does not expose skip, attempt, and approved-close choices.'
+              Assert-True ($runningApplicationDialogText -match 'btnSkipRunningApplications[^\r\n]+IsDefault="True"') 'The running-application dialog does not default to the safe skip choice.'
+              $runningApplicationDialogShowText = Get-WmtFunctionSource 'Show-WmtRunningApplicationDialog'
+              Assert-True ($runningApplicationDialogShowText -match 'New-WmtRunningApplicationDialog' -and $runningApplicationDialogShowText -match 'ShowDialog') 'The running-application decision wrapper does not show the virtualized dialog.'
+              $lastResultFunctionText = Get-WmtFunctionSource 'Set-WmtUpdateLastResultUi'
+              Assert-True ($lastResultFunctionText -match 'WingetActionFailureIssues' -and $lastResultFunctionText -match 'Previous issue') 'A later successful result can hide an earlier update failure.'
+              Assert-True ($source -match 'WmtPreserveUpdateResultOnNextScan' -and $source -match 'Clear-WmtUpdateLastResultUi -Preserve:\$preserveUpdateResult') 'The automatic verification scan can erase a retained update failure.'
+              $providerManagerText = Get-WmtFunctionSource 'Show-ProviderManager'
+              Assert-True ($providerManagerText -match 'Ignore running apps warning' -and $providerManagerText -match 'Attempt install') 'Provider Settings does not expose the running-application warning and attempt-install bypasses.'
+              Assert-True ($providerManagerText -match 'chk\$\{key\}IgnoreRunningAppWarning' -and $providerManagerText -match 'chk\$\{key\}AttemptWithRunningApps') 'Provider Settings does not persist the WinGet running-application bypass controls.'
+
+              $stopFunctionText = Get-WmtFunctionSource 'Stop-WmtUpdateBlockerProcesses'
+              Assert-True ($stopFunctionText -match '/PID \$processId /T /F') 'Approved blockers are not terminated with a validated process tree.'
+              Assert-True ($stopFunctionText -match 'Test-WmtUpdatePathEqual') 'Process termination does not validate the executable path.'
+              Assert-True ($stopFunctionText -match 'CreationTicks') 'Process termination does not validate the process start time.'
+              Assert-True ($stopFunctionText -match 'Test-WmtUpdateBlockerTreeTerminationSafety') 'Process termination does not validate the complete descendant tree before taskkill.'
+
+              Write-Host 'PASS: exact WinGet/MSI path mapping, running-application detection, disconnected dependency verification, protected processes, shared-process deduplication, and pre-update wiring.'
+          }
+          finally {
+              try { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+          }
+
       - name: Test shared WPF controls
         shell: powershell -NoProfile -STA -ExecutionPolicy Bypass -File {0}
         run: |
@@ -636,6 +1577,12 @@ jobs:
           # This UI helper is nested in the startup-manager dialog.
           $gridMenuFunction = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Add-GridContextMenu' }, $true)
           Invoke-Expression $gridMenuFunction.Extent.Text
+          # Provider-row XAML is also nested in Show-ProviderManager. Load the
+          # real formatter so the regression exercises the controls that the
+          # production Provider Settings window actually creates.
+          $providerRowFormatter = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Format-WmtProviderRowXaml' }, $true)
+          if (-not $providerRowFormatter) { throw 'Missing Format-WmtProviderRowXaml in WMT-GUI.ps1.' }
+          Invoke-Expression $providerRowFormatter.Extent.Text
           $paletteAssignment = $ast.Find({ param($n)
               $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:ThemePalettes'
           }, $true)
@@ -704,6 +1651,305 @@ jobs:
               if ($Element -is $Type) { $Element }
               for ($i=0; $i -lt [Windows.Media.VisualTreeHelper]::GetChildrenCount($Element); $i++) {
                   Find-VisualsOfType ([Windows.Media.VisualTreeHelper]::GetChild($Element,$i)) $Type
+              }
+          }
+
+          Test-Case 'Running application dialog virtualizes process rows and keeps safe decisions' {
+              $blocker = [pscustomobject]@{
+                  ProcessId = 100
+                  ProcessName = 'blocked.exe'
+                  ExecutablePath = 'C:\Fixture\blocked.exe'
+                  PackageKeys = @('winget|acme.blocked')
+                  PackageNames = @('Blocked App')
+                  PackageIds = @('Acme.Blocked')
+                  DependentProcesses = @(
+                      [pscustomobject]@{
+                          ProcessId = 101
+                          ProcessName = 'child.exe'
+                          ExecutablePath = 'C:\Fixture\child.exe'
+                          CreationTicks = 1
+                      },
+                      [pscustomobject]@{
+                          ProcessId = 102
+                          ProcessName = 'grandchild.exe'
+                          ExecutablePath = 'C:\Fixture\grandchild.exe'
+                          CreationTicks = 2
+                      }
+                  )
+              }
+              $dialog = $null
+              try {
+                  $dialog = New-WmtRunningApplicationDialog -Blockers @($blocker)
+                  $list = $dialog.FindName('lstRunningApplications')
+                  Assert ($list.Items.Count -eq 3) 'The running-application dialog did not create one row per root and dependent process.'
+                  Assert ([string]$list.Items[0].RoleText -eq 'Running application') 'The root process role was not retained.'
+                  Assert ([string]$list.Items[1].RoleText -match 'Dependent of blocked\.exe \(PID 100\)') 'The dependent-process relationship was not retained.'
+                  Assert ([string]$list.Items[2].PathText -eq 'C:\Fixture\grandchild.exe') 'The dependent executable path was not retained.'
+                  Assert ([Windows.Controls.VirtualizingPanel]::GetIsVirtualizing($list)) 'The process list is not virtualized.'
+                  Assert ([Windows.Controls.VirtualizingPanel]::GetVirtualizationMode($list) -eq [Windows.Controls.VirtualizationMode]::Recycling) 'The process list does not use recycling virtualization.'
+                  $skip = $dialog.FindName('btnSkipRunningApplications')
+                  $attempt = $dialog.FindName('btnAttemptRunningApplications')
+                  $terminate = $dialog.FindName('btnCloseRunningApplications')
+                  Assert ($skip.IsDefault -and $skip.IsCancel) 'The running-application dialog does not default to safe skip.'
+                  Assert ($null -ne $attempt -and $null -ne $terminate) 'The running-application dialog is missing an action button.'
+              }
+              finally {
+                  if ($dialog) { try { $dialog.Close() } catch {} }
+              }
+
+              $attemptDialog = $null
+              try {
+                  $attemptDialog = New-WmtRunningApplicationDialog -Blockers @($blocker)
+                  $attemptDialog.FindName('btnAttemptRunningApplications').RaiseEvent(
+                      [Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent)
+                  )
+                  Assert ([string]$attemptDialog.Tag -eq 'Attempt') 'The attempt-install choice was not returned.'
+              }
+              finally {
+                  if ($attemptDialog) { try { $attemptDialog.Close() } catch {} }
+              }
+
+              $closeDialog = $null
+              try {
+                  $closeDialog = New-WmtRunningApplicationDialog -Blockers @($blocker)
+                  $closeDialog.Close()
+                  Assert ([string]$closeDialog.Tag -eq 'Skip') 'Closing the running-application dialog did not map to the safe skip choice.'
+              }
+              finally {
+                  if ($closeDialog) { try { $closeDialog.Close() } catch {} }
+              }
+
+              $largeDialog = $null
+              try {
+                  $largeDependents = @(1..300 | ForEach-Object {
+                      [pscustomobject]@{
+                          ProcessId = 1000 + $_
+                          ProcessName = "dependent-$_.exe"
+                          ExecutablePath = "C:\Fixture\dependent-$_.exe"
+                          CreationTicks = $_
+                      }
+                  })
+                  $largeBlocker = [pscustomobject]@{
+                      ProcessId = 100
+                      ProcessName = 'blocked.exe'
+                      ExecutablePath = 'C:\Fixture\blocked.exe'
+                      PackageKeys = @('winget|acme.blocked')
+                      PackageNames = @('Blocked App')
+                      PackageIds = @('Acme.Blocked')
+                      DependentProcesses = $largeDependents
+                  }
+                  $largeDialog = New-WmtRunningApplicationDialog -Blockers @($largeBlocker)
+                  Measure-Window $largeDialog 900 640
+                  $largeList = $largeDialog.FindName('lstRunningApplications')
+                  $largeViewer = Get-WmtVisualDescendant -Element $largeList -DescendantType ([Windows.Controls.ScrollViewer])
+                  Assert ($largeList.Items.Count -eq 301) 'The large process tree was collapsed instead of retaining bounded process rows.'
+                  Assert ($null -ne $largeViewer -and $largeViewer.ScrollableHeight -gt 0) 'The large running-application list did not expose a scrollable viewport.'
+                  $largeViewer.ScrollToVerticalOffset(120)
+                  Measure-Window $largeDialog 900 640
+                  Assert ($largeViewer.VerticalOffset -gt 0) 'The virtualized running-application list cannot scroll.'
+              }
+              finally {
+                  if ($largeDialog) { try { $largeDialog.Close() } catch {} }
+              }
+          }
+
+          Test-Case 'WinGet details wait keeps the WPF dispatcher responsive' {
+              $process = $null
+              $timer = $null
+              $timerHandler = $null
+              $timerState = [pscustomobject]@{ Fired = $false }
+              try {
+                  $startInfo = [Diagnostics.ProcessStartInfo]::new()
+                  $startInfo.FileName = (Join-Path $PSHOME 'powershell.exe')
+                  $startInfo.Arguments = '-NoProfile -Command "Start-Sleep -Milliseconds 350"'
+                  $startInfo.UseShellExecute = $false
+                  $startInfo.CreateNoWindow = $true
+                  $process = [Diagnostics.Process]::Start($startInfo)
+                  Assert ($null -ne $process) 'The responsive-wait test process did not start.'
+
+                  $timer = [Windows.Threading.DispatcherTimer]::new(
+                      [Windows.Threading.DispatcherPriority]::Background,
+                      [Windows.Threading.Dispatcher]::CurrentDispatcher
+                  )
+                  $timer.Interval = [TimeSpan]::FromMilliseconds(50)
+                  $timerHandler = { $timerState.Fired = $true }.GetNewClosure()
+                  $timer.Add_Tick($timerHandler)
+                  $timer.Start()
+                  $exited = Wait-WmtProcessExitResponsive -Process $process -TimeoutMilliseconds 3000
+                  $timer.Stop()
+                  Assert ([bool]$exited) 'The responsive process wait did not observe process exit.'
+                  Assert ([bool]$timerState.Fired) 'The WPF dispatcher was blocked while WinGet details were collected.'
+              }
+              finally {
+                  if ($timer) {
+                      try { $timer.Stop() } catch {}
+                      if ($timerHandler) { try { $timer.Remove_Tick($timerHandler) } catch {} }
+                  }
+                  if ($process) {
+                      try { if (-not $process.HasExited) { $process.Kill() } } catch {}
+                      try { $process.Dispose() } catch {}
+                  }
+              }
+          }
+
+          Test-Case 'Update completion keeps attempted failures visible after later success' {
+              $previousLabel = $script:lblWingetLastResult
+              $previousIssues = $script:WingetActionCompletionIssues
+              $previousFailureIssues = $script:WingetActionFailureIssues
+              $previousAttemptedFailureIssues = $script:WingetActionAttemptedFailureIssues
+              $previousIssueKeys = $script:WingetActionIssueKeys
+              try {
+                  $script:lblWingetLastResult = [Windows.Controls.TextBlock]::new()
+                  $script:WingetActionCompletionIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionAttemptedFailureIssues = [Collections.Generic.List[string]]::new()
+                  $script:WingetActionIssueKeys = @{}
+                  Set-WmtUpdateLastResultUi `
+                      -ResultCode 'FAILED' `
+                      -PackageName 'Blocked App' `
+                      -DoneIndex 1 `
+                      -TotalCount 3 `
+                      -Detail '0x80073d02 Resources Currently In Use' `
+                      -Attempted
+                  Assert ($script:lblWingetLastResult.Text -match 'Resources Currently In Use') 'The attempted update error was not shown immediately.'
+                  Set-WmtUpdateLastResultUi `
+                      -ResultCode 'SUCCESS' `
+                      -PackageName 'Healthy App' `
+                      -DoneIndex 2 `
+                      -TotalCount 3 `
+                      -Detail 'Update completed'
+                  Assert ($script:lblWingetLastResult.Text -match 'Previous issue' -and $script:lblWingetLastResult.Text -match 'Resources Currently In Use') 'A later success hid the attempted update error.'
+                  Set-WmtUpdateLastResultUi `
+                      -ResultCode 'FAILED' `
+                      -PackageName 'Second Blocked App' `
+                      -DoneIndex 3 `
+                      -TotalCount 3 `
+                      -Detail '0x80070005 Access is denied'
+                  Set-WmtUpdateLastResultUi `
+                      -ResultCode 'SUCCESS' `
+                      -PackageName 'Healthy App' `
+                      -DoneIndex 3 `
+                      -TotalCount 3 `
+                      -Detail 'Update completed'
+                  Assert ($script:lblWingetLastResult.Text -match 'Resources Currently In Use' -and $script:lblWingetLastResult.Text -notmatch 'Access is denied') 'A later non-attempted failure displaced the attempted update error.'
+                  Set-WmtUpdateCompletionSummaryUi `
+                      -TotalCount 3 `
+                      -SuccessCount 1 `
+                      -SkippedCount 0 `
+                      -FailedCount 2 `
+                      -Issues @($script:WingetActionCompletionIssues.ToArray()) `
+                      -FailureIssues @($script:WingetActionFailureIssues.ToArray()) `
+                      -AttemptedFailureIssues @($script:WingetActionAttemptedFailureIssues.ToArray())
+                  Assert ($script:lblWingetLastResult.Text -match 'Resources Currently In Use' -and $script:lblWingetLastResult.Text -match 'Access is denied') 'The final completion summary hid one of the attempted update errors.'
+                  Assert ($script:lblWingetLastResult.Text.IndexOf('Resources Currently In Use') -lt $script:lblWingetLastResult.Text.IndexOf('Access is denied')) 'The completion summary did not prioritize the attempted update failure.'
+                  Clear-WmtUpdateLastResultUi -Preserve
+                  Assert ($script:lblWingetLastResult.Visibility -eq [Windows.Visibility]::Visible -and $script:lblWingetLastResult.Text -match 'Resources Currently In Use') 'The verification scan could erase the retained update error.'
+                  Clear-WmtUpdateLastResultUi
+                  Assert ($script:lblWingetLastResult.Visibility -eq [Windows.Visibility]::Collapsed) 'An explicit result reset did not clear the completion label.'
+              }
+              finally {
+                  $script:lblWingetLastResult = $previousLabel
+                  $script:WingetActionCompletionIssues = $previousIssues
+                  $script:WingetActionFailureIssues = $previousFailureIssues
+                  $script:WingetActionAttemptedFailureIssues = $previousAttemptedFailureIssues
+                  $script:WingetActionIssueKeys = $previousIssueKeys
+              }
+          }
+
+          Test-Case 'Provider Settings running-app toggles persist only for WinGet' {
+              $providerDialog = $null
+              try {
+                  $providerCapabilities = @{
+                      winget = @{ Search = $true; Library = $false }
+                  }
+                  $providerToggles = @{
+                      winget = [ordered]@{
+                          Search = $true; Scan = $true; Logs = $true
+                          IgnoreRunningAppWarning = $false
+                          AttemptWithRunningApps = $false
+                      }
+                  }
+                  $settings = [pscustomobject]@{
+                      UpdateSilentInstallEnabled = $false
+                      UpdateAutoInstallEnabled = $false
+                      EnabledProviders = @('winget')
+                      ProviderExecutionOverrides = @{}
+                  }
+                  $provider = [pscustomobject]@{
+                      Key = 'winget'
+                      DisplayName = 'WinGet'
+                      ToolTip = 'WinGet provider test row.'
+                      LockedOn = $true
+                      Label = 'lblWingetStatus'
+                      Button = 'btnWingetInstall'
+                  }
+                  $providerRowXaml = Format-WmtProviderRowXaml -Provider $provider
+                  Assert ($providerRowXaml -match 'chkwingetIgnoreRunningAppWarning' -and $providerRowXaml -match 'chkwingetAttemptWithRunningApps') 'The real Provider Settings row did not create the WinGet running-app controls.'
+                  $providerDialog = New-WmtWindowFromFullXaml `
+                      -Xaml "<Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='760' Height='300'>$providerRowXaml</Window>" `
+                      -NoOwner
+                  $ignoreControl = $providerDialog.FindName('chkwingetIgnoreRunningAppWarning')
+                  $attemptControl = $providerDialog.FindName('chkwingetAttemptWithRunningApps')
+                  Assert ($null -ne $ignoreControl -and $null -ne $attemptControl) 'The real Provider Settings row did not load both running-app controls.'
+                  Assert ([string]$ignoreControl.Content -eq 'Ignore running apps warning') 'The real warning-bypass control has the wrong label.'
+                  Assert ([string]$attemptControl.Content -eq 'Attempt install') 'The real attempt-install control has the wrong label.'
+                  $ignoreControl.IsChecked = $true
+                  $attemptControl.IsChecked = $true
+                  $wingetState = Get-WmtProviderRunningAppBypassToggleState `
+                      -ProviderKey 'winget' `
+                      -IgnoreRunningAppWarningControl $ignoreControl `
+                      -AttemptWithRunningAppsControl $attemptControl
+                  Assert ([bool]$wingetState.IgnoreRunningAppWarning -and [bool]$wingetState.AttemptWithRunningApps) 'The real WinGet Provider Settings toggles did not retain their checked state.'
+                  $pipState = Get-WmtProviderRunningAppBypassToggleState `
+                      -ProviderKey 'pip' `
+                      -IgnoreRunningAppWarningControl $ignoreControl `
+                      -AttemptWithRunningAppsControl $attemptControl
+                  Assert (-not [bool]$pipState.IgnoreRunningAppWarning -and -not [bool]$pipState.AttemptWithRunningApps) 'A non-WinGet provider accepted a running-app bypass.'
+
+                  $originalGetSettings = ${function:Get-WmtSettings}
+                  $originalSaveSettings = ${function:Save-WmtSettings}
+                  $savedSettings = $null
+                  try {
+                      function Get-WmtSettings { return $script:testProviderSettings }
+                      function Save-WmtSettings { param($Settings) $script:testSavedProviderSettings = $Settings }
+                      $script:testProviderSettings = [pscustomobject]@{
+                          ProviderToggles = [pscustomobject]@{
+                              winget = [pscustomobject]@{
+                                  Search = $true; Scan = $true; Logs = $true
+                                  IgnoreRunningAppWarning = [bool]$wingetState.IgnoreRunningAppWarning
+                                  AttemptWithRunningApps = [bool]$wingetState.AttemptWithRunningApps
+                              }
+                              pip = [pscustomobject]@{
+                                  Search = $true; Scan = $true; Logs = $true
+                                  IgnoreRunningAppWarning = [bool]$pipState.IgnoreRunningAppWarning
+                                  AttemptWithRunningApps = [bool]$pipState.AttemptWithRunningApps
+                              }
+                          }
+                      }
+                      Set-WmtProviderToggles -Toggles (Get-WmtProviderToggles -Settings $script:testProviderSettings)
+                      Assert ($null -ne $script:testSavedProviderSettings) 'The Provider Settings toggles were not saved.'
+                      Assert ([bool](Get-WmtProviderToggle -Settings $script:testSavedProviderSettings -ProviderKey 'winget' -ToggleName 'IgnoreRunningAppWarning')) 'The WinGet warning bypass did not survive persistence.'
+                      Assert ([bool](Get-WmtProviderToggle -Settings $script:testSavedProviderSettings -ProviderKey 'winget' -ToggleName 'AttemptWithRunningApps')) 'The WinGet attempt-install bypass did not survive persistence.'
+                      Assert (-not [bool](Get-WmtProviderToggle -Settings $script:testSavedProviderSettings -ProviderKey 'pip' -ToggleName 'IgnoreRunningAppWarning')) 'A non-WinGet warning bypass survived persistence.'
+                      Assert (-not [bool](Get-WmtProviderToggle -Settings $script:testSavedProviderSettings -ProviderKey 'pip' -ToggleName 'AttemptWithRunningApps')) 'A non-WinGet attempt-install bypass survived persistence.'
+                  }
+                  finally {
+                      if ($originalGetSettings) {
+                          Set-Item -LiteralPath 'Function:\Get-WmtSettings' -Value $originalGetSettings
+                      }
+                      else {
+                          Remove-Item -LiteralPath 'Function:\Get-WmtSettings' -Force -ErrorAction SilentlyContinue
+                      }
+                      if ($originalSaveSettings) {
+                          Set-Item -LiteralPath 'Function:\Save-WmtSettings' -Value $originalSaveSettings
+                      }
+                      else {
+                          Remove-Item -LiteralPath 'Function:\Save-WmtSettings' -Force -ErrorAction SilentlyContinue
+                      }
+                  }
+              }
+              finally {
+                  if ($providerDialog) { try { $providerDialog.Close() } catch {} }
               }
           }
 
