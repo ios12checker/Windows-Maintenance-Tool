@@ -1445,6 +1445,23 @@ jobs:
               $unattendedAttemptResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -AttemptWithRunningApps
               Assert-True (@($unattendedAttemptResult.AllowedItems).Count -eq 1 -and @($unattendedAttemptResult.BlockedItems).Count -eq 1) 'Unattended auto-install bypassed a running-application blocker.'
 
+              # The Auto/headless always-bypass is the unattended equivalent:
+              # it attempts only the affected package without closing anything.
+              $script:testBlockerMode = 'block'
+              $script:testPreflightLog.Clear()
+              $autoBypassResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -AutoUpdateBypassRunningApps
+              Assert-True (@($autoBypassResult.AllowedItems).Count -eq 2 -and @($autoBypassResult.BlockedItems).Count -eq 0) 'The unattended auto/headless bypass did not keep the affected update eligible.'
+              Assert-True (@($autoBypassResult.AttemptedItems).Count -eq 1 -and [string]$autoBypassResult.AttemptedItems[0].Id -eq 'Acme.Blocked') 'The unattended auto/headless bypass did not mark only the affected update.'
+              Assert-True ([bool]$autoBypassResult.AttemptedItems[0].WmtAttemptedWithRunningApps) 'The unattended auto/headless bypass did not mark the update for completion error reporting.'
+              Assert-True (@($script:testPreflightLog | Where-Object { $_ -match 'Auto/headless always-bypass' }).Count -eq 1) 'The unattended auto/headless bypass did not log its decision.'
+
+              # The auto/headless bypass must not change an interactive
+              # preflight decision.
+              $script:testBlockerMode = 'block'
+              $script:testPromptAnswer = 'Skip'
+              $interactiveAutoBypassResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -Prompt -AutoUpdateBypassRunningApps
+              Assert-True (@($interactiveAutoBypassResult.AllowedItems).Count -eq 1 -and @($interactiveAutoBypassResult.BlockedItems).Count -eq 1) 'The auto/headless bypass changed an interactive preflight decision.'
+
               $script:testBlockerMode = 'block'
               $persistentAttemptResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -Prompt -AttemptWithRunningApps
               Assert-True (@($persistentAttemptResult.AllowedItems).Count -eq 2 -and @($persistentAttemptResult.AttemptedItems).Count -eq 1) 'The manual Provider Settings attempt-install bypass did not retain the affected update.'
@@ -1452,6 +1469,42 @@ jobs:
               $script:testBlockerMode = 'block'
               $suppressedWarningResult = Invoke-WmtUpdateRunningProcessPreflight -Items @($blockedUpdate, $unaffectedUpdate) -Prompt -IgnoreWarning
               Assert-True (@($suppressedWarningResult.AllowedItems).Count -eq 1 -and @($suppressedWarningResult.BlockedItems).Count -eq 1) 'Suppressing only the running-application warning did not preserve the strict skip behavior.'
+
+              # Exhaustive decision matrix for a running package. Manual and
+              # unattended paths must never leak each other's toggles:
+              # - manual: Attempt install wins over Ignore warning, otherwise
+              #   the dialog decides;
+              # - unattended: only the Auto/headless always-bypass matters.
+              $toggleMatrix = @(
+                  @{ Name = 'manual: all off'; Prompt = $true; Ignore = $false; Attempt = $false; Auto = $false; Answer = 'Skip'; Expected = 'Skip' }
+                  @{ Name = 'manual: ignore only'; Prompt = $true; Ignore = $true; Attempt = $false; Auto = $false; Answer = 'Skip'; Expected = 'Skip' }
+                  @{ Name = 'manual: attempt only'; Prompt = $true; Ignore = $false; Attempt = $true; Auto = $false; Answer = 'Skip'; Expected = 'Attempt' }
+                  @{ Name = 'manual: both manual'; Prompt = $true; Ignore = $true; Attempt = $true; Auto = $false; Answer = 'Skip'; Expected = 'Attempt' }
+                  @{ Name = 'manual: auto bypass only'; Prompt = $true; Ignore = $false; Attempt = $false; Auto = $true; Answer = 'Skip'; Expected = 'Skip' }
+                  @{ Name = 'manual: auto bypass + attempt'; Prompt = $true; Ignore = $false; Attempt = $true; Auto = $true; Answer = 'Skip'; Expected = 'Attempt' }
+                  @{ Name = 'unattended: all off'; Prompt = $false; Ignore = $false; Attempt = $false; Auto = $false; Answer = 'Attempt'; Expected = 'Skip' }
+                  @{ Name = 'unattended: ignore only'; Prompt = $false; Ignore = $true; Attempt = $false; Auto = $false; Answer = 'Attempt'; Expected = 'Skip' }
+                  @{ Name = 'unattended: attempt only'; Prompt = $false; Ignore = $false; Attempt = $true; Auto = $false; Answer = 'Attempt'; Expected = 'Skip' }
+                  @{ Name = 'unattended: both manual'; Prompt = $false; Ignore = $true; Attempt = $true; Auto = $false; Answer = 'Attempt'; Expected = 'Skip' }
+                  @{ Name = 'unattended: auto bypass only'; Prompt = $false; Ignore = $false; Attempt = $false; Auto = $true; Answer = 'Skip'; Expected = 'Attempt' }
+                  @{ Name = 'unattended: auto bypass + manual'; Prompt = $false; Ignore = $true; Attempt = $true; Auto = $true; Answer = 'Skip'; Expected = 'Attempt' }
+              )
+              foreach ($matrixCase in $toggleMatrix) {
+                  $script:testBlockerMode = 'block'
+                  $script:testPromptAnswer = [string]$matrixCase.Answer
+                  $preflightArgs = @{ Items = @($blockedUpdate, $unaffectedUpdate) }
+                  if ($matrixCase.Prompt) { $preflightArgs.Prompt = $true }
+                  if ($matrixCase.Ignore) { $preflightArgs.IgnoreWarning = $true }
+                  if ($matrixCase.Attempt) { $preflightArgs.AttemptWithRunningApps = $true }
+                  if ($matrixCase.Auto) { $preflightArgs.AutoUpdateBypassRunningApps = $true }
+                  $matrixResult = Invoke-WmtUpdateRunningProcessPreflight @preflightArgs
+                  if ($matrixCase.Expected -eq 'Attempt') {
+                      Assert-True (@($matrixResult.AllowedItems).Count -eq 2 -and @($matrixResult.BlockedItems).Count -eq 0 -and @($matrixResult.AttemptedItems).Count -eq 1) "Toggle matrix '$($matrixCase.Name)' did not attempt the running package."
+                  }
+                  else {
+                      Assert-True (@($matrixResult.AllowedItems).Count -eq 1 -and @($matrixResult.BlockedItems).Count -eq 1 -and @($matrixResult.AttemptedItems).Count -eq 0) "Toggle matrix '$($matrixCase.Name)' did not skip the running package."
+                  }
+              }
 
               $launcherAssignment = $ast.Find({
                       param($node)
@@ -1471,7 +1524,7 @@ jobs:
               Assert-True ($uiDisableIndex -gt $preflightIndex) 'The process preflight does not run before the update UI is disabled.'
               Assert-True ($workerStartIndex -gt $preflightIndex) 'A provider worker can start before the process preflight.'
               Assert-True ($launcherText -match '-Prompt:\(-not \$NonInteractive\)') 'The update launcher does not distinguish interactive and unattended preflight.'
-              Assert-True ($launcherText -match '-IgnoreWarning:\$ignoreRunningAppWarning' -and $launcherText -match '-AttemptWithRunningApps:\$attemptWithRunningApps') 'The update launcher does not pass the Provider Settings running-application bypasses to preflight.'
+              Assert-True ($launcherText -match '-IgnoreWarning:\$ignoreRunningAppWarning' -and $launcherText -match '-AttemptWithRunningApps:\$attemptWithRunningApps' -and $launcherText -match '-AutoUpdateBypassRunningApps:\$autoUpdateBypassRunningApps') 'The update launcher does not pass the Provider Settings running-application bypasses to preflight.'
               Assert-True ($launcherText -match '\$uniqueItems\s*=\s*@\(\$processPreflight\.AllowedItems\)') 'The update launcher does not remove blocked items after preflight filtering.'
               Assert-True ($launcherText -match 'WmtActionIndex[^\r\n]+\$actionIndex\s*\+\s*1') 'The update launcher does not reindex action items after preflight filtering.'
               Assert-True ($launcherText -match 'Group-WmtUpdateActionItemsByProvider -Items \$uniqueItems') 'The update launcher does not regroup items after preflight filtering.'
@@ -1538,8 +1591,8 @@ jobs:
               Assert-True ($lastResultFunctionText -match 'WingetActionFailureIssues' -and $lastResultFunctionText -match 'Previous issue') 'A later successful result can hide an earlier update failure.'
               Assert-True ($source -match 'WmtPreserveUpdateResultOnNextScan' -and $source -match 'Clear-WmtUpdateLastResultUi -Preserve:\$preserveUpdateResult') 'The automatic verification scan can erase a retained update failure.'
               $providerManagerText = Get-WmtFunctionSource 'Show-ProviderManager'
-              Assert-True ($providerManagerText -match 'Ignore running apps warning' -and $providerManagerText -match 'Attempt install') 'Provider Settings does not expose the running-application warning and attempt-install bypasses.'
-              Assert-True ($providerManagerText -match 'chk\$\{key\}IgnoreRunningAppWarning' -and $providerManagerText -match 'chk\$\{key\}AttemptWithRunningApps') 'Provider Settings does not persist the WinGet running-application bypass controls.'
+              Assert-True ($providerManagerText -match 'Ignore running apps warning' -and $providerManagerText -match 'Attempt install' -and $providerManagerText -match 'Auto/headless: always bypass') 'Provider Settings does not expose the running-application warning, attempt-install, and auto/headless bypasses.'
+              Assert-True ($providerManagerText -match 'chk\$\{key\}IgnoreRunningAppWarning' -and $providerManagerText -match 'chk\$\{key\}AttemptWithRunningApps' -and $providerManagerText -match 'chk\$\{key\}AutoUpdateBypassRunningApps') 'Provider Settings does not persist the WinGet running-application bypass controls.'
 
               $stopFunctionText = Get-WmtFunctionSource 'Stop-WmtUpdateBlockerProcesses'
               Assert-True ($stopFunctionText -match '/PID \$processId /T /F') 'Approved blockers are not terminated with a validated process tree.'
@@ -2146,6 +2199,7 @@ jobs:
                           Search = $true; Scan = $true; Logs = $true
                           IgnoreRunningAppWarning = $false
                           AttemptWithRunningApps = $false
+                          AutoUpdateBypassRunningApps = $true
                       }
                   }
                   $settings = [pscustomobject]@{
@@ -2163,27 +2217,36 @@ jobs:
                       Button = 'btnWingetInstall'
                   }
                   $providerRowXaml = Format-WmtProviderRowXaml -Provider $provider
-                  Assert ($providerRowXaml -match 'chkwingetIgnoreRunningAppWarning' -and $providerRowXaml -match 'chkwingetAttemptWithRunningApps') 'The real Provider Settings row did not create the WinGet running-app controls.'
+                  Assert ($providerRowXaml -match 'chkwingetIgnoreRunningAppWarning' -and $providerRowXaml -match 'chkwingetAttemptWithRunningApps' -and $providerRowXaml -match 'chkwingetAutoUpdateBypassRunningApps') 'The real Provider Settings row did not create the WinGet running-app controls.'
                   $providerDialog = New-WmtWindowFromFullXaml `
                       -Xaml "<Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='760' Height='300'>$providerRowXaml</Window>" `
                       -NoOwner
                   $ignoreControl = $providerDialog.FindName('chkwingetIgnoreRunningAppWarning')
                   $attemptControl = $providerDialog.FindName('chkwingetAttemptWithRunningApps')
-                  Assert ($null -ne $ignoreControl -and $null -ne $attemptControl) 'The real Provider Settings row did not load both running-app controls.'
+                  $autoBypassControl = $providerDialog.FindName('chkwingetAutoUpdateBypassRunningApps')
+                  Assert ($null -ne $ignoreControl -and $null -ne $attemptControl -and $null -ne $autoBypassControl) 'The real Provider Settings row did not load all three running-app controls.'
                   Assert ([string]$ignoreControl.Content -eq 'Ignore running apps warning') 'The real warning-bypass control has the wrong label.'
                   Assert ([string]$attemptControl.Content -eq 'Attempt install') 'The real attempt-install control has the wrong label.'
+                  Assert ([string]$autoBypassControl.Content -eq 'Auto/headless: always bypass') 'The real auto/headless bypass control has the wrong label.'
                   $ignoreControl.IsChecked = $true
                   $attemptControl.IsChecked = $true
+                  $autoBypassControl.IsChecked = $true
                   $wingetState = Get-WmtProviderRunningAppBypassToggleState `
                       -ProviderKey 'winget' `
                       -IgnoreRunningAppWarningControl $ignoreControl `
-                      -AttemptWithRunningAppsControl $attemptControl
-                  Assert ([bool]$wingetState.IgnoreRunningAppWarning -and [bool]$wingetState.AttemptWithRunningApps) 'The real WinGet Provider Settings toggles did not retain their checked state.'
+                      -AttemptWithRunningAppsControl $attemptControl `
+                      -AutoUpdateBypassRunningAppsControl $autoBypassControl
+                  Assert ([bool]$wingetState.IgnoreRunningAppWarning -and [bool]$wingetState.AttemptWithRunningApps -and [bool]$wingetState.AutoUpdateBypassRunningApps) 'The real WinGet Provider Settings toggles did not retain their checked state.'
                   $pipState = Get-WmtProviderRunningAppBypassToggleState `
                       -ProviderKey 'pip' `
                       -IgnoreRunningAppWarningControl $ignoreControl `
-                      -AttemptWithRunningAppsControl $attemptControl
-                  Assert (-not [bool]$pipState.IgnoreRunningAppWarning -and -not [bool]$pipState.AttemptWithRunningApps) 'A non-WinGet provider accepted a running-app bypass.'
+                      -AttemptWithRunningAppsControl $attemptControl `
+                      -AutoUpdateBypassRunningAppsControl $autoBypassControl
+                  Assert (-not [bool]$pipState.IgnoreRunningAppWarning -and -not [bool]$pipState.AttemptWithRunningApps -and -not [bool]$pipState.AutoUpdateBypassRunningApps) 'A non-WinGet provider accepted a running-app bypass.'
+                  $wingetDefaults = Get-WmtProviderToggleDefaults -ProviderKey 'winget'
+                  $pipDefaults = Get-WmtProviderToggleDefaults -ProviderKey 'pip'
+                  Assert ([bool]$wingetDefaults.AutoUpdateBypassRunningApps) 'The auto/headless bypass is not enabled by default for WinGet.'
+                  Assert (-not [bool]$pipDefaults.AutoUpdateBypassRunningApps) 'The auto/headless bypass is enabled by default for a non-WinGet provider.'
 
                   $originalGetSettings = ${function:Get-WmtSettings}
                   $originalSaveSettings = ${function:Save-WmtSettings}
@@ -2197,11 +2260,13 @@ jobs:
                                   Search = $true; Scan = $true; Logs = $true
                                   IgnoreRunningAppWarning = [bool]$wingetState.IgnoreRunningAppWarning
                                   AttemptWithRunningApps = [bool]$wingetState.AttemptWithRunningApps
+                                  AutoUpdateBypassRunningApps = [bool]$wingetState.AutoUpdateBypassRunningApps
                               }
                               pip = [pscustomobject]@{
                                   Search = $true; Scan = $true; Logs = $true
                                   IgnoreRunningAppWarning = [bool]$pipState.IgnoreRunningAppWarning
                                   AttemptWithRunningApps = [bool]$pipState.AttemptWithRunningApps
+                                  AutoUpdateBypassRunningApps = [bool]$pipState.AutoUpdateBypassRunningApps
                               }
                           }
                       }
@@ -2209,8 +2274,10 @@ jobs:
                       Assert ($null -ne $script:testSavedProviderSettings) 'The Provider Settings toggles were not saved.'
                       Assert ([bool](Get-WmtProviderToggle -Settings $script:testSavedProviderSettings -ProviderKey 'winget' -ToggleName 'IgnoreRunningAppWarning')) 'The WinGet warning bypass did not survive persistence.'
                       Assert ([bool](Get-WmtProviderToggle -Settings $script:testSavedProviderSettings -ProviderKey 'winget' -ToggleName 'AttemptWithRunningApps')) 'The WinGet attempt-install bypass did not survive persistence.'
+                      Assert ([bool](Get-WmtProviderToggle -Settings $script:testSavedProviderSettings -ProviderKey 'winget' -ToggleName 'AutoUpdateBypassRunningApps')) 'The WinGet auto/headless bypass did not survive persistence.'
                       Assert (-not [bool](Get-WmtProviderToggle -Settings $script:testSavedProviderSettings -ProviderKey 'pip' -ToggleName 'IgnoreRunningAppWarning')) 'A non-WinGet warning bypass survived persistence.'
                       Assert (-not [bool](Get-WmtProviderToggle -Settings $script:testSavedProviderSettings -ProviderKey 'pip' -ToggleName 'AttemptWithRunningApps')) 'A non-WinGet attempt-install bypass survived persistence.'
+                      Assert (-not [bool](Get-WmtProviderToggle -Settings $script:testSavedProviderSettings -ProviderKey 'pip' -ToggleName 'AutoUpdateBypassRunningApps')) 'A non-WinGet auto/headless bypass survived persistence.'
                   }
                   finally {
                       if ($originalGetSettings) {

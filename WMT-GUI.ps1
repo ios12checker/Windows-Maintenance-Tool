@@ -12461,7 +12461,7 @@ if ($json) {
                     $rawEntry = $providerProp.Value
                     $cleanEntry = [ordered]@{}
                     if ($rawEntry) {
-                        foreach ($toggleName in @("Search", "Scan", "Logs", "IgnoreRunningAppWarning", "AttemptWithRunningApps")) {
+                        foreach ($toggleName in @("Search", "Scan", "Logs", "IgnoreRunningAppWarning", "AttemptWithRunningApps", "AutoUpdateBypassRunningApps")) {
                             try {
                                 if ($rawEntry.PSObject.Properties[$toggleName]) {
                                     $cleanEntry[$toggleName] = ConvertTo-WmtSettingsBoolean $rawEntry.$toggleName $false
@@ -48383,7 +48383,8 @@ param(
     [object[]]$Items,
     [switch]$Prompt,
     [switch]$IgnoreWarning,
-    [switch]$AttemptWithRunningApps
+    [switch]$AttemptWithRunningApps,
+    [switch]$AutoUpdateBypassRunningApps
 )
 $allItems = @($Items)
 $allowedItems = @($allItems)
@@ -48515,9 +48516,16 @@ $attemptRequested = $false
 if ($blockers.Count -gt 0) {
     $decision = 'Skip'
     if (-not $Prompt) {
-        # Unattended auto-install remains conservative: detect and log running
-        # applications, but never terminate them or bypass the affected update.
-        Write-GuiLog "[Update] Auto-update skipped $($blockers.Count) running application process tree(s) that could block the update."
+        if ($AutoUpdateBypassRunningApps) {
+            $decision = 'Attempt'
+            Write-GuiLog "[Update] Auto/headless always-bypass is enabled; attempting $($blockers.Count) running application process tree(s) without closing them."
+        }
+        else {
+            # Unattended auto-install remains conservative by default: detect
+            # and log running applications, but never terminate them or bypass
+            # the affected update.
+            Write-GuiLog "[Update] Auto-update skipped $($blockers.Count) running application process tree(s) that could block the update."
+        }
     }
     elseif ($AttemptWithRunningApps) {
         $decision = 'Attempt'
@@ -48985,6 +48993,7 @@ $script:WingetActionAttemptedFailureIssues = New-Object System.Collections.Gener
 $script:WingetActionIssueKeys = @{}
 $ignoreRunningAppWarning = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "IgnoreRunningAppWarning")
 $attemptWithRunningApps = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "AttemptWithRunningApps")
+$autoUpdateBypassRunningApps = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "AutoUpdateBypassRunningApps")
 $globalHeadlessEnabled = [bool](Get-WmtUpdateSilentInstallEnabled -Settings $actionSettings)
 foreach ($actionItem in @($uniqueItems)) {
     $providerKey = Get-WmtProviderKeyForPackageSource -Source ([string]$actionItem.Source)
@@ -49015,7 +49024,8 @@ if ($ActionName -eq "Update") {
             -Items $uniqueItems `
             -Prompt:(-not $NonInteractive) `
             -IgnoreWarning:$ignoreRunningAppWarning `
-            -AttemptWithRunningApps:$attemptWithRunningApps
+            -AttemptWithRunningApps:$attemptWithRunningApps `
+            -AutoUpdateBypassRunningApps:$autoUpdateBypassRunningApps
         $uniqueItems = @($processPreflight.AllowedItems)
         try { $preflightErrorMessage = [string]$processPreflight.ErrorMessage } catch {}
         try { $preflightBlockedItems = @($processPreflight.BlockedItems) } catch { $preflightBlockedItems = @() }
@@ -54345,6 +54355,9 @@ return [ordered]@{
     Logs                      = $true
     IgnoreRunningAppWarning   = $false
     AttemptWithRunningApps    = $false
+    # Unattended auto/headless updates always attempt running-app blockers by
+    # default. The manual-only toggles above remain opt-in.
+    AutoUpdateBypassRunningApps = ($key -eq "winget")
 }
 }
 
@@ -54352,27 +54365,34 @@ function Get-WmtProviderRunningAppBypassToggleState {
 param(
     [string]$ProviderKey,
     $IgnoreRunningAppWarningControl = $null,
-    $AttemptWithRunningAppsControl = $null
+    $AttemptWithRunningAppsControl = $null,
+    $AutoUpdateBypassRunningAppsControl = $null
 )
 
 $key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
 if ($key -ne 'winget') {
     return [PSCustomObject]@{
-        IgnoreRunningAppWarning = $false
-        AttemptWithRunningApps  = $false
+        IgnoreRunningAppWarning     = $false
+        AttemptWithRunningApps      = $false
+        AutoUpdateBypassRunningApps = $false
     }
 }
 $ignoreValue = $false
 $attemptValue = $false
+$autoBypassValue = $false
 if ($IgnoreRunningAppWarningControl) {
     try { $ignoreValue = [bool]$IgnoreRunningAppWarningControl.IsChecked } catch {}
 }
 if ($AttemptWithRunningAppsControl) {
     try { $attemptValue = [bool]$AttemptWithRunningAppsControl.IsChecked } catch {}
 }
+if ($AutoUpdateBypassRunningAppsControl) {
+    try { $autoBypassValue = [bool]$AutoUpdateBypassRunningAppsControl.IsChecked } catch {}
+}
 return [PSCustomObject]@{
-    IgnoreRunningAppWarning = $ignoreValue
-    AttemptWithRunningApps  = $attemptValue
+    IgnoreRunningAppWarning     = $ignoreValue
+    AttemptWithRunningApps      = $attemptValue
+    AutoUpdateBypassRunningApps = $autoBypassValue
 }
 }
 
@@ -54435,11 +54455,12 @@ try {
             if ([string]::IsNullOrWhiteSpace($k)) { continue }
             $defaults = Get-WmtProviderToggleDefaults -ProviderKey $k
             $t = [ordered]@{
-                Search                  = [bool]$defaults.Search
-                Scan                    = [bool]$defaults.Scan
-                Logs                    = [bool]$defaults.Logs
-                IgnoreRunningAppWarning = [bool]$defaults.IgnoreRunningAppWarning
-                AttemptWithRunningApps  = [bool]$defaults.AttemptWithRunningApps
+                Search                      = [bool]$defaults.Search
+                Scan                        = [bool]$defaults.Scan
+                Logs                        = [bool]$defaults.Logs
+                IgnoreRunningAppWarning     = [bool]$defaults.IgnoreRunningAppWarning
+                AttemptWithRunningApps      = [bool]$defaults.AttemptWithRunningApps
+                AutoUpdateBypassRunningApps = [bool]$defaults.AutoUpdateBypassRunningApps
             }
             $val = $entry_item.Value
             $s = Get-WmtToggleValue $val "Search"
@@ -54452,9 +54473,12 @@ try {
             if ($null -ne $ignoreWarning) { $t["IgnoreRunningAppWarning"] = [bool]$ignoreWarning }
             $attemptWithApps = Get-WmtToggleValue $val "AttemptWithRunningApps"
             if ($null -ne $attemptWithApps) { $t["AttemptWithRunningApps"] = [bool]$attemptWithApps }
+            $autoUpdateBypass = Get-WmtToggleValue $val "AutoUpdateBypassRunningApps"
+            if ($null -ne $autoUpdateBypass) { $t["AutoUpdateBypassRunningApps"] = [bool]$autoUpdateBypass }
             if ($k -ne "winget") {
                 $t["IgnoreRunningAppWarning"] = $false
                 $t["AttemptWithRunningApps"] = $false
+                $t["AutoUpdateBypassRunningApps"] = $false
             }
             $toggles[$k] = $t
         }
@@ -54529,11 +54553,12 @@ if ($Toggles) {
         $val = $toggleEntry.Value
         $defaults = Get-WmtProviderToggleDefaults -ProviderKey $k
         $entry = [ordered]@{
-            Search                  = if ($defaults.Search) { Get-WmtProviderToggleInputValue -Value $val -Name "Search" -Default ([bool]$defaults.Search) } else { $false }
-            Scan                    = Get-WmtProviderToggleInputValue -Value $val -Name "Scan" -Default ([bool]$defaults.Scan)
-            Logs                    = Get-WmtProviderToggleInputValue -Value $val -Name "Logs" -Default ([bool]$defaults.Logs)
-            IgnoreRunningAppWarning = if ($k -eq "winget") { Get-WmtProviderToggleInputValue -Value $val -Name "IgnoreRunningAppWarning" -Default ([bool]$defaults.IgnoreRunningAppWarning) } else { $false }
-            AttemptWithRunningApps  = if ($k -eq "winget") { Get-WmtProviderToggleInputValue -Value $val -Name "AttemptWithRunningApps" -Default ([bool]$defaults.AttemptWithRunningApps) } else { $false }
+            Search                      = if ($defaults.Search) { Get-WmtProviderToggleInputValue -Value $val -Name "Search" -Default ([bool]$defaults.Search) } else { $false }
+            Scan                        = Get-WmtProviderToggleInputValue -Value $val -Name "Scan" -Default ([bool]$defaults.Scan)
+            Logs                        = Get-WmtProviderToggleInputValue -Value $val -Name "Logs" -Default ([bool]$defaults.Logs)
+            IgnoreRunningAppWarning     = if ($k -eq "winget") { Get-WmtProviderToggleInputValue -Value $val -Name "IgnoreRunningAppWarning" -Default ([bool]$defaults.IgnoreRunningAppWarning) } else { $false }
+            AttemptWithRunningApps      = if ($k -eq "winget") { Get-WmtProviderToggleInputValue -Value $val -Name "AttemptWithRunningApps" -Default ([bool]$defaults.AttemptWithRunningApps) } else { $false }
+            AutoUpdateBypassRunningApps = if ($k -eq "winget") { Get-WmtProviderToggleInputValue -Value $val -Name "AutoUpdateBypassRunningApps" -Default ([bool]$defaults.AutoUpdateBypassRunningApps) } else { $false }
         }
         $clean[$k] = $entry
     }
@@ -54558,7 +54583,7 @@ if (-not $Settings) { $Settings = Get-WmtSettings }
 $toggles = Get-WmtProviderToggles -Settings $Settings
 $key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
 $name = ([string]$ToggleName).Trim()
-if ($name -in @("IgnoreRunningAppWarning", "AttemptWithRunningApps") -and $key -ne "winget") { return $false }
+if ($name -in @("IgnoreRunningAppWarning", "AttemptWithRunningApps", "AutoUpdateBypassRunningApps") -and $key -ne "winget") { return $false }
 if (-not $toggles.Contains($key)) { return $false }
 $entry = $toggles[$key]
 if ($entry -is [System.Collections.IDictionary]) {
@@ -55756,6 +55781,7 @@ function Format-WmtProviderRowXaml {
     $logsVal = if ($t -is [System.Collections.IDictionary]) { $t["Logs"] } else { $t.Logs }
     $ignoreRunningWarningVal = if ($t -is [System.Collections.IDictionary]) { $t["IgnoreRunningAppWarning"] } else { $t.IgnoreRunningAppWarning }
     $attemptWithRunningAppsVal = if ($t -is [System.Collections.IDictionary]) { $t["AttemptWithRunningApps"] } else { $t.AttemptWithRunningApps }
+    $autoUpdateBypassRunningAppsVal = if ($t -is [System.Collections.IDictionary]) { $t["AutoUpdateBypassRunningApps"] } else { $t.AutoUpdateBypassRunningApps }
     $headVal = Get-WmtEffectiveProviderHeadless -Settings $settings -ProviderKey $key
     $autoVal = Get-WmtEffectiveProviderAutoUpdate -Settings $settings -ProviderKey $key
     $searchIsChecked = if ($searchSupported -and [bool]$searchVal) { 'True' } else { 'False' }
@@ -55763,6 +55789,7 @@ function Format-WmtProviderRowXaml {
     $logsIsChecked = if ([bool]$logsVal) { 'True' } else { 'False' }
     $ignoreRunningWarningIsChecked = if ([bool]$ignoreRunningWarningVal) { 'True' } else { 'False' }
     $attemptWithRunningAppsIsChecked = if ([bool]$attemptWithRunningAppsVal) { 'True' } else { 'False' }
+    $autoUpdateBypassRunningAppsIsChecked = if ([bool]$autoUpdateBypassRunningAppsVal) { 'True' } else { 'False' }
     $headlessIsChecked = if ([bool]$headVal) { 'True' } else { 'False' }
     $autoIsChecked = if ([bool]$autoVal) { 'True' } else { 'False' }
 
@@ -55781,8 +55808,9 @@ function Format-WmtProviderRowXaml {
         $wingetBypassToggles = @"
                 <StackPanel Orientation="Horizontal" Margin="30,6,0,0">
                     <ToggleButton Name="chkIncludeUnknown" Content="Include unknown" Margin="0,0,8,0" Padding="10,3" MinWidth="80" ToolTip="Adds --include-unknown to winget scans. Only applies when Winget is enabled."/>
-                    <ToggleButton Name="chk${key}IgnoreRunningAppWarning" Content="Ignore running apps warning" Margin="0,0,8,0" Padding="10,3" MinWidth="170" IsChecked="$ignoreRunningWarningIsChecked" ToolTip="Suppress the running-application warning during manual updates. Affected updates are still skipped unless Attempt install is also enabled. Unattended auto-updates remain conservative."/>
-                    <ToggleButton Name="chk${key}AttemptWithRunningApps" Content="Attempt install" Margin="0,0,8,0" Padding="10,3" MinWidth="110" IsChecked="$attemptWithRunningAppsIsChecked" ToolTip="During manual updates, run the affected WinGet installer without closing the running application. The update may fail if files are in use; the error is reported at the top of the Update panel. Unattended auto-updates still skip these blockers."/>
+                    <ToggleButton Name="chk${key}IgnoreRunningAppWarning" Content="Ignore running apps warning" Margin="0,0,8,0" Padding="10,3" MinWidth="170" IsChecked="$ignoreRunningWarningIsChecked" ToolTip="During manual updates, suppress the running-application warning. Affected updates are still skipped unless Attempt install is also enabled. Unattended auto-updates use the Auto/headless always-bypass toggle."/>
+                    <ToggleButton Name="chk${key}AttemptWithRunningApps" Content="Attempt install" Margin="0,0,8,0" Padding="10,3" MinWidth="110" IsChecked="$attemptWithRunningAppsIsChecked" ToolTip="During manual updates, run the affected WinGet installer without closing the running application. The update may fail if files are in use; the error is reported at the top of the Update panel. Unattended auto-updates use the Auto/headless always-bypass toggle."/>
+                    <ToggleButton Name="chk${key}AutoUpdateBypassRunningApps" Content="Auto/headless: always bypass" Margin="0,0,8,0" Padding="10,3" MinWidth="180" IsChecked="$autoUpdateBypassRunningAppsIsChecked" ToolTip="During unattended auto-updates, always attempt affected WinGet installers without closing running applications. The update may fail if files are in use; the error is reported at the top of the Update panel."/>
                 </StackPanel>
 "@
     }
@@ -55874,7 +55902,7 @@ foreach ($p in $providerDefinitions) {
 
     <StackPanel Grid.Row="0">
         <TextBlock Text="Manage Package Providers" FontSize="18" FontWeight="Bold" Margin="0,0,0,4"/>
-        <TextBlock Text="Select which package managers to scan, and configure per-provider Search / Scan / Log files / Headless / Auto-update options. WinGet also exposes running-application warning and attempt-install bypasses. The Log files setting controls persistent provider diagnostics; on-screen Activity Log messages remain available." Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,0" TextWrapping="Wrap"/>
+        <TextBlock Text="Select which package managers to scan, and configure per-provider Search / Scan / Log files / Headless / Auto-update options. WinGet also exposes manual running-application bypasses and an unattended auto/headless bypass. The Log files setting controls persistent provider diagnostics; on-screen Activity Log messages remain available." Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,0" TextWrapping="Wrap"/>
     </StackPanel>
 
     <ScrollViewer Grid.Row="1" Margin="0,12,0,0" VerticalScrollBarVisibility="Auto">
@@ -57256,6 +57284,7 @@ foreach ($provider in $providerDefinitions) {
     $logsVal = if ($toggles -is [System.Collections.IDictionary]) { $toggles["Logs"] } else { $toggles.Logs }
     $ignoreRunningWarningVal = if ($toggles -is [System.Collections.IDictionary]) { $toggles["IgnoreRunningAppWarning"] } else { $toggles.IgnoreRunningAppWarning }
     $attemptWithRunningAppsVal = if ($toggles -is [System.Collections.IDictionary]) { $toggles["AttemptWithRunningApps"] } else { $toggles.AttemptWithRunningApps }
+    $autoUpdateBypassRunningAppsVal = if ($toggles -is [System.Collections.IDictionary]) { $toggles["AutoUpdateBypassRunningApps"] } else { $toggles.AutoUpdateBypassRunningApps }
     $headOverride = Get-WmtProviderToggleOverride -Settings $settings -ProviderKey $key -ToggleName "Headless"
     $autoOverride = Get-WmtProviderToggleOverride -Settings $settings -ProviderKey $key -ToggleName "AutoUpdate"
     $chkSearch = & $getWinCtrl "chk${key}Search"
@@ -57263,6 +57292,7 @@ foreach ($provider in $providerDefinitions) {
     $chkLogs = & $getWinCtrl "chk${key}Logs"
     $chkIgnoreRunningWarning = & $getWinCtrl "chk${key}IgnoreRunningAppWarning"
     $chkAttemptWithRunningApps = & $getWinCtrl "chk${key}AttemptWithRunningApps"
+    $chkAutoUpdateBypassRunningApps = & $getWinCtrl "chk${key}AutoUpdateBypassRunningApps"
     $chkHeadless = & $getWinCtrl "chk${key}Headless"
     $chkAuto = & $getWinCtrl "chk${key}AutoUpdate"
     if ($chkSearch) { $chkSearch.IsChecked = [bool]$searchVal }
@@ -57270,18 +57300,20 @@ foreach ($provider in $providerDefinitions) {
     if ($chkLogs) { $chkLogs.IsChecked = [bool]$logsVal }
     if ($chkIgnoreRunningWarning) { $chkIgnoreRunningWarning.IsChecked = [bool]$ignoreRunningWarningVal }
     if ($chkAttemptWithRunningApps) { $chkAttemptWithRunningApps.IsChecked = [bool]$attemptWithRunningAppsVal }
+    if ($chkAutoUpdateBypassRunningApps) { $chkAutoUpdateBypassRunningApps.IsChecked = [bool]$autoUpdateBypassRunningAppsVal }
     if ($chkHeadless) { $chkHeadless.IsChecked = if ($headOverride.IsSet) { [bool]$headOverride.Value } else { $null } }
     if ($chkAuto) { $chkAuto.IsChecked = if ($autoOverride.IsSet) { [bool]$autoOverride.Value } else { $null } }
     # Store controls for later event wiring.
     $providerControls[$key] = @{
-        Main                    = $chkMain
-        Search                  = $chkSearch
-        Scan                    = $chkScan
-        Logs                    = $chkLogs
-        IgnoreRunningAppWarning = $chkIgnoreRunningWarning
-        AttemptWithRunningApps  = $chkAttemptWithRunningApps
-        Headless                = $chkHeadless
-        AutoUpdate              = $chkAuto
+        Main                        = $chkMain
+        Search                      = $chkSearch
+        Scan                        = $chkScan
+        Logs                        = $chkLogs
+        IgnoreRunningAppWarning     = $chkIgnoreRunningWarning
+        AttemptWithRunningApps      = $chkAttemptWithRunningApps
+        AutoUpdateBypassRunningApps = $chkAutoUpdateBypassRunningApps
+        Headless                    = $chkHeadless
+        AutoUpdate                  = $chkAuto
     }
 }
 
@@ -57318,8 +57350,9 @@ $updateProviderToggleState = {
     $searchTip = "Allow searching this provider's catalog or owned library from the WMT search box."
     $scanTip = "Include this provider in update scans. Disabling also disables Headless and Auto-update."
     $logsTip = "Allow WMT to request and keep persistent diagnostic/install log files for this provider. On-screen Activity Log messages are unaffected; providers may still keep mandatory internal logs."
-    $ignoreRunningWarningTip = "Suppress the running-application warning during manual updates. Affected updates are still skipped unless Attempt install is also enabled. Unattended auto-updates remain conservative."
-    $attemptWithRunningAppsTip = "During manual updates, run the affected WinGet installer without closing the running application. The update may fail if files are in use; the error is reported at the top of the Update panel. Unattended auto-updates still skip these blockers."
+    $ignoreRunningWarningTip = "During manual updates, suppress the running-application warning. Affected updates are still skipped unless Attempt install is also enabled. Unattended auto-updates use the Auto/headless always-bypass toggle."
+    $attemptWithRunningAppsTip = "During manual updates, run the affected WinGet installer without closing the running application. The update may fail if files are in use; the error is reported at the top of the Update panel. Unattended auto-updates use the Auto/headless always-bypass toggle."
+    $autoUpdateBypassRunningAppsTip = "During unattended auto-updates, always attempt affected WinGet installers without closing running applications. The update may fail if files are in use; the error is reported at the top of the Update panel."
     $headlessTip = "Three-state: On forces headless, Off forces interactive, mixed inherits global Headless (currently $globalHeadlessState). Requires Scan."
     $autoTip = "Three-state: On forces auto-update, Off disables it, mixed inherits global Auto-install (currently $globalAutoState). Requires Scan."
 
@@ -57339,6 +57372,7 @@ $updateProviderToggleState = {
         if ($controls.Logs) { $controls.Logs.IsEnabled = $false; $controls.Logs.ToolTip = $notInstalledMsg }
         if ($controls.IgnoreRunningAppWarning) { $controls.IgnoreRunningAppWarning.IsEnabled = $false; $controls.IgnoreRunningAppWarning.ToolTip = $notInstalledMsg }
         if ($controls.AttemptWithRunningApps) { $controls.AttemptWithRunningApps.IsEnabled = $false; $controls.AttemptWithRunningApps.ToolTip = $notInstalledMsg }
+        if ($controls.AutoUpdateBypassRunningApps) { $controls.AutoUpdateBypassRunningApps.IsEnabled = $false; $controls.AutoUpdateBypassRunningApps.ToolTip = $notInstalledMsg }
         if ($controls.Headless) { $controls.Headless.IsEnabled = $false; $controls.Headless.ToolTip = $notInstalledMsg }
         if ($controls.AutoUpdate) { $controls.AutoUpdate.IsEnabled = $false; $controls.AutoUpdate.ToolTip = $notInstalledMsg }
 
@@ -57414,6 +57448,10 @@ $updateProviderToggleState = {
     if ($controls.AttemptWithRunningApps) {
         $controls.AttemptWithRunningApps.IsEnabled = $mainChecked
         $controls.AttemptWithRunningApps.ToolTip = if ($mainChecked) { $attemptWithRunningAppsTip } else { "Enable $dispName (check the box on the left) to configure running-application handling." }
+    }
+    if ($controls.AutoUpdateBypassRunningApps) {
+        $controls.AutoUpdateBypassRunningApps.IsEnabled = $mainChecked
+        $controls.AutoUpdateBypassRunningApps.ToolTip = if ($mainChecked) { $autoUpdateBypassRunningAppsTip } else { "Enable $dispName (check the box on the left) to configure running-application handling." }
     }
 
     # Headless toggle. Plain three-state ToggleButtons can make the inherited
@@ -57804,19 +57842,22 @@ $providerSettingsSaveButton.Add_Click({
             $chkLogs = $win.FindName("chk${key}Logs")
             $chkIgnoreRunningWarning = $win.FindName("chk${key}IgnoreRunningAppWarning")
             $chkAttemptWithRunningApps = $win.FindName("chk${key}AttemptWithRunningApps")
+            $chkAutoUpdateBypassRunningApps = $win.FindName("chk${key}AutoUpdateBypassRunningApps")
             $chkHeadless = $win.FindName("chk${key}Headless")
             $chkAuto = $win.FindName("chk${key}AutoUpdate")
             $defaults = Get-WmtProviderToggleDefaults -ProviderKey $key
             $runningAppBypassState = Get-WmtProviderRunningAppBypassToggleState `
                 -ProviderKey $key `
                 -IgnoreRunningAppWarningControl $chkIgnoreRunningWarning `
-                -AttemptWithRunningAppsControl $chkAttemptWithRunningApps
+                -AttemptWithRunningAppsControl $chkAttemptWithRunningApps `
+                -AutoUpdateBypassRunningAppsControl $chkAutoUpdateBypassRunningApps
             $togglesToSave[$key] = [ordered]@{
-                Search                  = if ($defaults.Search -and $chkSearch) { [bool]$chkSearch.IsChecked } else { $false }
-                Scan                    = if ($chkScan) { [bool]$chkScan.IsChecked } else { $true }
-                Logs                    = if ($chkLogs) { [bool]$chkLogs.IsChecked } else { $true }
-                IgnoreRunningAppWarning = [bool]$runningAppBypassState.IgnoreRunningAppWarning
-                AttemptWithRunningApps  = [bool]$runningAppBypassState.AttemptWithRunningApps
+                Search                      = if ($defaults.Search -and $chkSearch) { [bool]$chkSearch.IsChecked } else { $false }
+                Scan                        = if ($chkScan) { [bool]$chkScan.IsChecked } else { $true }
+                Logs                        = if ($chkLogs) { [bool]$chkLogs.IsChecked } else { $true }
+                IgnoreRunningAppWarning     = [bool]$runningAppBypassState.IgnoreRunningAppWarning
+                AttemptWithRunningApps      = [bool]$runningAppBypassState.AttemptWithRunningApps
+                AutoUpdateBypassRunningApps = [bool]$runningAppBypassState.AutoUpdateBypassRunningApps
             }
 
             $executionEntry = [ordered]@{}
@@ -64271,8 +64312,10 @@ if ($actionItems.Count -eq 0) { return }
 $script:WmtAutoInstallActive = $true
 $actionStarted = $false
 try {
-    # Automatic updates remain unattended: the preflight detects and skips
-    # blocked packages but never terminates a process without user approval.
+    # Automatic updates remain unattended: the preflight never terminates a
+    # process without user approval. It attempts blocked packages by default
+    # (the WinGet Auto/headless always-bypass setting) and skips them only when
+    # that setting is disabled.
     $launcherResult = @(& $Script:StartWingetAction -ListItems $actionItems -ActionName "Update" -NonInteractive)
     $actionStarted = @($launcherResult | Where-Object { $_ -is [bool] -and [bool]$_ }).Count -gt 0
 }

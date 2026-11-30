@@ -2142,6 +2142,7 @@ jobs:
                       Logs = $true
                       IgnoreRunningAppWarning = $true
                       AttemptWithRunningApps = $true
+                      AutoUpdateBypassRunningApps = $true
                   }
                   windowsupdate = [pscustomobject]@{ Search = $false; Scan = $true; Logs = $true }
                   pip = [pscustomobject]@{ Search = $true; Scan = $true; Logs = $true }
@@ -2156,20 +2157,34 @@ jobs:
           $providerToggleDefaults = Get-WmtProviderToggleDefaults -ProviderKey 'winget'
           if (-not $providerToggleDefaults.Contains('IgnoreRunningAppWarning') -or
               -not $providerToggleDefaults.Contains('AttemptWithRunningApps') -or
+              -not $providerToggleDefaults.Contains('AutoUpdateBypassRunningApps') -or
               [bool]$providerToggleDefaults.IgnoreRunningAppWarning -or
-              [bool]$providerToggleDefaults.AttemptWithRunningApps) {
+              [bool]$providerToggleDefaults.AttemptWithRunningApps -or
+              -not [bool]$providerToggleDefaults.AutoUpdateBypassRunningApps) {
               throw 'The provider running-application bypass defaults are missing or unsafe.'
           }
+          $legacyAutoBypassSettings = [pscustomobject]@{
+              ProviderToggles = [pscustomobject]@{
+                  winget = [pscustomobject]@{ Search = $true; Scan = $true; Logs = $true }
+              }
+          }
+          if (-not (Get-WmtProviderToggle -Settings $legacyAutoBypassSettings -ProviderKey 'winget' -ToggleName 'AutoUpdateBypassRunningApps')) {
+              throw 'An existing settings file without the auto/headless bypass did not default to enabled.'
+          }
           if (-not (Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'winget' -ToggleName 'IgnoreRunningAppWarning') -or
-              -not (Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'winget' -ToggleName 'AttemptWithRunningApps')) {
+              -not (Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'winget' -ToggleName 'AttemptWithRunningApps') -or
+              -not (Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'winget' -ToggleName 'AutoUpdateBypassRunningApps')) {
               throw 'The provider running-application bypass settings were not preserved.'
           }
           $script:ciAutoInstallSettings.ProviderToggles.pip |
               Add-Member -MemberType NoteProperty -Name 'IgnoreRunningAppWarning' -Value $true -Force
           $script:ciAutoInstallSettings.ProviderToggles.pip |
               Add-Member -MemberType NoteProperty -Name 'AttemptWithRunningApps' -Value $true -Force
+          $script:ciAutoInstallSettings.ProviderToggles.pip |
+              Add-Member -MemberType NoteProperty -Name 'AutoUpdateBypassRunningApps' -Value $true -Force
           if ((Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'pip' -ToggleName 'IgnoreRunningAppWarning') -or
-              (Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'pip' -ToggleName 'AttemptWithRunningApps')) {
+              (Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'pip' -ToggleName 'AttemptWithRunningApps') -or
+              (Get-WmtProviderToggle -Settings $script:ciAutoInstallSettings -ProviderKey 'pip' -ToggleName 'AutoUpdateBypassRunningApps')) {
               throw 'A non-WinGet provider accepted a running-application bypass.'
           }
           $providerToggleRoundTrip = Get-WmtProviderToggles -Settings $script:ciAutoInstallSettings
@@ -2177,7 +2192,9 @@ jobs:
           if ($null -eq $script:ciSavedProviderSettings -or
               -not [bool](Get-WmtProviderToggle -Settings $script:ciSavedProviderSettings -ProviderKey 'winget' -ToggleName 'IgnoreRunningAppWarning') -or
               -not [bool](Get-WmtProviderToggle -Settings $script:ciSavedProviderSettings -ProviderKey 'winget' -ToggleName 'AttemptWithRunningApps') -or
-              [bool](Get-WmtProviderToggle -Settings $script:ciSavedProviderSettings -ProviderKey 'pip' -ToggleName 'AttemptWithRunningApps')) {
+              -not [bool](Get-WmtProviderToggle -Settings $script:ciSavedProviderSettings -ProviderKey 'winget' -ToggleName 'AutoUpdateBypassRunningApps') -or
+              [bool](Get-WmtProviderToggle -Settings $script:ciSavedProviderSettings -ProviderKey 'pip' -ToggleName 'AttemptWithRunningApps') -or
+              [bool](Get-WmtProviderToggle -Settings $script:ciSavedProviderSettings -ProviderKey 'pip' -ToggleName 'AutoUpdateBypassRunningApps')) {
               throw 'The provider running-application bypasses did not survive a settings save/load round trip.'
           }
           if (Test-WmtAnyProviderAutoUpdateEnabled -Settings $script:ciAutoInstallSettings) {
