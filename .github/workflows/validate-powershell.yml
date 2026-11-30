@@ -2613,6 +2613,32 @@ jobs:
               Remove-Item -LiteralPath $pnpmFixtureDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
+          # pnpm 10 writes the missing-manifest marker to stdout instead of
+          # stderr (leaving stderr empty). Both local and global scans must skip
+          # rather than report a provider failure.
+          $pnpmFixtureDir = Join-Path $env:RUNNER_TEMP ('wmt-pnpm-' + [Guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($pnpmFixtureDir)
+          $oldPnpmPath = $env:PATH
+          try {
+              @'
+          @echo off
+          echo ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND No package.json was found.
+          exit /b 1
+          '@ | Set-Content -LiteralPath (Join-Path $pnpmFixtureDir 'pnpm.cmd') -Encoding Ascii
+              $env:PATH = $pnpmFixtureDir + ';' + $env:SystemRoot + '\System32;' + $env:SystemRoot
+              $pnpmWorkerOutput = @(& $pnpmWorkerBlock @())
+              $pnpmWorkerStatuses = @($pnpmWorkerOutput | Where-Object { $_ -is [pscustomobject] -and $_.WmtStateType -eq 'ProviderScanStatus' })
+              if ($pnpmWorkerStatuses.Count -ne 0 -or
+                  @($pnpmWorkerOutput | Where-Object { [string]$_ -match 'Pnpm local scan skipped: no package manifest' }).Count -ne 1 -or
+                  @($pnpmWorkerOutput | Where-Object { [string]$_ -match 'Pnpm global scan skipped: no global package manifest' }).Count -ne 1) {
+                  throw 'The pnpm worker treated a stdout missing-manifest marker as a provider failure.'
+              }
+          }
+          finally {
+              $env:PATH = $oldPnpmPath
+              Remove-Item -LiteralPath $pnpmFixtureDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
           # Execute the production npm worker through the same malformed PATH.
           # Exit code 1 remains successful for real updates, while npm's JSON
           # error object must never become a fabricated package named "error".

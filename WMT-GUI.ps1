@@ -61252,8 +61252,14 @@ $btnWingetScan.Add_Click({
                         # older releases returned an array. Valid JSON is
                         # authoritative in either shape.
                         $parsed = ConvertFrom-WmtPnpmOutdatedJson -Output $json -IgnoreList $IgnoreList -Source "pnpm"
-                        if ($localResult.ExitCode -eq 1 -and [string]::IsNullOrWhiteSpace($json) -and
-                            ([string]$localResult.Err) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND') {
+                        # pnpm 10+ writes the missing-manifest error to stdout (older
+                        # builds used stderr), so check both streams. A missing local
+                        # package.json means there is no project to report updates for,
+                        # not that the provider failed.
+                        $localNoManifest = ($localResult.ExitCode -eq 1) -and
+                            (([string]$localResult.Out) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND' -or
+                             ([string]$localResult.Err) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND')
+                        if ($localNoManifest -and -not $parsed.Valid) {
                             Write-Output "LOG:Pnpm local scan skipped: no package manifest was found."
                         }
                         elseif (-not $parsed.Valid) {
@@ -61280,7 +61286,16 @@ $btnWingetScan.Add_Click({
                     else {
                         $jsonG = ([string]$globalResult.Out).Trim()
                         $parsedG = ConvertFrom-WmtPnpmOutdatedJson -Output $jsonG -IgnoreList $IgnoreList -Source "pnpm (global)"
-                        if (-not $parsedG.Valid) {
+                        # Same pnpm 10 stdout behavior as the local scan: a missing
+                        # global manifest means no global packages are installed, so
+                        # there is nothing to update.
+                        $globalNoManifest = ($globalResult.ExitCode -eq 1) -and
+                            (([string]$globalResult.Out) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND' -or
+                             ([string]$globalResult.Err) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND')
+                        if ($globalNoManifest -and -not $parsedG.Valid) {
+                            Write-Output "LOG:Pnpm global scan skipped: no global package manifest was found."
+                        }
+                        elseif (-not $parsedG.Valid) {
                             $detail = Get-WmtProviderProcessFailureDetail -Result $globalResult
                             Write-Output "LOG:Pnpm global scan failed: $detail"
                             Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm global scan failed: $detail")
@@ -61395,16 +61410,23 @@ $btnWingetScan.Add_Click({
                     # 30s above). Retry once on network-class failures; if Epic stays
                     # unreachable, fall back to legendary's local database below so the
                     # installed Epic games still load.
+                    $pInfoArgsOriginal = $pInfo.Arguments
                     $out = ""
                     $err = ""
                     $exitCode = 0
-                    $maxAttempts = 2
-                    $attempt = 0
                     $networkFailure = $false
                     $timedOut = $false
-                    $apiTimeoutStripped = $false
                     $offlineMode = $false
-                    while ($true) {
+                    $eglRecoveryAttempted = $false
+                    $recoveryRetry = 0
+                    :scanLoop while ($true) {
+                        $maxAttempts = 2
+                        $attempt = 0
+                        $networkFailure = $false
+                        $timedOut = $false
+                        $apiTimeoutStripped = $false
+                        $pInfo.Arguments = $pInfoArgsOriginal
+                        while ($true) {
                         $attempt++
                         $p = [System.Diagnostics.Process]::Start($pInfo)
                         $outTask = $p.StandardOutput.ReadToEndAsync()
@@ -61441,6 +61463,53 @@ $btnWingetScan.Add_Click({
                             continue
                         }
                         break
+                    }
+
+                    # Legendary hardcodes %ProgramData%\Epic\EpicGamesLauncher\Data\Manifests on
+                    # Windows and crashes (exit code 1, empty stdout) when the Epic Games
+                    # Launcher is not installed. Create the expected manifest tree (falling
+                    # back to disabling egl_sync), then retry the scan once.
+                    if ($exitCode -ne 0 -and -not $eglRecoveryAttempted -and (([string]$err) -match '(?i)EGS ProgramData path does not exist')) {
+                        $eglRecoveryAttempted = $true
+                        $eglRecoverySucceeded = $false
+                        try {
+                            $manifestsDir = Join-Path $env:ProgramData "Epic\EpicGamesLauncher\Data\Manifests"
+                            if (-not (Test-Path -LiteralPath $manifestsDir -PathType Container)) {
+                                [void][System.IO.Directory]::CreateDirectory($manifestsDir)
+                            }
+                            $eglRecoverySucceeded = $true
+                            Write-Output "LOG:Legendary EGS ProgramData path was missing; created '$manifestsDir'. Retrying scan..."
+                        }
+                        catch {
+                            Write-Output "LOG:Could not create Legendary EGS ProgramData directory ($($_.Exception.Message)); disabling Legendary EGL sync instead."
+                        }
+                        # Only disable EGL sync if the directory could not be created;
+                        # creating it fixes the crash without changing the user's sync
+                        # preference.
+                        if (-not $eglRecoverySucceeded) {
+                            try {
+                                $configRoot = if (-not [string]::IsNullOrWhiteSpace($env:LEGENDARY_CONFIG_PATH)) { $env:LEGENDARY_CONFIG_PATH }
+                                elseif (-not [string]::IsNullOrWhiteSpace($env:XDG_CONFIG_HOME)) { Join-Path $env:XDG_CONFIG_HOME "legendary" }
+                                else { Join-Path ([string]$env:USERPROFILE) ".config\legendary" }
+                                $configIni = Join-Path $configRoot "config.ini"
+                                if (Test-Path -LiteralPath $configIni -PathType Leaf) {
+                                    $iniContent = [System.IO.File]::ReadAllText($configIni)
+                                    $iniContent = ($iniContent -replace '(?m)^egl_sync\s*=\s*.*$', 'egl_sync = False')
+                                    [System.IO.File]::WriteAllText($configIni, $iniContent)
+                                    $eglRecoverySucceeded = $true
+                                    Write-Output "LOG:Disabled Legendary EGL sync to avoid the missing EGS ProgramData path crash."
+                                }
+                            }
+                            catch {
+                                Write-Output "LOG:Could not disable Legendary EGL sync: $($_.Exception.Message)"
+                            }
+                        }
+                        if ($eglRecoverySucceeded -and $recoveryRetry -lt 1) {
+                            $recoveryRetry++
+                            continue :scanLoop
+                        }
+                    }
+                    break
                     }
 
                     if ($exitCode -ne 0) {
@@ -63275,6 +63344,7 @@ $script:InvokeWingetSearch = {
 
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         function Log($msg) { Write-Output "LOG:$msg" }
+        $script:provCount = 0
 
         function Invoke-WmtPackageSearchProcess {
             param(
@@ -63344,6 +63414,9 @@ $script:InvokeWingetSearch = {
 
             $providerKey = ([string]$Provider).Trim().ToLowerInvariant()
             if ($providerKey -eq "msstore") { $providerKey = "winget" }
+            # npm/pnpm search results are global installs; reuse the provider's
+            # global installed map for their "(global)" source label.
+            if ($providerKey -match '^(?<base>.+?)\s*\(global\)$') { $providerKey = $Matches['base'] }
             if ($script:WmtSearchInstalledMaps.ContainsKey($providerKey)) {
                 return $script:WmtSearchInstalledMaps[$providerKey]
             }
@@ -63384,6 +63457,18 @@ $script:InvokeWingetSearch = {
                             $json = [string]$r.Output | ConvertFrom-Json -ErrorAction Stop
                             if ($json.dependencies) {
                                 foreach ($p in @($json.dependencies.PSObject.Properties)) {
+                                    Add-WmtSearchInstalledEntry -Map $map -Id ([string]$p.Name) -Version ([string]$p.Value.version)
+                                }
+                            }
+                        }
+                    }
+                    "pnpm" {
+                        $r = Invoke-WmtPackageSearchProcess -FileName "cmd" -Arguments "/c pnpm list -g --json --depth=0" -TimeoutSeconds 30
+                        if (-not [string]::IsNullOrWhiteSpace([string]$r.Output)) {
+                            $json = [string]$r.Output | ConvertFrom-Json -ErrorAction Stop
+                            foreach ($entry in @($json)) {
+                                if (-not $entry -or -not $entry.PSObject.Properties["dependencies"]) { continue }
+                                foreach ($p in @($entry.dependencies.PSObject.Properties)) {
                                     Add-WmtSearchInstalledEntry -Map $map -Id ([string]$p.Name) -Version ([string]$p.Value.version)
                                 }
                             }
@@ -63691,9 +63776,43 @@ $script:InvokeWingetSearch = {
             catch { Log "Npm skipped." }
         }
 
+        # --- B2. PNPM (npm registry) ---
+        # pnpm has no `search` command of its own (it delegates to npm), so query
+        # the npm registry search API directly. pnpm installs from that same
+        # registry, and `pnpm (global)` matches the scope the pnpm provider
+        # scans for updates.
+        if ("pnpm" -in $Enabled) {
+            Write-Output "PROVIDER_DONE:npm:$script:provCount"
+            Write-Output "PROVIDER_START:pnpm"
+            $script:provCount = 0
+            Log "Searching pnpm (npm registry)..."
+            try {
+                if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) { throw "pnpm is not installed." }
+                try {
+                    $wmtTlsProtocols = [Net.ServicePointManager]::SecurityProtocol
+                    if ([int]$wmtTlsProtocols -ne 0) {
+                        [Net.ServicePointManager]::SecurityProtocol = $wmtTlsProtocols -bor [Net.SecurityProtocolType]::Tls12
+                    }
+                }
+                catch {}
+                $encodedQuery = [Uri]::EscapeDataString($Query)
+                $url = "https://registry.npmjs.org/-/v1/search?text=$encodedQuery&size=40"
+                $resp = Invoke-RestMethod -Uri $url -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop
+                foreach ($entry in @($resp.objects)) {
+                    $pkg = $entry.package
+                    if (-not $pkg) { continue }
+                    $name = ([string]$pkg.name).Trim()
+                    if ([string]::IsNullOrWhiteSpace($name)) { continue }
+                    New-WmtPackageSearchResult -Source "pnpm (global)" -Name $name -Id $name -RemoteVersion ([string]$pkg.version)
+                    $script:provCount++
+                }
+            }
+            catch { Log "pnpm search skipped: $($_.Exception.Message)" }
+        }
+
         # --- C. CHOCO ---
         if ("chocolatey" -in $Enabled) {
-            Write-Output "PROVIDER_DONE:npm:$script:provCount"
+            Write-Output "PROVIDER_DONE:pnpm:$script:provCount"
             Write-Output "PROVIDER_START:chocolatey"
             $script:provCount = 0
             Log "Searching Chocolatey..."
