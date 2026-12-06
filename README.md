@@ -1,6 +1,6 @@
 # Windows Maintenance Tool
 
-![Version](https://img.shields.io/badge/version-v6.9-green)
+![Version](https://img.shields.io/badge/version-v6.12-green)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
@@ -94,6 +94,7 @@ Alternatively, with internet access, `gh attestation verify .\WindowsMaintenance
 
 - Scan for updates from Winget, Microsoft Store / Store CLI, Chocolatey, pip, npm, pnpm, Scoop, Ruby Gems, Cargo, .NET global tools, PowerShell modules, Composer, Steam manifests, Legendary, GOGDL, and other supported providers.
 - Update packages one at a time with visible status/progress, or use supported batch/update-all flows.
+- Before standard WinGet updates, detect running applications from their exact installed paths and show them in a smooth, scrollable process-tree dialog. You can skip the affected updates, force-close approved process trees, or attempt the installer anyway; failures are reported in the Update panel's completion summary. WinGet Provider Settings also expose persistent warning-suppression and attempt-install bypasses for manual updates, plus an Auto/headless always-bypass that is enabled by default for unattended auto-updates. Unattended updates never terminate processes; they attempt blocked packages unless that bypass is disabled.
 - Search packages by name and inspect provider results as individual providers finish instead of waiting for every provider.
 - Control update scans, package search, game/library search, and metadata behavior independently for supported providers.
 - Ignore selected Winget packages and optionally include unknown-version Winget entries for manual review.

@@ -24,7 +24,7 @@ on:
       push_scoop:
         description: "Submit a Scoop Extras update after the release (requires SCOOP_TOKEN and an approved Extras issue)"
         required: false
-        default: true
+        default: false
         type: boolean
       scoop_issue:
         description: "Approved open ScoopInstaller/Extras Package Request issue number (required when Scoop is enabled)"
@@ -353,7 +353,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Submit WinGet update
+      - name: Generate WinGet manifest
         if: ${{ github.event_name == 'workflow_dispatch' && !inputs.prerelease && inputs.submit_winget }}
         shell: powershell
         env:
@@ -369,12 +369,17 @@ jobs:
 
           # Provider-specific validation belongs in this job so a WinGet
           # configuration or submission failure cannot cancel Chocolatey.
+          # Authenticate every GitHub API call; anonymous requests from shared
+          # runner IPs hit the 60/hour limit and fail before wingetcreate runs.
+          $ghHeaders = @{
+              Authorization = "Bearer $env:WINGET_CREATE_GITHUB_TOKEN"
+              "User-Agent" = "Windows-Maintenance-Tool-release"
+              Accept = "application/vnd.github+json"
+              "X-GitHub-Api-Version" = "2022-11-28"
+          }
           $wingetVersionPath = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/c/Chaython/WindowsMaintenanceTool/$env:RELEASE_VERSION?ref=master"
           try {
-              Invoke-RestMethod -Uri $wingetVersionPath -Headers @{
-                  "User-Agent" = "Windows-Maintenance-Tool-release"
-                  Accept = "application/vnd.github+json"
-              } -TimeoutSec 15 | Out-Null
+              Invoke-RestMethod -Uri $wingetVersionPath -Headers $ghHeaders -TimeoutSec 15 | Out-Null
               throw "WinGet already has a manifest for version $env:RELEASE_VERSION; increase AppVersion before publishing."
           }
           catch {
@@ -386,7 +391,7 @@ jobs:
 
           $manifestApi = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/c/Chaython/WindowsMaintenanceTool?ref=master"
           try {
-              Invoke-RestMethod -Uri $manifestApi -Headers @{ "User-Agent" = "Windows-Maintenance-Tool-release" } | Out-Null
+              Invoke-RestMethod -Uri $manifestApi -Headers $ghHeaders -TimeoutSec 15 | Out-Null
           }
           catch {
               $statusCode = $null
@@ -403,16 +408,30 @@ jobs:
           $manifestOutput = Join-Path $env:RUNNER_TEMP "wmt-winget-manifest"
           New-Item -ItemType Directory -Path $manifestOutput -Force | Out-Null
 
-          & ".\wingetcreate.exe" update Chaython.WindowsMaintenanceTool --urls "$installerUrl|x64" --version $env:RELEASE_VERSION --out $manifestOutput --submit --no-open
+          & ".\wingetcreate.exe" update Chaython.WindowsMaintenanceTool --urls "$installerUrl|x64" --version $env:RELEASE_VERSION --out $manifestOutput --no-open
           if ($LASTEXITCODE -ne 0) {
-              throw "WingetCreate submission failed with exit code $LASTEXITCODE."
+              throw "WingetCreate manifest generation failed with exit code $LASTEXITCODE."
           }
 
-      - name: Validate manifest, test local installation, and complete PR checklist
+          # WingetCreate copies Documentation links from the previous manifest.
+          # The old docs/wiki page was deleted, and winget-pkgs rejects 404 URLs,
+          # so retarget that link at the repository wiki before submitting.
+          $localeManifest = @(Get-ChildItem -LiteralPath $manifestOutput -Filter "*.locale.en-US.yaml" -File -Recurse)[0]
+          if (-not $localeManifest) {
+              throw "WingetCreate did not generate a locale manifest."
+          }
+          $localeText = [IO.File]::ReadAllText($localeManifest.FullName)
+          $fixedLocaleText = $localeText.Replace(
+              "/blob/Main/docs/wiki/README.md",
+              "/wiki"
+          )
+          if ($fixedLocaleText -ne $localeText) {
+              [IO.File]::WriteAllText($localeManifest.FullName, $fixedLocaleText, [Text.UTF8Encoding]::new($false))
+              Write-Host "Retargeted the stale docs/wiki manifest URL to the repository wiki."
+          }
+
+      - name: Validate manifest and test local installation
         shell: powershell
-        env:
-          RELEASE_VERSION: ${{ needs.build-release.outputs.release_version }}
-          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
           $manifestOutput = Join-Path $env:RUNNER_TEMP "wmt-winget-manifest"
@@ -443,9 +462,18 @@ jobs:
           if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
               throw "winget.exe is unavailable; cannot truthfully mark local validation and installation as tested."
           }
+          & winget.exe --version
           Write-Host "Validating generated WinGet manifest..."
           & winget.exe validate --manifest $manifestDir
-          if ($LASTEXITCODE -ne 0) { throw "winget validate failed with exit code $LASTEXITCODE." }
+          $validateExitCode = $LASTEXITCODE
+          # 0x8A150028 means validation produced warnings only. Hosted runners
+          # can carry an older winget that warns about newer manifest schemas.
+          if ($validateExitCode -eq -1978335192) {
+              Write-Warning "winget validate reported warnings only (0x8A150028); continuing."
+          }
+          elseif ($validateExitCode -ne 0) {
+              throw "winget validate failed with exit code $validateExitCode."
+          }
 
           Write-Host "Enabling local manifest installation..."
           & winget.exe settings --enable LocalManifestFiles
@@ -455,6 +483,30 @@ jobs:
           & winget.exe install --manifest $manifestDir --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
           if ($LASTEXITCODE -ne 0) { throw "Local manifest installation failed with exit code $LASTEXITCODE." }
 
+      - name: Submit WinGet update
+        shell: powershell
+        env:
+          RELEASE_VERSION: ${{ needs.build-release.outputs.release_version }}
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_CREATE_GITHUB_TOKEN)) {
+              throw "WINGET_TOKEN is unavailable; cannot submit the WinGet update."
+          }
+          $manifestOutput = Join-Path $env:RUNNER_TEMP "wmt-winget-manifest"
+          $prTitle = "New version: Chaython.WindowsMaintenanceTool version $env:RELEASE_VERSION"
+          & ".\wingetcreate.exe" submit $manifestOutput --prtitle $prTitle --no-open
+          if ($LASTEXITCODE -ne 0) {
+              throw "WingetCreate submission failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Complete WinGet PR checklist
+        shell: powershell
+        env:
+          RELEASE_VERSION: ${{ needs.build-release.outputs.release_version }}
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
           if ([string]::IsNullOrWhiteSpace($env:WINGET_CREATE_GITHUB_TOKEN)) {
               throw "WINGET_TOKEN is unavailable; cannot update the submitted WinGet PR checklist."
           }
@@ -465,13 +517,20 @@ jobs:
               "User-Agent" = "Windows-Maintenance-Tool-release"
           }
           $pullsUri = "https://api.github.com/repos/microsoft/winget-pkgs/pulls?state=open&per_page=100&sort=created&direction=desc"
-          $pulls = Invoke-RestMethod -Uri $pullsUri -Headers $headers -TimeoutSec 30
           $expectedTitle = "New version: Chaython.WindowsMaintenanceTool version $env:RELEASE_VERSION"
-          $matchingPulls = @($pulls | Where-Object {
-              $_.title -eq $expectedTitle -and
-              $_.user.login -eq "Chaython" -and
-              $_.head.repo.full_name -eq "Chaython/winget-pkgs"
-          })
+          # The PR may not be visible through the API for a few seconds after
+          # wingetcreate returns, so retry briefly before giving up.
+          $matchingPulls = @()
+          for ($attempt = 0; $attempt -lt 12; $attempt++) {
+              $pulls = Invoke-RestMethod -Uri $pullsUri -Headers $headers -TimeoutSec 30
+              $matchingPulls = @($pulls | Where-Object {
+                  $_.title -eq $expectedTitle -and
+                  $_.user.login -eq "Chaython" -and
+                  $_.head.repo.full_name -eq "Chaython/winget-pkgs"
+              })
+              if ($matchingPulls.Count -gt 0) { break }
+              Start-Sleep -Seconds 5
+          }
           if ($matchingPulls.Count -ne 1) {
               throw "Expected one open WinGet PR titled '$expectedTitle' from Chaython/winget-pkgs; found $($matchingPulls.Count)."
           }
@@ -481,8 +540,12 @@ jobs:
               $_.number -ne $pr.number -and
               $_.title -like "New version: Chaython.WindowsMaintenanceTool version *"
           })
-          if ($otherMatchingPulls.Count -gt 0) {
-              throw "Another open WinGet PR for this package was found; refusing to claim the duplicate check passed."
+          $duplicateCheckPassed = $otherMatchingPulls.Count -eq 0
+          if (-not $duplicateCheckPassed) {
+              # Another version is still awaiting review. The submission itself
+              # already succeeded, so keep the release green but leave the
+              # duplicate-PR checklist item unchecked.
+              Write-Warning "Another open WinGet PR for this package was found; leaving the duplicate-check box unchecked."
           }
 
           # Wait briefly for Microsoft's CLA bot. Never mark the CLA item unless it passes.
@@ -503,10 +566,12 @@ jobs:
           }
 
           $body = [string]$pr.body
-          $body = $body.Replace("- [ ] Linked to an issue (if applicable)", "- [x] Linked to an issue (if applicable) — no related issue applies to this release.")
-          $body = [regex]::Replace($body, '(?m)^\\s*<!-- Example: Resolves #[^>]+ -->\\r?\\n', '')
+          $body = $body.Replace("- [ ] Linked to an issue (if applicable)", "- [x] Linked to an issue (if applicable) - no related issue applies to this release.")
+          $body = [regex]::Replace($body, '(?m)^\s*<!-- Example: Resolves #[^>]+ -->\r?\n', '')
           $body = $body.Replace("  - Resolves #[Issue Number]", "")
-          $body = $body.Replace("- [ ] Checked that there aren't other [pull requests]", "- [x] Checked that there aren't other [pull requests]")
+          if ($duplicateCheckPassed) {
+              $body = $body.Replace("- [ ] Checked that there aren't other open [pull requests]", "- [x] Checked that there aren't other open [pull requests]")
+          }
           $body = $body.Replace("- [ ] This PR only modifies one (1) manifest", "- [x] This PR only modifies one (1) manifest")
           $body = $body.Replace("- [ ] Validated manifest locally with", "- [x] Validated manifest locally with")
           $body = $body.Replace("- [ ] Tested manifest locally with", "- [x] Tested manifest locally with")
@@ -519,8 +584,11 @@ jobs:
           }
 
           $patchBody = @{ body = $body } | ConvertTo-Json -Depth 5
+          # Windows PowerShell sends string bodies as ANSI, which corrupts the
+          # emoji in wingetcreate's PR template. Send explicit UTF-8 bytes.
+          $patchBytes = [Text.Encoding]::UTF8.GetBytes($patchBody)
           $updateUri = "https://api.github.com/repos/microsoft/winget-pkgs/pulls/$($pr.number)"
-          Invoke-RestMethod -Method Patch -Uri $updateUri -Headers $headers -ContentType "application/json" -Body $patchBody -TimeoutSec 30 | Out-Null
+          Invoke-RestMethod -Method Patch -Uri $updateUri -Headers $headers -ContentType "application/json; charset=utf-8" -Body $patchBytes -TimeoutSec 30 | Out-Null
           Write-Host "Updated WinGet PR checklist: https://github.com/microsoft/winget-pkgs/pull/$($pr.number)"
   push-chocolatey:
     needs: build-release

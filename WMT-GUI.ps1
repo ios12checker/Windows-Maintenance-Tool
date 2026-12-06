@@ -17,7 +17,14 @@ param(
 # ==========================================
 # 1. SETUP
 # ==========================================
-$AppVersion = "6.9"
+$AppVersion = "6.12"
+# The WinGet package that installs this EXE. It is used only to recognize
+# WMT's own update row, not as the primary update path.
+$script:WmtWingetPackageId = "Chaython.WindowsMaintenanceTool"
+# WinGet installs the package payload as WindowsMaintenanceTool.exe and, because
+# the manifest declares Commands: [wmt], creates wmt.exe as a hardlink alias.
+$script:WmtWingetExeName = "WindowsMaintenanceTool.exe"
+$script:WmtWingetCommandExeName = "wmt.exe"
 $ErrorActionPreference = "SilentlyContinue"
 # Theme/DWM diagnostics are opt-in: launch WMT with -Debug to write HRESULTs.
 $script:WmtThemeDebug = [bool]$Debug
@@ -55,6 +62,82 @@ finally {
 return $null
 }
 
+function Get-WmtResolvedPath {
+# WinGet exposes portable packages through a symlink in its Links directory.
+# A process started from that link reports the link path, not the package
+# EXE. Resolve symbolic links (and chains of links) so self-update cleanup and
+# detection operate on the file WinGet actually replaces. Hard links have no
+# canonical target and are returned unchanged.
+param([string]$Path)
+if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
+$current = $Path
+try {
+    for ($depth = 0; $depth -lt 8; $depth++) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if ($item.LinkType -ne 'SymbolicLink' -or -not $item.Target) { break }
+        $target = [string](@($item.Target)[0])
+        if ([string]::IsNullOrWhiteSpace($target)) { break }
+        if (-not [System.IO.Path]::IsPathRooted($target)) {
+            $target = Join-Path (Split-Path -Parent $current) $target
+        }
+        $current = [System.IO.Path]::GetFullPath($target)
+    }
+}
+catch {}
+return $current
+}
+
+function Remove-WmtSelfUpdateExeBackup {
+# WinGet cannot replace a running portable EXE. Before a self-upgrade, WMT
+# moves its running image to <exe>.bak so WinGet can install the new EXE at
+# the original path. The old image stays in use until this process exits, so
+# the next launch removes the leftover backup. A package can also contain the
+# wmt.exe command alias as a hardlink, so clean up backups for both the main
+# EXE and the alias. Never delete the image this process is actually running
+# from, and never delete a backup when its original is missing.
+param(
+    [string]$ProcessPath,
+    [bool]$IsCompiledExe,
+    [string]$PackageId,
+    [string]$PackageExeName,
+    [string]$CommandExeName
+)
+if (-not $IsCompiledExe -or [string]::IsNullOrWhiteSpace($ProcessPath)) { return }
+try {
+    $runningPath = $ProcessPath
+    $candidates = @()
+    if (-not $runningPath.EndsWith('.bak', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $candidates += $runningPath
+    }
+    $directory = Split-Path -Parent $runningPath
+    $directoryName = Split-Path -Leaf $directory
+    if (-not [string]::IsNullOrWhiteSpace($directory) -and
+        -not [string]::IsNullOrWhiteSpace($PackageId) -and
+        ($directoryName.Equals($PackageId, [System.StringComparison]::OrdinalIgnoreCase) -or
+         $directoryName.StartsWith($PackageId + '_', [System.StringComparison]::OrdinalIgnoreCase))) {
+        foreach ($name in @($PackageExeName, $CommandExeName)) {
+            if ([string]::IsNullOrWhiteSpace($name)) { continue }
+            $candidate = Join-Path $directory $name
+            if ($candidates -notcontains $candidate) { $candidates += $candidate }
+        }
+    }
+    foreach ($candidate in $candidates) {
+        $backupPath = "$candidate.bak"
+        # A process can be running from its own .bak after an interrupted
+        # handoff. Leave that image alone; other backups are still removable.
+        if ([string]::Equals($backupPath, $runningPath, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        try {
+            if ((Test-Path -LiteralPath $backupPath -PathType Leaf) -and
+                (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
+            }
+        }
+        catch {}
+    }
+}
+catch {}
+}
+
 $script:WmtScriptPath = if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
 $PSCommandPath
 }
@@ -71,6 +154,10 @@ if (-not [string]::IsNullOrWhiteSpace($script:WmtProcessPath)) {
 $hostExe = Split-Path -Leaf $script:WmtProcessPath
 $script:WmtIsCompiledExe = @("powershell.exe", "pwsh.exe", "powershell_ise.exe") -notcontains $hostExe
 }
+# Resolve the WinGet Links symlink so the next-launch cleanup and the
+# self-update worker both see the package EXE rather than the link.
+$script:WmtSelfUpdateExePath = Get-WmtResolvedPath -Path $script:WmtProcessPath
+Remove-WmtSelfUpdateExeBackup -ProcessPath $script:WmtSelfUpdateExePath -IsCompiledExe $script:WmtIsCompiledExe -PackageId $script:WmtWingetPackageId -PackageExeName $script:WmtWingetExeName -CommandExeName $script:WmtWingetCommandExeName
 
 $script:WmtLaunchPath = if ($script:WmtIsCompiledExe) {
 $script:WmtProcessPath
@@ -215,6 +302,321 @@ namespace WmtTaskbarWindowAppId {
 '@
 }
 
+# --- IGNORED UPDATE NAME ACCELERATOR ---
+# The ignored-update list is read on every settings load, written on every
+# ignore/un-ignore action, and rendered again in the Manage Ignored dialog.
+# The PowerShell-only implementation compared every entry against the whole
+# name map, so the work grew quadratically and the UI stalled for a moment
+# once a user had ignored a few hundred updates. This compiled helper keeps
+# the exact same behavior (case-insensitive IDs, stable ordering, "Name (ID)"
+# display text) while doing the lookups through hash tables.
+if (-not ([System.Management.Automation.PSTypeName]'WmtIgnoredNames.Accelerator').Type) {
+try {
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.Globalization;
+using System.Management.Automation;
+using System.Reflection;
+
+namespace WmtIgnoredNames
+{
+    public sealed class NameEntry
+    {
+        public string Key { get; set; }
+        public string Value { get; set; }
+    }
+
+    public sealed class IgnoredItem
+    {
+        public string Id { get; set; }
+        public string Name { get; set; }
+        public string DisplayName { get; set; }
+        public override string ToString() { return DisplayName ?? string.Empty; }
+    }
+
+    public static class Accelerator
+    {
+        private static readonly StringComparer Comparer = StringComparer.OrdinalIgnoreCase;
+        private static readonly string[] NameCandidates = { "Name", "Title", "DisplayName", "PackageName", "ProductName" };
+
+        /// <summary>Trim, drop blanks, and collapse case-insensitive duplicates while keeping the original order.</summary>
+        public static string[] NormalizeIds(object ids)
+        {
+            List<string> result = new List<string>();
+            HashSet<string> seen = new HashSet<string>(Comparer);
+            if (ids is string)
+            {
+                string single = ToText(ids);
+                if (single.Length > 0) result.Add(single);
+                return result.ToArray();
+            }
+            IEnumerable sequence = ids as IEnumerable;
+            if (sequence == null) return result.ToArray();
+            foreach (object raw in sequence)
+            {
+                string text = ToText(raw);
+                if (text.Length == 0) continue;
+                if (seen.Add(text)) result.Add(text);
+            }
+            return result.ToArray();
+        }
+
+        /// <summary>Build the ID -> display-name map for the ignored IDs only.</summary>
+        public static OrderedDictionary BuildNameMap(object ids, object names)
+        {
+            OrderedDictionary map = new OrderedDictionary(Comparer);
+            HashSet<string> wanted = new HashSet<string>(Comparer);
+            foreach (string id in NormalizeIds(ids)) wanted.Add(id);
+            if (wanted.Count == 0) return map;
+
+            foreach (KeyValuePair<string, string> pair in EnumerateMapPairs(names))
+            {
+                string key = pair.Key == null ? string.Empty : pair.Key.Trim();
+                if (key.Length == 0) continue;
+                string value = pair.Value == null ? string.Empty : pair.Value.Trim();
+                if (value.Length == 0) continue;
+                if (!wanted.Contains(key)) continue;
+                map[key] = value;
+            }
+            return map;
+        }
+
+        /// <summary>Build ID/name entries for provider rows selected in the update list.</summary>
+        public static NameEntry[] BuildNameEntries(object items)
+        {
+            OrderedDictionary entries = new OrderedDictionary(Comparer);
+            IEnumerable sequence = items as IEnumerable;
+            if (sequence == null) return new NameEntry[0];
+
+            foreach (object item in sequence)
+            {
+                if (item == null) continue;
+                string id = ToText(GetMemberValue(item, "Id"));
+                if (id.Length == 0) continue;
+
+                string name = string.Empty;
+                foreach (string candidate in NameCandidates)
+                {
+                    name = ToText(GetMemberValue(item, candidate));
+                    if (name.Length > 0) break;
+                }
+                // A provider row without a human-readable label is retained in
+                // the ID list but is not written to the name map. Manage
+                // Ignored renders that legacy/unknown entry as its raw ID.
+                if (name.Length == 0) continue;
+
+                if (entries.Contains(id))
+                {
+                    NameEntry existing = entries[id] as NameEntry;
+                    if (existing != null) existing.Value = name;
+                    continue;
+                }
+                entries[id] = new NameEntry { Key = id, Value = name };
+            }
+
+            List<NameEntry> result = new List<NameEntry>();
+            foreach (object value in entries.Values) result.Add((NameEntry)value);
+            return result.ToArray();
+        }
+
+        /// <summary>Build the Manage Ignored rows (ID, name, and "Name (ID)" display text).</summary>
+        public static IgnoredItem[] BuildListItems(object ids, object names)
+        {
+            OrderedDictionary map = BuildNameMap(ids, names);
+            List<IgnoredItem> items = new List<IgnoredItem>();
+            HashSet<string> seen = new HashSet<string>(Comparer);
+            foreach (string id in NormalizeIds(ids))
+            {
+                if (!seen.Add(id)) continue;
+                string name = map.Contains(id) ? ToText(map[id]) : string.Empty;
+                string display = id;
+                if (name.Length > 0 && !string.Equals(name, id, StringComparison.OrdinalIgnoreCase))
+                {
+                    display = name + " (" + id + ")";
+                }
+                items.Add(new IgnoredItem { Id = id, Name = name, DisplayName = display });
+            }
+            return items.ToArray();
+        }
+
+        /// <summary>Copy a persisted name map without rebuilding it entry by entry in PowerShell.</summary>
+        public static OrderedDictionary CopyMap(object source)
+        {
+            OrderedDictionary map = new OrderedDictionary(Comparer);
+            foreach (KeyValuePair<string, string> pair in EnumerateMapPairs(source))
+            {
+                string key = pair.Key == null ? string.Empty : pair.Key.Trim();
+                if (key.Length == 0) continue;
+                map[key] = pair.Value;
+            }
+            return map;
+        }
+
+        /// <summary>Merge two persisted ID/name maps, matching IDs case-insensitively.</summary>
+        public static OrderedDictionary MergeMaps(object existing, object additions)
+        {
+            OrderedDictionary map = CopyMap(existing);
+            foreach (KeyValuePair<string, string> pair in EnumerateMapPairs(additions))
+            {
+                string key = pair.Key == null ? string.Empty : pair.Key.Trim();
+                if (key.Length == 0) continue;
+                map[key] = pair.Value == null ? string.Empty : pair.Value.Trim();
+            }
+            return map;
+        }
+
+        /// <summary>Merge (or remove) name entries in a persisted map, matching IDs case-insensitively.</summary>
+        public static OrderedDictionary MergeNames(object existing, object entries, bool remove)
+        {
+            OrderedDictionary map = CopyMap(existing);
+            foreach (KeyValuePair<string, string> pair in EnumerateEntryPairs(entries))
+            {
+                string key = pair.Key == null ? string.Empty : pair.Key.Trim();
+                if (key.Length == 0) continue;
+                if (remove)
+                {
+                    map.Remove(key);
+                    continue;
+                }
+                map[key] = pair.Value == null ? string.Empty : pair.Value.Trim();
+            }
+            return map;
+        }
+
+        /// <summary>Drop name entries that no longer belong to an ignored ID.</summary>
+        public static OrderedDictionary PruneNames(object names, object ids)
+        {
+            OrderedDictionary map = CopyMap(names);
+            HashSet<string> wanted = new HashSet<string>(Comparer);
+            foreach (string id in NormalizeIds(ids)) wanted.Add(id);
+
+            List<string> stale = new List<string>();
+            foreach (object key in map.Keys)
+            {
+                if (!wanted.Contains(ToText(key))) stale.Add(Convert.ToString(key, CultureInfo.InvariantCulture));
+            }
+            foreach (string key in stale) map.Remove(key);
+            return map;
+        }
+
+        private static IEnumerable<KeyValuePair<string, string>> EnumerateMapPairs(object source)
+        {
+            List<KeyValuePair<string, string>> pairs = new List<KeyValuePair<string, string>>();
+            if (source == null || source is string) return pairs;
+
+            IDictionary dictionary = source as IDictionary;
+            if (dictionary != null)
+            {
+                foreach (DictionaryEntry entry in dictionary)
+                {
+                    pairs.Add(new KeyValuePair<string, string>(ToText(entry.Key), ToText(entry.Value)));
+                }
+                return pairs;
+            }
+
+            // ConvertFrom-Json returns PSCustomObject for every JSON object.
+            // PSObject exposes those adapted properties directly; reflection
+            // alone cannot see them.
+            try
+            {
+                PSObject powerShellObject = PSObject.AsPSObject(source);
+                foreach (PSPropertyInfo member in powerShellObject.Properties)
+                {
+                    string name = ToText(member.Name);
+                    if (name.Length == 0) continue;
+                    object value = null;
+                    try { value = member.Value; } catch {}
+                    pairs.Add(new KeyValuePair<string, string>(name, ToText(value)));
+                }
+                return pairs;
+            }
+            catch {}
+
+            return pairs;
+        }
+
+        private static IEnumerable<KeyValuePair<string, string>> EnumerateEntryPairs(object source)
+        {
+            List<KeyValuePair<string, string>> pairs = new List<KeyValuePair<string, string>>();
+            if (source == null) return pairs;
+
+            IDictionary dictionary = source as IDictionary;
+            if (dictionary != null)
+            {
+                foreach (DictionaryEntry entry in dictionary)
+                {
+                    pairs.Add(new KeyValuePair<string, string>(ToText(entry.Key), ToText(entry.Value)));
+                }
+                return pairs;
+            }
+
+            IEnumerable sequence = source as IEnumerable;
+            if (sequence == null) return pairs;
+            foreach (object entry in sequence)
+            {
+                if (entry == null) continue;
+                string key = ToText(GetMemberValue(entry, "Key"));
+                if (key.Length == 0) continue;
+                pairs.Add(new KeyValuePair<string, string>(key, ToText(GetMemberValue(entry, "Value"))));
+            }
+            return pairs;
+        }
+
+        private static object GetMemberValue(object target, string memberName)
+        {
+            if (target == null) return null;
+            try
+            {
+                PropertyInfo property = target.GetType().GetProperty(memberName);
+                if (property != null && property.CanRead && property.GetIndexParameters().Length == 0)
+                {
+                    return property.GetValue(target, null);
+                }
+            }
+            catch {}
+            try
+            {
+                PSObject powerShellObject = PSObject.AsPSObject(target);
+                PSPropertyInfo member = powerShellObject.Properties[memberName];
+                if (member != null)
+                {
+                    try { return member.Value; } catch {}
+                }
+            }
+            catch {}
+            return null;
+        }
+
+        private static string ToText(object value)
+        {
+            if (value == null) return string.Empty;
+            string text = value as string;
+            if (text != null) return text.Trim();
+            try
+            {
+                IFormattable formattable = value as IFormattable;
+                if (formattable != null)
+                {
+                    string formatted = formattable.ToString(null, CultureInfo.InvariantCulture);
+                    return formatted == null ? string.Empty : formatted.Trim();
+                }
+                string plain = value.ToString();
+                return plain == null ? string.Empty : plain.Trim();
+            }
+            catch { return string.Empty; }
+        }
+    }
+}
+'@ -ErrorAction Stop
+}
+catch {
+try { Write-Verbose "Ignored-update name accelerator unavailable: $($_.Exception.Message)" } catch {}
+}
+}
+
 $startupProc = $null
 try {
 $startupProc = [System.Diagnostics.Process]::GetCurrentProcess()
@@ -262,6 +664,12 @@ $script:WmtSingleInstanceActivationEventName = "Local\WindowsMaintenanceTool.Act
 $script:WmtSingleInstanceMutex = $null
 $script:WmtSingleInstanceActivationEvent = $null
 $script:WmtSingleInstanceMutexOwned = $false
+$script:WmtUpdateActionReserved = $false
+$script:WmtUpdatePreflightActive = $false
+# Background workers are not GUI instances. They must not own the GUI
+# singleton mutex, or a long-running cleaner worker can make every later GUI
+# launch believe that another instance already exists and exit silently.
+if (-not $script:WmtBackgroundWorkerMode) {
 try {
 $script:WmtSingleInstanceActivationEvent = [System.Threading.EventWaitHandle]::new(
     $false,
@@ -277,7 +685,7 @@ $script:WmtSingleInstanceMutex = [System.Threading.Mutex]::new(
 )
 $script:WmtSingleInstanceMutexOwned = [bool]$createdNew
 
-if (-not $createdNew -and -not $script:WmtBackgroundWorkerMode) {
+if (-not $createdNew) {
     try { [void]$script:WmtSingleInstanceActivationEvent.Set() } catch {}
     try { $script:WmtSingleInstanceActivationEvent.Dispose() } catch {}
     try { $script:WmtSingleInstanceMutex.Dispose() } catch {}
@@ -290,6 +698,7 @@ try { if ($script:WmtSingleInstanceMutex) { $script:WmtSingleInstanceMutex.Dispo
 $script:WmtSingleInstanceActivationEvent = $null
 $script:WmtSingleInstanceMutex = $null
 $script:WmtSingleInstanceMutexOwned = $false
+}
 }
 
 # ENABLE HIGH-DPI AWARENESS (using consolidated type)
@@ -2551,6 +2960,1170 @@ catch { return $Default }
 }
 
 # ============================================================================
+# Shared state helpers (tweaks, optional-feature workers, package scans).
+# Must be defined BEFORE Initialize-WmtBackgroundRunspacePool so the
+# pre-load check (Get-Command) succeeds when populating the runspace.
+# ============================================================================
+# Map a Windows capability state to the state WMT shows and the action that
+# reverses it. Unknown states are reported as unknown instead of throwing so
+# one unfamiliar state can never break the Tweaks page or block a toggle.
+function Get-WmtCapabilityStateInfo {
+param([string]$State)
+$normalizedState = ([string]$State).Trim()
+switch ($normalizedState) {
+    "Installed" { return @{ Known = $true; Enabled = $true; Pending = ""; Action = "Remove"; Reason = "" } }
+    "NotPresent" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = "Install"; Reason = "" } }
+    "Staged" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = "Install"; Reason = "" } }
+    "Resolved" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = "Install"; Reason = "" } }
+    "Removed" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = "Install"; Reason = "" } }
+    "InstallPending" { return @{ Known = $true; Enabled = $true; Pending = "InstallPending"; Action = "Remove"; Reason = "" } }
+    "UninstallPending" { return @{ Known = $true; Enabled = $false; Pending = "UninstallPending"; Action = "Install"; Reason = "" } }
+    "Superseded" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = ""; Reason = "Capability has been superseded" } }
+    "PartiallyInstalled" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = ""; Reason = "Capability is partially installed; repair is required before it can be changed" } }
+    default { return @{ Known = $false; Enabled = $false; Pending = ""; Action = ""; Reason = "" } }
+}
+}
+
+# Map the FeatureState values returned by Get-WindowsOptionalFeature. DISM
+# can leave an enable or disable pending until the next restart, so those
+# states expose the eventual outcome and the action that reverses it.
+function Get-WmtOptionalFeatureStateInfo {
+param([string]$State)
+$normalizedState = ([string]$State).Trim()
+switch ($normalizedState) {
+    "Enabled" { return @{ Known = $true; Enabled = $true; Pending = ""; Action = "Disable"; Reason = "" } }
+    "EnablePending" { return @{ Known = $true; Enabled = $true; Pending = "EnablePending"; Action = "Disable"; Reason = "" } }
+    "Enable Pending" { return @{ Known = $true; Enabled = $true; Pending = "EnablePending"; Action = "Disable"; Reason = "" } }
+    "Disabled" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = "Enable"; Reason = "" } }
+    "DisablePending" { return @{ Known = $true; Enabled = $false; Pending = "DisablePending"; Action = "Enable"; Reason = "" } }
+    "Disable Pending" { return @{ Known = $true; Enabled = $false; Pending = "DisablePending"; Action = "Enable"; Reason = "" } }
+    "DisabledWithPayloadRemoved" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = "Enable"; Reason = "" } }
+    "Disabled with Payload Removed" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = "Enable"; Reason = "" } }
+    "NotPresent" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = "Enable"; Reason = "" } }
+    "Superseded" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = ""; Reason = "Feature has been superseded" } }
+    "PartiallyInstalled" { return @{ Known = $true; Enabled = $false; Pending = ""; Action = ""; Reason = "Feature is partially installed; repair is required before it can be changed" } }
+    default { return @{ Known = $false; Enabled = $false; Pending = ""; Action = ""; Reason = "" } }
+}
+}
+
+# Compute the next High Contrast Flags value. Only HCF_HIGHCONTRASTON (bit 0)
+# changes, so the hotkey and confirm-hotkey bits survive a toggle cycle.
+function Get-WmtHighContrastFlags {
+param($CurrentFlags, [bool]$Enable)
+$flags = ConvertTo-Int $CurrentFlags 0
+if ($Enable) { return ($flags -bor 1) }
+return ($flags -band (-bnot 1))
+}
+
+# Scoop versions are not always strict semantic versions (for example,
+# "nightly" and "2026.11.22" are both valid), but an update column must still
+# look like a version rather than a bucket name or a missing-dependency label.
+function Test-WmtScoopVersionText {
+param([string]$Value)
+$text = ([string]$Value).Trim()
+if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+return [bool](($text -match '\d') -or
+    ($text -match '^(?i:nightly|latest|unknown|continuous)$'))
+}
+
+# Read the fixed-width column starts from Scoop's separator row. Header labels
+# are centered inside their columns, so separator offsets are more reliable
+# than the positions of words such as "Installed" and "Latest".
+function Get-WmtScoopStatusTableColumns {
+param([string]$SeparatorLine)
+if ([string]::IsNullOrWhiteSpace($SeparatorLine)) { return $null }
+$columnRuns = @([regex]::Matches($SeparatorLine, '-{2,}'))
+if ($columnRuns.Count -lt 5) { return $null }
+
+$columns = @{
+    Name      = [int]$columnRuns[0].Index
+    Installed = [int]$columnRuns[1].Index
+    Latest    = [int]$columnRuns[2].Index
+    Missing   = [int]$columnRuns[3].Index
+    Info      = [int]$columnRuns[4].Index
+}
+$lastStart = -1
+foreach ($key in @('Name', 'Installed', 'Latest', 'Missing', 'Info')) {
+    $start = [int]$columns[$key]
+    if ($start -le $lastStart) { return $null }
+    $lastStart = $start
+}
+return $columns
+}
+
+# Parse one row from Scoop's current status table. The Latest Version cell is
+# authoritative: a dependency name in the later Missing Dependencies cell must
+# never be mistaken for an available version.
+function ConvertFrom-WmtScoopCurrentStatusRow {
+param(
+    [string]$Line,
+    $Columns
+)
+if ([string]::IsNullOrWhiteSpace($Line) -or $null -eq $Columns) { return $null }
+$text = ([string]$Line).TrimEnd()
+$tokens = @([regex]::Matches($text, '\S+'))
+if ($tokens.Count -lt 2) { return $null }
+
+# Scoop package directory names do not contain spaces. The first token is the
+# package name and the second is the installed version. A name longer than the
+# table's Name column shifts every later cell to the right, so calculate that
+# shift from the installed-version token.
+$name = [string]$tokens[0].Value
+$installedToken = [int]$tokens[1].Index
+$installedStart = [int]$Columns.Installed
+$shift = $installedToken - $installedStart
+if ($shift -lt 0) { return $null }
+
+$latestStart = [int]$Columns.Latest + $shift
+$missingStart = [int]$Columns.Missing + $shift
+$infoStart = [int]$Columns.Info + $shift
+if ($latestStart -le $installedToken -or $missingStart -le $latestStart -or $infoStart -le $missingStart) {
+    return $null
+}
+
+function Get-WmtScoopStatusCell {
+param([string]$Text, [int]$Start, [int]$End)
+if ($Start -lt 0 -or $Start -ge $Text.Length -or $End -le $Start) { return "" }
+$safeEnd = [Math]::Min($End, $Text.Length)
+return $Text.Substring($Start, $safeEnd - $Start).Trim()
+}
+
+$installed = Get-WmtScoopStatusCell -Text $text -Start ($installedStart + $shift) -End $latestStart
+$latest = Get-WmtScoopStatusCell -Text $text -Start $latestStart -End $missingStart
+$missingDependencies = Get-WmtScoopStatusCell -Text $text -Start $missingStart -End $infoStart
+if (-not (Test-WmtScoopVersionText $installed) -or
+    -not (Test-WmtScoopVersionText $latest) -or
+    -not [string]::IsNullOrWhiteSpace($missingDependencies)) {
+    return $null
+}
+return [PSCustomObject]@{ Name = $name; Version = $installed; Available = $latest }
+}
+
+# Parse one update line. Current Scoop can emit a headerless three-column
+# row, while Scoop releases before v0.2 emitted "name: old -> new" beneath an
+# "Updates are available for:" heading. "Name Version Source" is the output of
+# `scoop list`, not an update, and is deliberately not treated as one.
+function ConvertFrom-WmtScoopStatusLine {
+param(
+    [string]$Line,
+    [ValidateSet("Auto", "Current", "Arrow", "Legacy")][string]$Format = "Auto"
+)
+if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
+$line = [regex]::Replace(([string]$Line).Trim(), "\x1B\[[0-?]*[ -/]*[@-~]", "")
+if ($line -match "^Name\s+Version\b" -or
+    $line -match "^Name\s+Installed\s+Version\b" -or
+    $line -match "^----" -or
+    $line -match "^Everything is ok!$" -or
+    $line -match "Scoop is up to date" -or
+    $line -match "^(?:WARN|WARNING|ERROR|INFO|NOTICE|HINT|DEBUG|TRACE|FATAL|FAILED|FAILURE)\b") {
+    return $null
+}
+
+$arrowMatch = [regex]::Match($line, '^(?<name>[^:]+):\s+(?<version>\S+)\s+(?:->|=>)\s+(?<available>\S+)\s*$')
+if (($Format -eq "Auto" -or $Format -eq "Arrow" -or $Format -eq "Legacy") -and
+    $arrowMatch.Success -and
+    (Test-WmtScoopVersionText $arrowMatch.Groups['version'].Value) -and
+    (Test-WmtScoopVersionText $arrowMatch.Groups['available'].Value)) {
+    return [PSCustomObject]@{
+        Name      = $arrowMatch.Groups['name'].Value.Trim()
+        Version   = $arrowMatch.Groups['version'].Value.Trim()
+        Available = $arrowMatch.Groups['available'].Value.Trim()
+    }
+}
+if ($Format -eq "Current" -or $Format -eq "Auto") {
+    if ($line -notmatch '^(\S+)\s+(\S+)\s+(\S+)\s*$') { return $null }
+    $name = [string]$matches[1]
+    $version = [string]$matches[2]
+    $available = [string]$matches[3]
+    if (-not (Test-WmtScoopVersionText $version) -or -not (Test-WmtScoopVersionText $available)) { return $null }
+    return [PSCustomObject]@{ Name = $name; Version = $version; Available = $available }
+}
+return $null
+}
+
+# Convert complete 'scoop status' output into update rows. The current table
+# is parsed by column so an empty Latest Version cell and a later missing
+# dependency cannot fabricate an update. Legacy arrow rows remain supported.
+function ConvertFrom-WmtScoopStatus {
+param(
+    [string]$Output,
+    [string[]]$IgnoreList = @()
+)
+if ([string]::IsNullOrWhiteSpace($Output)) { return }
+$currentColumns = $null
+$expectCurrentSeparator = $false
+$currentTableActive = $false
+$listTableActive = $false
+foreach ($line in ($Output -split "`r?`n")) {
+    $trimmedLine = [regex]::Replace(([string]$line).Trim(), "\x1B\[[0-?]*[ -/]*[@-~]", "")
+    if ($trimmedLine -match "^Name\s+Installed\s+Version\b") {
+        $currentTableActive = $true
+        $listTableActive = $false
+        $expectCurrentSeparator = $true
+        $currentColumns = $null
+        continue
+    }
+    if ($trimmedLine -match "^Name\s+Version\s+Source(?:\s|$)") {
+        # `scoop list` reports installed packages and their source buckets. It
+        # is not update output, even when a source happens to look like a
+        # version token.
+        $listTableActive = $true
+        $currentTableActive = $false
+        $currentColumns = $null
+        continue
+    }
+    if ($expectCurrentSeparator -and $trimmedLine -match '^-{2,}') {
+        $currentColumns = Get-WmtScoopStatusTableColumns -SeparatorLine $trimmedLine
+        $expectCurrentSeparator = $false
+        continue
+    }
+    if ($currentTableActive) {
+        $row = ConvertFrom-WmtScoopCurrentStatusRow -Line $line -Columns $currentColumns
+        if (-not $row) { continue }
+    }
+    else {
+        if ($listTableActive) { continue }
+        # Headerless current rows are accepted for compatibility, while the
+        # historical arrow rows remain the only supported legacy update form.
+        $row = ConvertFrom-WmtScoopStatusLine -Line $line -Format "Auto"
+        if (-not $row) { continue }
+    }
+    if ($IgnoreList -contains $row.Name) { continue }
+    [PSCustomObject]@{ Source = "scoop"; Name = $row.Name; Id = $row.Name; Version = $row.Version; Available = $row.Available }
+}
+}
+
+# Provider workers use a typed status object so each provider can report its
+# own failure without making successful providers look empty or blocking them.
+function New-WmtProviderScanStatus {
+param(
+    [string]$Provider,
+    [bool]$Success,
+    [string]$Message = ""
+)
+[PSCustomObject]@{
+    WmtStateType = "ProviderScanStatus"
+    Provider     = ([string]$Provider).Trim()
+    Success      = [bool]$Success
+    Message      = ([string]$Message).Trim()
+}
+}
+
+function ConvertFrom-WmtPnpmOutdatedJson {
+param(
+    [string]$Output,
+    [object[]]$IgnoreList = @(),
+    [string]$Source = "pnpm"
+)
+
+$result = [PSCustomObject]@{
+    Valid = $false
+    Rows  = @()
+}
+$text = ([string]$Output).Trim()
+if ([string]::IsNullOrWhiteSpace($text)) { return $result }
+
+try {
+    # Assign the converter result before wrapping it in an array. Windows
+    # PowerShell 5.1 otherwise nests a one-element JSON array inside the
+    # array subexpression and mistakes the package properties for top-level
+    # object keys.
+    $parsedValue = $text | ConvertFrom-Json -ErrorAction Stop
+    $parsedItems = @($parsedValue)
+}
+catch {
+    return $result
+}
+if ($parsedItems.Count -eq 0) {
+    if ($text.StartsWith("[")) {
+        $result.Valid = $true
+        return $result
+    }
+    return $result
+}
+if ($null -eq $parsedItems[0]) { return $result }
+
+$rows = [System.Collections.Generic.List[object]]::new()
+$entries = [System.Collections.Generic.List[object]]::new()
+if ($text.StartsWith("[")) {
+    foreach ($item in $parsedItems) {
+        [void]$entries.Add([PSCustomObject]@{ Value = $item; NameHint = "" })
+    }
+}
+else {
+    foreach ($property in @($parsedItems[0].PSObject.Properties)) {
+        [void]$entries.Add([PSCustomobject]@{ Value = $property.Value; NameHint = [string]$property.Name })
+    }
+}
+
+foreach ($entry in $entries) {
+    $package = $entry.Value
+    if ($null -eq $package) { continue }
+    $name = ""
+    try { if ($package.PSObject.Properties["name"]) { $name = ([string]$package.name).Trim() } } catch {}
+
+    $currentVersion = ""
+    $latestVersion = ""
+    try {
+        if ($package.PSObject.Properties["current"]) { $currentVersion = [string]$package.current }
+        elseif ($package.PSObject.Properties["version"]) { $currentVersion = [string]$package.version }
+        elseif ($package.PSObject.Properties["installed"]) { $currentVersion = [string]$package.installed }
+    }
+    catch {}
+    try {
+        if ($package.PSObject.Properties["latest"]) { $latestVersion = [string]$package.latest }
+        elseif ($package.PSObject.Properties["available"]) { $latestVersion = [string]$package.available }
+        elseif ($package.PSObject.Properties["wanted"]) { $latestVersion = [string]$package.wanted }
+    }
+    catch {}
+
+    if ([string]::IsNullOrWhiteSpace($name)) {
+        # Current pnpm disambiguates duplicate entries by changing the JSON
+        # property key from "name" to "name@current-version" plus an optional
+        # dependency-type suffix. Treating the whole key as the package name
+        # produces impossible selectors such as "foo@1.0.0 (dev)".
+        $nameHint = ([string]$entry.NameHint).Trim()
+        $nameHint = $nameHint -replace '\s+\((?:dev|optional|peer|github action)\)$', ''
+        if (-not [string]::IsNullOrWhiteSpace($currentVersion) -and
+            $nameHint.Length -gt $currentVersion.Length -and
+            $nameHint.EndsWith('@' + $currentVersion, [StringComparison]::OrdinalIgnoreCase)) {
+            $nameHint = $nameHint.Substring(0, $nameHint.Length - $currentVersion.Length - 1)
+        }
+        if ($nameHint -match '^(?:@[^/@\s]+/)?[^@/\s]+$') {
+            $name = $nameHint
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($name)) { continue }
+    if ([string]::IsNullOrWhiteSpace($currentVersion) -and [string]::IsNullOrWhiteSpace($latestVersion)) { continue }
+    if ($IgnoreList -contains $name) { continue }
+
+    [void]$rows.Add([PSCustomObject]@{
+        Source    = ([string]$Source).Trim()
+        Name      = $name
+        Id        = $name
+        Version   = $currentVersion
+        Available = $latestVersion
+    })
+}
+
+$result.Valid = $true
+$result.Rows = @($rows.ToArray())
+return $result
+}
+
+# Canonical provider keys are used at every scan, policy, row, and action
+# boundary. Keep this helper near the other provider primitives so settings
+# normalization and background workers can all resolve aliases consistently.
+function Get-WmtCanonicalProviderKey {
+param([string]$ProviderOrSource)
+
+$sourceKey = ([string]$ProviderOrSource).Trim().ToLowerInvariant()
+switch ($sourceKey) {
+    "pip3" { return "pip" }
+    "python (pip)" { return "pip" }
+    "npm (global)" { return "npm" }
+    "npm-global" { return "npm" }
+    "pnpm (global)" { return "pnpm" }
+    "pnpm-global" { return "pnpm" }
+    "choco" { return "chocolatey" }
+    "comet" { return "gogdl" }
+    "ruby" { return "gem" }
+    "rubygems" { return "gem" }
+    "rust" { return "cargo" }
+    "windows update" { return "windowsupdate" }
+    "windows-update" { return "windowsupdate" }
+    "microsoft store" { return "msstore" }
+    "store cli" { return "msstore" }
+    "power shell modules" { return "psmodule" }
+    "powershell modules" { return "psmodule" }
+    default { return $sourceKey }
+}
+}
+
+# Installed-state detection runs once per cache window and is shared by the
+# Provider Settings window and the update scanner. The compiled path scan keeps
+# a first run from paying Get-Command and Test-Path costs for every missing
+# provider, and the persistent cache lets later scans skip tools that are known
+# to be absent instead of starting workers that can only fail.
+$script:WmtProviderDetectorSource = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Microsoft.Win32;
+
+namespace Wmt.Providers
+{
+    public static class Detector
+    {
+        public static bool TestCommand(string command, string pathValue)
+        {
+            if (String.IsNullOrWhiteSpace(command)) { return false; }
+            string name = command.Trim().Trim('"');
+            if (name.Length == 0) { return false; }
+            if (name.IndexOf('\\') >= 0 || name.IndexOf('/') >= 0)
+            {
+                try { return File.Exists(name); }
+                catch { return false; }
+            }
+
+            List<string> extensions = new List<string>();
+            extensions.Add(String.Empty);
+            string pathExt = Environment.GetEnvironmentVariable("PATHEXT");
+            if (String.IsNullOrWhiteSpace(pathExt)) { pathExt = ".COM;.EXE;.BAT;.CMD"; }
+            foreach (string rawExtension in pathExt.Split(';'))
+            {
+                string extension = rawExtension.Trim();
+                if (extension.Length > 0 && !ContainsIgnoreCase(extensions, extension))
+                {
+                    extensions.Add(extension);
+                }
+            }
+
+            List<string> directories = new List<string>();
+            try { directories.Add(Environment.CurrentDirectory); }
+            catch { }
+            if (!String.IsNullOrWhiteSpace(pathValue))
+            {
+                foreach (string rawDirectory in pathValue.Split(';'))
+                {
+                    string directory = rawDirectory.Trim().Trim('"');
+                    if (directory.Length > 0)
+                    {
+                        try { directories.Add(Environment.ExpandEnvironmentVariables(directory)); }
+                        catch { directories.Add(directory); }
+                    }
+                }
+            }
+
+            foreach (string directory in directories)
+            {
+                foreach (string extension in extensions)
+                {
+                    try
+                    {
+                        if (File.Exists(Path.Combine(directory, name + extension))) { return true; }
+                    }
+                    catch { }
+                }
+            }
+            return false;
+        }
+
+        public static bool TestRegistryPath(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return false; }
+            string text = path.Trim();
+            RegistryHive hive;
+            string subKey;
+            if (text.StartsWith("HKCU:\\", StringComparison.OrdinalIgnoreCase))
+            {
+                hive = RegistryHive.CurrentUser;
+                subKey = text.Substring(6);
+            }
+            else if (text.StartsWith("HKEY_CURRENT_USER\\", StringComparison.OrdinalIgnoreCase))
+            {
+                hive = RegistryHive.CurrentUser;
+                subKey = text.Substring(18);
+            }
+            else if (text.StartsWith("HKLM:\\", StringComparison.OrdinalIgnoreCase))
+            {
+                hive = RegistryHive.LocalMachine;
+                subKey = text.Substring(6);
+            }
+            else if (text.StartsWith("HKEY_LOCAL_MACHINE\\", StringComparison.OrdinalIgnoreCase))
+            {
+                hive = RegistryHive.LocalMachine;
+                subKey = text.Substring(19);
+            }
+            else
+            {
+                try { return File.Exists(text) || Directory.Exists(text); }
+                catch { return false; }
+            }
+
+            if (String.IsNullOrWhiteSpace(subKey)) { return false; }
+            try
+            {
+                using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default))
+                using (RegistryKey key = baseKey.OpenSubKey(subKey, false))
+                {
+                    return key != null;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static bool TestLocalPath(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return false; }
+            try { return File.Exists(path.Trim()); }
+            catch { return false; }
+        }
+
+        public static bool DetectProvider(string commandNames, string registryPaths, string localPaths, string pathValue)
+        {
+            foreach (string command in SplitLines(commandNames))
+            {
+                if (TestCommand(command, pathValue)) { return true; }
+            }
+            foreach (string registryPath in SplitLines(registryPaths))
+            {
+                if (TestRegistryPath(registryPath)) { return true; }
+            }
+            foreach (string localPath in SplitLines(localPaths))
+            {
+                if (TestLocalPath(localPath)) { return true; }
+            }
+            return false;
+        }
+
+        private static bool ContainsIgnoreCase(List<string> values, string value)
+        {
+            foreach (string item in values)
+            {
+                if (String.Equals(item, value, StringComparison.OrdinalIgnoreCase)) { return true; }
+            }
+            return false;
+        }
+
+        private static IEnumerable<string> SplitLines(string value)
+        {
+            if (String.IsNullOrWhiteSpace(value)) { yield break; }
+            foreach (string raw in value.Split('\n'))
+            {
+                string item = raw.Trim();
+                if (item.Length > 0) { yield return item; }
+            }
+        }
+    }
+}
+'@
+
+$script:WmtProviderDetectorReady = $false
+$script:WmtProviderAvailabilityCache = $null
+$script:WmtProviderAvailabilityCachePath = $null
+
+# Only commands that can be Windows app execution aliases need a Get-Command
+# probe after the compiled PATH check. Scanning every missing command name with
+# Get-Command costs more than a second on a cold first run and finds nothing
+# that the file-based check did not already cover.
+$script:WmtProviderAliasProbeCommands = [System.Collections.Generic.HashSet[string]]::new(
+    [string[]]@("winget", "store"),
+    [System.StringComparer]::OrdinalIgnoreCase
+)
+
+# One installed-state probe shared by the Provider panel, the update scan, and
+# post-install verification. It depends only on .NET, Get-Command, and
+# Test-Path, so the exact same script text can run inside a background
+# runspace. Callers pass the merged PATH so every context makes the same
+# decision.
+$script:WmtProviderProbeScript = {
+    param($Providers, $AliasProbeCommands, $PathText)
+
+    $detectorType = "Wmt.Providers.Detector" -as [type]
+    $effectivePath = [string]$PathText
+    if ([string]::IsNullOrWhiteSpace($effectivePath)) { $effectivePath = [string]$env:Path }
+    $originalPath = [string]$env:Path
+    $pathChanged = $false
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($effectivePath) -and $effectivePath -ne $originalPath) {
+            try { $env:Path = $effectivePath; $pathChanged = $true } catch {}
+        }
+
+        foreach ($provider in @($Providers)) {
+            if (-not $provider) { continue }
+
+            $commandNames = @()
+            if ($provider.PSObject.Properties["Commands"]) {
+                $commandNames = @($provider.Commands |
+                        Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
+                        ForEach-Object { ([string]$_).Trim() })
+            }
+            $registryPaths = @()
+            if ($provider.PSObject.Properties["RegistryPaths"]) {
+                $registryPaths = @($provider.RegistryPaths |
+                        Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
+                        ForEach-Object { ([string]$_).Trim() })
+            }
+            $localPaths = @()
+            if ($provider.PSObject.Properties["LocalPaths"]) {
+                $localPaths = @($provider.LocalPaths |
+                        Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
+                        ForEach-Object { ([string]$_).Trim() })
+            }
+
+            $installed = $false
+            $compiledCheckRan = $false
+            if ($detectorType) {
+                try {
+                    $installed = [bool]([Wmt.Providers.Detector]::DetectProvider(
+                            ($commandNames -join "`n"),
+                            ($registryPaths -join "`n"),
+                            ($localPaths -join "`n"),
+                            $effectivePath
+                        ))
+                    $compiledCheckRan = $true
+                }
+                catch { $installed = $false }
+            }
+
+            if (-not $installed -and -not $compiledCheckRan) {
+                foreach ($registryPath in $registryPaths) {
+                    if (Test-Path -LiteralPath $registryPath) { $installed = $true; break }
+                }
+                if (-not $installed) {
+                    foreach ($localPath in $localPaths) {
+                        if (Test-Path -LiteralPath $localPath -PathType Leaf) { $installed = $true; break }
+                    }
+                }
+            }
+
+            if (-not $installed) {
+                foreach ($commandName in $commandNames) {
+                    if (-not $compiledCheckRan -or
+                        ($AliasProbeCommands -and ($AliasProbeCommands -contains $commandName))) {
+                        if (Get-Command $commandName -ErrorAction SilentlyContinue) {
+                            $installed = $true
+                            break
+                        }
+                    }
+                }
+            }
+
+            [PSCustomObject]@{ Key = [string]$provider.Key; Installed = [bool]$installed }
+        }
+    }
+    finally {
+        if ($pathChanged) {
+            try { $env:Path = $originalPath } catch {}
+        }
+    }
+}
+
+function Initialize-WmtProviderDetector {
+if ($script:WmtProviderDetectorReady) { return $true }
+if ('Wmt.Providers.Detector' -as [type]) {
+    $script:WmtProviderDetectorReady = $true
+    return $true
+}
+try {
+    Add-Type -TypeDefinition $script:WmtProviderDetectorSource -Language CSharp -ErrorAction Stop
+    $script:WmtProviderDetectorReady = $true
+    return $true
+}
+catch {
+    # Another runspace can win the compilation race. Re-check the AppDomain
+    # before falling back to the slower PowerShell-only path.
+    if ('Wmt.Providers.Detector' -as [type]) {
+        $script:WmtProviderDetectorReady = $true
+        return $true
+    }
+    try { Write-GuiLog "[Providers] .NET provider detector could not be compiled; using the PowerShell fallback: $($_.Exception.Message)" } catch {}
+    return $false
+}
+}
+
+function Get-WmtProviderPathText {
+$parts = New-Object System.Collections.Generic.List[string]
+$seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($pathValue in @(
+        [Environment]::GetEnvironmentVariable("Path", "Machine"),
+        [Environment]::GetEnvironmentVariable("Path", "User"),
+        [Environment]::GetEnvironmentVariable("Path", "Process"))) {
+    foreach ($part in @(([string]$pathValue) -split ";")) {
+        $trimmed = $part.Trim()
+        if (-not [string]::IsNullOrWhiteSpace($trimmed) -and $seen.Add($trimmed)) {
+            [void]$parts.Add($trimmed)
+        }
+    }
+}
+return ($parts -join ";")
+}
+
+function Get-WmtProviderPathStamp {
+param([string]$PathText)
+try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes([string]$PathText)) }
+    finally { $sha.Dispose() }
+    return (([System.BitConverter]::ToString($hash)) -replace '-', '').ToLowerInvariant()
+}
+catch { return [string]$PathText }
+}
+
+function Get-WmtProviderStatusCachePath {
+if ([string]::IsNullOrWhiteSpace($script:WmtProviderAvailabilityCachePath)) {
+    $script:WmtProviderAvailabilityCachePath = Join-Path (Get-DataPath) "provider-status.json"
+}
+return $script:WmtProviderAvailabilityCachePath
+}
+
+function Read-WmtProviderStatusCache {
+param([switch]$Refresh)
+if (-not $Refresh -and $script:WmtProviderAvailabilityCache) {
+    return $script:WmtProviderAvailabilityCache
+}
+$path = Get-WmtProviderStatusCachePath
+try {
+    if (-not [System.IO.File]::Exists($path)) { return $null }
+    $json = [System.IO.File]::ReadAllText($path)
+    if ([string]::IsNullOrWhiteSpace($json)) { return $null }
+    $data = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+    if ($null -eq $data -or [int]$data.Version -ne 1) { return $null }
+    if (-not $data.PSObject.Properties["Providers"] -or $null -eq $data.Providers) { return $null }
+
+    $providers = @{}
+    foreach ($property in @($data.Providers.PSObject.Properties)) {
+        $key = ([string]$property.Name).Trim().ToLowerInvariant()
+        if (-not [string]::IsNullOrWhiteSpace($key)) {
+            $providers[$key] = [bool]$property.Value
+        }
+    }
+    if ($providers.Count -eq 0) { return $null }
+
+    $checkedUtc = [DateTime]::MinValue
+    try {
+        $checkedUtc = [DateTime]::Parse(
+            [string]$data.CheckedUtc,
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::RoundtripKind
+        ).ToUniversalTime()
+    }
+    catch {}
+
+    $result = [PSCustomObject]@{
+        Version    = 1
+        CheckedUtc = $checkedUtc
+        PathStamp  = [string]$data.PathStamp
+        Providers  = $providers
+    }
+    $script:WmtProviderAvailabilityCache = $result
+    return $result
+}
+catch { return $null }
+}
+
+function Write-WmtProviderStatusCache {
+param(
+    [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Providers,
+    [string]$PathStamp = "",
+    [datetime]$CheckedUtc = [DateTime]::UtcNow
+)
+
+$ordered = [ordered]@{}
+foreach ($key in @($Providers.Keys | Sort-Object)) {
+    $normalizedKey = ([string]$key).Trim().ToLowerInvariant()
+    if (-not [string]::IsNullOrWhiteSpace($normalizedKey)) {
+        $ordered[$normalizedKey] = [bool]$Providers[$key]
+    }
+}
+if ($ordered.Count -eq 0) { return $false }
+
+$payload = [ordered]@{
+    Version    = 1
+    CheckedUtc = $CheckedUtc.ToUniversalTime().ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+    PathStamp  = [string]$PathStamp
+    Providers  = $ordered
+}
+# Keep the in-memory snapshot even when the data directory is read-only. A
+# failed disk write must not force every later scan to probe providers again.
+$cacheCopy = @{}
+foreach ($key in $ordered.Keys) {
+    $cacheCopy[[string]$key] = [bool]$ordered[$key]
+}
+$script:WmtProviderAvailabilityCache = [PSCustomObject]@{
+    Version    = 1
+    CheckedUtc = $CheckedUtc.ToUniversalTime()
+    PathStamp  = [string]$PathStamp
+    Providers  = $cacheCopy
+}
+
+$tempPath = $null
+try {
+    $path = Get-WmtProviderStatusCachePath
+    $tempPath = "$path.$PID.tmp"
+    $json = $payload | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($tempPath, $json, [System.Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $tempPath -Destination $path -Force -ErrorAction Stop
+    $tempPath = $null
+    return $true
+}
+catch {
+    try { Write-GuiLog "[Providers] Could not save the installed-state cache: $($_.Exception.Message)" } catch {}
+    return $false
+}
+finally {
+    if ($tempPath -and [System.IO.File]::Exists($tempPath)) {
+        try { [System.IO.File]::Delete($tempPath) } catch {}
+    }
+}
+}
+
+function Set-WmtProviderStatusCacheEntry {
+param(
+    [Parameter(Mandatory = $true)][string]$ProviderKey,
+    [bool]$Installed,
+    [string]$PathText = ""
+)
+
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
+if ([string]::IsNullOrWhiteSpace($key)) { return $false }
+try {
+    $providers = @{}
+    $cache = Read-WmtProviderStatusCache
+    if ($cache -and $cache.Providers) {
+        foreach ($cacheKey in @($cache.Providers.Keys)) {
+            $providers[[string]$cacheKey] = [bool]$cache.Providers[$cacheKey]
+        }
+    }
+    $providers[$key] = [bool]$Installed
+    if ([string]::IsNullOrWhiteSpace($PathText)) { $PathText = Get-WmtProviderPathText }
+    return (Write-WmtProviderStatusCache `
+        -Providers $providers `
+        -PathStamp (Get-WmtProviderPathStamp -PathText $PathText))
+}
+catch { return $false }
+}
+
+function Get-WmtProviderAvailability {
+param(
+    [Parameter(Mandatory = $true)][object[]]$ProviderDefinitions,
+    [switch]$CacheOnly,
+    [switch]$Force,
+    [int]$MaxAgeMinutes = 60
+)
+
+$pathText = Get-WmtProviderPathText
+$pathStamp = Get-WmtProviderPathStamp -PathText $pathText
+$cache = Read-WmtProviderStatusCache
+$now = [DateTime]::UtcNow
+$cacheFresh = $false
+if ($cache -and $cache.Providers -and $cache.Providers.Count -gt 0 -and
+    $cache.PathStamp -eq $pathStamp -and
+    $cache.CheckedUtc -ne [DateTime]::MinValue) {
+    $cacheFresh = ((($now - $cache.CheckedUtc).TotalMinutes) -le $MaxAgeMinutes)
+    if ($cacheFresh) {
+        # A partial cache from an older WMT must be completed rather than
+        # treated as fresh, otherwise a newly added provider never runs.
+        foreach ($provider in @($ProviderDefinitions)) {
+            if (-not $provider) { continue }
+            $key = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$provider.Key)
+            if ([string]::IsNullOrWhiteSpace($key)) { continue }
+            if (-not $cache.Providers.ContainsKey($key)) {
+                $cacheFresh = $false
+                break
+            }
+        }
+    }
+}
+
+if ($CacheOnly) {
+    if ($cache -and $cache.Providers -and $cache.Providers.Count -gt 0) {
+        return [PSCustomObject]@{
+            Providers  = $cache.Providers
+            CheckedUtc = $cache.CheckedUtc
+            PathStamp  = $cache.PathStamp
+            FromCache  = $true
+            IsFresh    = $cacheFresh
+        }
+    }
+    return $null
+}
+
+if (-not $Force -and $cacheFresh) {
+    return [PSCustomObject]@{
+        Providers  = $cache.Providers
+        CheckedUtc = $cache.CheckedUtc
+        PathStamp  = $pathStamp
+        FromCache  = $true
+        IsFresh    = $true
+    }
+}
+
+$providers = @{}
+$aliasProbeCommands = $script:WmtProviderAliasProbeCommands
+# Warm the compiled detector before probing. The probe transparently falls
+# back to Get-Command/Test-Path if the type cannot be compiled.
+[void](Initialize-WmtProviderDetector)
+$probeResults = @(& $script:WmtProviderProbeScript `
+        -Providers @($ProviderDefinitions) `
+        -AliasProbeCommands $aliasProbeCommands `
+        -PathText $pathText)
+foreach ($probeResult in $probeResults) {
+    if (-not $probeResult) { continue }
+    $key = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$probeResult.Key)
+    if ([string]::IsNullOrWhiteSpace($key)) { continue }
+    $providers[$key] = [bool]$probeResult.Installed
+}
+
+$checkedUtc = [DateTime]::UtcNow
+[void](Write-WmtProviderStatusCache -Providers $providers -PathStamp $pathStamp -CheckedUtc $checkedUtc)
+$detectedCount = @($providers.Values | Where-Object { [bool]$_ }).Count
+$missingCount = @($providers.Values | Where-Object { -not [bool]$_ }).Count
+try { Write-GuiLog "[Providers] Installed-state scan completed: $detectedCount detected, $missingCount not detected." } catch {}
+
+return [PSCustomObject]@{
+    Providers  = $providers
+    CheckedUtc = $checkedUtc
+    PathStamp  = $pathStamp
+    FromCache  = $false
+    IsFresh    = $true
+}
+}
+
+# A stale snapshot is still a safe probe fallback while PATH is unchanged: the
+# compiled detector's answer only goes stale when a tool appears or disappears
+# without touching PATH. Reusing it avoids starting every enabled provider when
+# the background probe cannot run, while a PATH change still forces a full scan.
+function Select-WmtProviderAvailabilityFallback {
+param(
+    $Snapshot = $null,
+    [string]$PathStamp = ""
+)
+if ([string]::IsNullOrWhiteSpace($PathStamp) -or -not $Snapshot) { return $null }
+try {
+    if (-not $Snapshot.Providers -or $Snapshot.Providers.Count -eq 0) { return $null }
+    if ([string]$Snapshot.PathStamp -ne [string]$PathStamp) { return $null }
+    return $Snapshot
+}
+catch { return $null }
+}
+
+function Select-WmtScannableProviderKeys {
+param(
+    [string[]]$EnabledProviders = @(),
+    $Availability = $null
+)
+
+$runnable = [System.Collections.Generic.List[string]]::new()
+$unavailable = [System.Collections.Generic.List[string]]::new()
+$seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($provider in @($EnabledProviders)) {
+    $key = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$provider)
+    if ([string]::IsNullOrWhiteSpace($key) -or -not $seen.Add($key)) { continue }
+
+    $known = $false
+    $installed = $false
+    try {
+        if ($Availability -and $Availability.Providers -is [System.Collections.IDictionary]) {
+            if ($Availability.Providers.Contains($key)) {
+                $known = $true
+                $installed = [bool]$Availability.Providers[$key]
+            }
+        }
+        elseif ($Availability -and $Availability.Providers) {
+            $property = $Availability.Providers.PSObject.Properties[$key]
+            if ($property) {
+                $known = $true
+                $installed = [bool]$property.Value
+            }
+        }
+    }
+    catch {}
+
+    if ($known -and -not $installed) {
+        [void]$unavailable.Add($key)
+    }
+    else {
+        [void]$runnable.Add($key)
+    }
+}
+
+return [PSCustomObject]@{
+    Runnable    = @($runnable.ToArray())
+    Unavailable = @($unavailable.ToArray())
+}
+}
+
+function Get-WmtProviderDisplayName {
+param([string]$ProviderKey)
+switch (Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey) {
+    "winget" { return "Winget" }
+    "msstore" { return "Store CLI" }
+    "windowsupdate" { return "Windows Update" }
+    "pip" { return "Python (Pip)" }
+    "npm" { return "Node (Npm)" }
+    "pnpm" { return "pnpm" }
+    "chocolatey" { return "Chocolatey" }
+    "scoop" { return "Scoop" }
+    "gem" { return "Ruby (Gem)" }
+    "cargo" { return "Rust (Cargo)" }
+    "dotnet" { return ".NET Tools" }
+    "psmodule" { return "PS Modules" }
+    "composer" { return "Composer" }
+    "steam" { return "Steam Games" }
+    "legendary" { return "Legendary" }
+    "gogdl" { return "GOGDL" }
+    default { return ([string]$ProviderKey).Trim() }
+}
+}
+
+# Build the user-visible outcome of a package scan. Providers are independent:
+# a failed provider is reported on its own, but it does not invalidate updates
+# discovered by providers that completed successfully.
+function Get-WmtUpdateScanCompletion {
+param(
+    [int]$UpdateCount = 0,
+    $ProviderFailures = $null,
+    $UnavailableProviders = $null,
+    $ProviderLabels = $null
+)
+$failedProviders = [System.Collections.Generic.List[string]]::new()
+try {
+    if ($ProviderFailures -is [System.Collections.IDictionary]) {
+        foreach ($provider in @($ProviderFailures.Keys)) {
+            $providerText = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$provider)
+            if (-not [string]::IsNullOrWhiteSpace($providerText)) { [void]$failedProviders.Add($providerText) }
+        }
+    }
+    elseif ($null -ne $ProviderFailures) {
+        foreach ($provider in @($ProviderFailures)) {
+            $providerText = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$provider)
+            if (-not [string]::IsNullOrWhiteSpace($providerText)) { [void]$failedProviders.Add($providerText) }
+        }
+    }
+}
+catch {}
+$failedProviders = @($failedProviders | Sort-Object -Unique)
+
+# Providers that were never installed are not failures. They are reported once
+# as a compact "not detected" list so a first run does not emit one error per
+# absent package manager.
+$notDetectedProviders = [System.Collections.Generic.List[string]]::new()
+try {
+    if ($UnavailableProviders -is [System.Collections.IDictionary]) {
+        foreach ($provider in @($UnavailableProviders.Keys)) {
+            $providerText = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$provider)
+            if (-not [string]::IsNullOrWhiteSpace($providerText)) { [void]$notDetectedProviders.Add($providerText) }
+        }
+    }
+    elseif ($null -ne $UnavailableProviders) {
+        foreach ($provider in @($UnavailableProviders)) {
+            $providerText = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$provider)
+            if (-not [string]::IsNullOrWhiteSpace($providerText)) { [void]$notDetectedProviders.Add($providerText) }
+        }
+    }
+}
+catch {}
+$notDetectedProviders = @($notDetectedProviders | Select-Object -Unique)
+
+$resolveProviderLabel = {
+    param([string]$ProviderKey)
+    try {
+        if ($ProviderLabels -is [System.Collections.IDictionary] -and $ProviderLabels.Contains($ProviderKey)) {
+            $label = ([string]$ProviderLabels[$ProviderKey]).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($label)) { return $label }
+        }
+        elseif ($ProviderLabels -and $ProviderLabels.PSObject.Properties[$ProviderKey]) {
+            $label = ([string]$ProviderLabels.$ProviderKey).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($label)) { return $label }
+        }
+    }
+    catch {}
+    return (Get-WmtProviderDisplayName -ProviderKey $ProviderKey)
+}
+
+$hasProviderFailures = $failedProviders.Count -gt 0
+$hasUnavailableProviders = $notDetectedProviders.Count -gt 0
+if ($hasProviderFailures -or $hasUnavailableProviders) {
+    $messageParts = [System.Collections.Generic.List[string]]::new()
+    if ($UpdateCount -gt 0) {
+        [void]$messageParts.Add("Scan complete. Found $UpdateCount update(s).")
+    }
+    elseif ($hasProviderFailures) {
+        [void]$messageParts.Add("Scan complete. No updates were found by providers that completed.")
+    }
+    else {
+        [void]$messageParts.Add("Scan complete.")
+    }
+
+    if ($hasProviderFailures) {
+        $providerText = $failedProviders -join ', '
+        $noun = if ($failedProviders.Count -eq 1) { "provider" } else { "providers" }
+        [void]$messageParts.Add("$noun failed independently: $providerText.")
+    }
+
+    $notDetectedLabels = @()
+    if ($hasUnavailableProviders) {
+        $notDetectedLabels = @($notDetectedProviders | ForEach-Object { & $resolveProviderLabel $_ } | Select-Object -Unique)
+        $notDetectedText = $notDetectedLabels -join ', '
+        $notDetectedVerb = if ($notDetectedLabels.Count -eq 1) { "is" } else { "are" }
+        [void]$messageParts.Add("$notDetectedText $notDetectedVerb not detected. Install these tools to include them in scans.")
+    }
+
+    $statusText = if ($hasUnavailableProviders -and $hasProviderFailures) {
+        "Scan complete - provider errors; not detected: $($notDetectedLabels -join ', ')"
+    }
+    elseif ($hasUnavailableProviders) {
+        "Scan complete - not detected: $($notDetectedLabels -join ', ')"
+    }
+    else {
+        "Scan complete - provider errors"
+    }
+
+    return [PSCustomObject]@{
+        IsComplete              = $true
+        HasProviderFailures     = $hasProviderFailures
+        HasUnavailableProviders = $hasUnavailableProviders
+        StatusText              = $statusText
+        LogMessage              = ($messageParts -join ' ')
+        AutoInstallAllowed      = $true
+        FailedProviders         = $failedProviders
+        UnavailableProviders    = $notDetectedProviders
+    }
+}
+$message = if ($UpdateCount -gt 0) { "Scan complete. Found $UpdateCount updates." } else { "System is up to date." }
+return [PSCustomObject]@{
+    IsComplete              = $true
+    HasProviderFailures     = $false
+    HasUnavailableProviders = $false
+    StatusText              = ""
+    LogMessage              = $message
+    AutoInstallAllowed      = $true
+    FailedProviders         = @()
+    UnavailableProviders    = @()
+}
+}
+
+function Get-WmtUpdateScanAutoInstallDecision {
+# Decide what the scan-completion path should do after an update scan. A
+# provider failure is isolated to that provider; it must not suppress updates
+# from providers that completed successfully.
+param(
+    $ScanCompletion,
+    [bool]$AutoInstallEnabled = $false,
+    [bool]$SuppressNextScan = $false
+)
+
+if (-not $AutoInstallEnabled) {
+    return [PSCustomObject]@{
+        ShouldInvoke = $false
+        LogMessage   = ""
+    }
+}
+if ($SuppressNextScan) {
+    return [PSCustomObject]@{
+        ShouldInvoke = $false
+        LogMessage   = "Auto install skipped for this verification scan."
+    }
+}
+
+$autoInstallAllowed = $false
+try { $autoInstallAllowed = [bool]$ScanCompletion.AutoInstallAllowed } catch {}
+if ($autoInstallAllowed) {
+    return [PSCustomObject]@{
+        ShouldInvoke = $true
+        LogMessage   = ""
+    }
+}
+
+return [PSCustomObject]@{
+    ShouldInvoke = $false
+    LogMessage   = "Auto install skipped because the update scan could not complete."
+}
+}
+
+# ============================================================================
 # Safe external CLI text capture (OEM-encoding aware for non-English systems)
 # PowerShell 5.1 misinterprets external CLI encoding in WPF contexts, causing
 # accented characters (e.g. ì, à, è) to be garbled.  This helper uses
@@ -2831,17 +4404,31 @@ try {
         if ($badMetadata) { $result.Error = "Skipped $badMetadata unreadable Legendary metadata file(s)." }
     }
 
-    $rows = [System.Collections.Generic.List[object]]::new()
-    $seen = @{}
+    # assets.json lists the same Marketplace asset twice: once under the UE
+    # marketplace namespace and once under 'ue'. Merge the variants first so
+    # the untagged copy cannot hide the UE tag (and real games keep their own
+    # namespace and stay visible).
+    $assetsByApp = [ordered]@{}
     foreach ($asset in $windowsAssets) {
         $appName = ([string]$asset.app_name).Trim()
-        if (-not $appName -or $seen.ContainsKey($appName)) { continue }
-        $seen[$appName] = $true
+        if (-not $appName) { continue }
+        $variantIsUe = Test-WmtLegendaryUeAsset -Namespace ([string]$asset.namespace) -BuildVersion ([string]$asset.build_version)
+        if (-not $assetsByApp.Contains($appName)) {
+            $assetsByApp[$appName] = [PSCustomObject]@{ Asset = $asset; IsUe = $variantIsUe }
+        }
+        elseif ($variantIsUe -and -not $assetsByApp[$appName].IsUe) {
+            $assetsByApp[$appName].IsUe = $true
+            $assetsByApp[$appName].Asset = $asset
+        }
+    }
+
+    $rows = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in $assetsByApp.Values) {
+        $asset = $entry.Asset
+        $appName = ([string]$asset.app_name).Trim()
         $game = $metadataByApp[$appName]
         if (-not $game) { $game = $metadataByCatalog[([string]$asset.namespace + ':' + [string]$asset.catalog_item_id)] }
-        # New Fab assets can have a different namespace but still carry the
-        # Unreal UserContent build marker. Retain the tag in the fallback JSON.
-        $isUe = ([string]$asset.namespace -eq 'ue' -or [string]$asset.build_version -match '(?i)\+UE\d+-UserContent')
+        $isUe = [bool]$entry.IsUe
         if (-not $IncludeUe -and $isUe) { continue }
         # Match Legendary's top-level game list; DLC remains part of its parent.
         if ($game -and $game.metadata.mainGameItem) { continue }
@@ -2887,6 +4474,119 @@ try {
     }
 }
 catch { return "Legendary previous cache could not be merged: $($_.Exception.Message)" }
+}
+
+function Get-WmtLegendaryGameVersion {
+param($Game)
+
+if (-not $Game) { return "" }
+
+# `legendary list --json` serializes Game.__dict__, which exposes asset_infos
+# (per-platform GameAsset dicts) instead of the app_version() method. The
+# offline catalog fallback emits a flat app_version; older builds emit version.
+try {
+    if ($Game.PSObject.Properties["asset_infos"] -and $Game.asset_infos) {
+        foreach ($platformName in @("Windows", "Win32", "Mac", "Linux")) {
+            $assetInfo = $null
+            try { $assetInfo = $Game.asset_infos.$platformName } catch {}
+            if (-not $assetInfo) { continue }
+            $buildVersion = ""
+            if ($assetInfo -is [string]) {
+                $match = [regex]::Match($assetInfo, "build_version\s*=\s*'(?<version>[^']*)'")
+                if ($match.Success) { $buildVersion = $match.Groups["version"].Value }
+            }
+            elseif ($assetInfo.PSObject.Properties["build_version"]) {
+                $buildVersion = [string]$assetInfo.build_version
+            }
+            if (-not [string]::IsNullOrWhiteSpace($buildVersion)) { return $buildVersion.Trim() }
+        }
+        # Some libraries only carry a non-Windows platform asset.
+        foreach ($assetProp in @($Game.asset_infos.PSObject.Properties)) {
+            $assetInfo = $assetProp.Value
+            if ($assetInfo -is [string]) {
+                $match = [regex]::Match($assetInfo, "build_version\s*=\s*'(?<version>[^']*)'")
+                if ($match.Success -and -not [string]::IsNullOrWhiteSpace($match.Groups["version"].Value)) { return $match.Groups["version"].Value.Trim() }
+            }
+            elseif ($assetInfo -and $assetInfo.PSObject.Properties["build_version"]) {
+                $buildVersion = [string]$assetInfo.build_version
+                if (-not [string]::IsNullOrWhiteSpace($buildVersion)) { return $buildVersion.Trim() }
+            }
+        }
+    }
+}
+catch {}
+
+foreach ($fieldName in @("app_version", "version")) {
+    try {
+        if ($Game.PSObject.Properties[$fieldName]) {
+            $value = ([string]$Game.$fieldName).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
+        }
+    }
+    catch {}
+}
+return ""
+}
+
+function Test-WmtLegendaryUeAsset {
+param([string]$Namespace, [string]$BuildVersion)
+
+# Epic lists Unreal Engine Marketplace/Fab content under the fixed UE
+# marketplace namespace or the newer 'ue' namespace. Real games use their
+# own namespace, so an app_name that merely looks like a hex ID must never
+# be treated as engine content.
+$ns = ([string]$Namespace).Trim().ToLowerInvariant()
+if ($ns -eq "ue" -or $ns -eq "89efe5924d3d467c839449ab6ab52e7f") { return $true }
+
+# UserContent/Dev-Marketplace build markers only appear on Marketplace/Fab
+# builds ('+++depot+UE4-UserContent-Windows', '+++UE5+Dev-Marketplace-Windows').
+# '+UE4+Release-...' entries are games built with Unreal Engine and must stay
+# visible.
+return ([string]$BuildVersion -match '(?i)\+UE\d+[-+](?:UserContent|Dev-Marketplace)')
+}
+
+function Test-WmtLegendaryGameIsUe {
+param($Game, [string]$BuildVersion)
+
+if (-not $Game) { return $false }
+
+try { if ($Game.PSObject.Properties["is_ue"] -and [bool]$Game.is_ue) { return $true } } catch {}
+
+# asset_infos carries the per-platform namespace/build metadata. legendary
+# serializes GameAsset objects as dicts, but older builds emit str() output,
+# so the Python repr form is parsed as text too.
+try {
+    if ($Game.PSObject.Properties["asset_infos"] -and $Game.asset_infos) {
+        foreach ($aiProp in @($Game.asset_infos.PSObject.Properties)) {
+            $aiNamespace = ""
+            $aiBuild = ""
+            if ($aiProp.Value -is [string]) {
+                $nsMatch = [regex]::Match($aiProp.Value, "namespace\s*=\s*'(?<ns>[^']*)'")
+                if ($nsMatch.Success) { $aiNamespace = $nsMatch.Groups["ns"].Value }
+                $bvMatch = [regex]::Match($aiProp.Value, "build_version\s*=\s*'(?<bv>[^']*)'")
+                if ($bvMatch.Success) { $aiBuild = $bvMatch.Groups["bv"].Value }
+            }
+            elseif ($aiProp.Value -and $aiProp.Value.PSObject) {
+                try { if ($aiProp.Value.PSObject.Properties["namespace"]) { $aiNamespace = [string]$aiProp.Value.namespace } } catch {}
+                try { if ($aiProp.Value.PSObject.Properties["build_version"]) { $aiBuild = [string]$aiProp.Value.build_version } } catch {}
+            }
+            if (Test-WmtLegendaryUeAsset -Namespace $aiNamespace -BuildVersion $aiBuild) { return $true }
+        }
+    }
+}
+catch {}
+
+# Fall back to the EGS metadata namespace and the build marker.
+try {
+    if ($Game.PSObject.Properties["metadata"] -and $Game.metadata) {
+        $metaNamespace = ""
+        try { if ($Game.metadata.PSObject.Properties["namespace"]) { $metaNamespace = [string]$Game.metadata.namespace } } catch {}
+        if (Test-WmtLegendaryUeAsset -Namespace $metaNamespace -BuildVersion $BuildVersion) { return $true }
+    }
+}
+catch {}
+
+return $false
 }
 
 function Invoke-WmtLegendaryLibraryJson {
@@ -3443,6 +5143,371 @@ function ConvertFrom-WmtWingetTableRow {
 Invoke-Expression $script:WmtSteamCommonHelpers
 Invoke-Expression $script:WmtWingetCommonHelpers
 
+# Installed GOG games and their version. Sources:
+#  - WMT's own gogdl install tracker (games WMT installed)
+#  - the GOG registry (games installed by the GOG client/Galaxy)
+#  - Heroic's GOG store library (games installed through Heroic)
+# The registry and Heroic entries fill the gap left by the tracker so the
+# library view and the package search report the same installed state.
+# Defined here, before any runspace pool exists, so New-WmtRunspaceInitialState
+# can resolve it for pooled workers.
+function Get-WmtGogInstalledMap {
+param([string]$TrackerPath = "")
+
+$map = @{}
+
+if (-not [string]::IsNullOrWhiteSpace($TrackerPath) -and (Test-Path -LiteralPath $TrackerPath -PathType Leaf)) {
+    try {
+        $tracker = [System.IO.File]::ReadAllText($TrackerPath) | ConvertFrom-Json -ErrorAction Stop
+        foreach ($property in @($tracker.PSObject.Properties)) {
+            $entry = $property.Value
+            if ([string]$entry.Status -ne "Installed") { continue }
+            $id = ([string]$property.Name).Trim()
+            if ([string]::IsNullOrWhiteSpace($id)) { continue }
+            $version = ""
+            try { if ($entry.PSObject.Properties["Version"]) { $version = ([string]$entry.Version).Trim() } } catch {}
+            $map[$id] = $version
+        }
+    }
+    catch {}
+}
+
+# GOG Galaxy writes the installed game version into the registry value "ver"
+# (older builds used "version"); "gameID" is the GOG product id.
+foreach ($root in @(
+    "HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games",
+    "HKLM:\SOFTWARE\GOG.com\Games",
+    "HKCU:\SOFTWARE\GOG.com\Games",
+    "HKCU:\SOFTWARE\WOW6432Node\GOG.com\Games"
+)) {
+    if (-not (Test-Path -LiteralPath $root)) { continue }
+    foreach ($key in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+        try {
+            $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
+            $gameId = ([string]$props.gameID).Trim()
+            if ([string]::IsNullOrWhiteSpace($gameId)) { $gameId = Split-Path -Leaf $key.Name }
+            if ([string]::IsNullOrWhiteSpace($gameId)) { continue }
+            if ($map.ContainsKey($gameId)) { continue }
+            $version = ""
+            foreach ($versionProp in @("ver", "version")) {
+                try {
+                    if ($props.PSObject.Properties[$versionProp]) {
+                        $candidate = ([string]$props.$versionProp).Trim()
+                        if (-not [string]::IsNullOrWhiteSpace($candidate)) { $version = $candidate; break }
+                    }
+                }
+                catch {}
+            }
+            $map[$gameId] = $version
+        }
+        catch {}
+    }
+}
+
+# Heroic keeps its GOG state in two electron-store files under %APPDATA%\heroic:
+#  - gog_store\installed.json  -> { "installed": [ { appName, version, ... } ] }
+#  - store_cache\gog_library.json -> { "games": [ { app_name, is_installed, install: {...} } ] }
+# The library cache holds every owned game, so only the entries flagged as
+# installed count; the dedicated installed.json store is the authoritative list.
+try {
+    if ($env:APPDATA) {
+        $heroicRoot = Join-Path $env:APPDATA "heroic"
+
+        $heroicInstalledFile = Join-Path $heroicRoot "gog_store\installed.json"
+        if (Test-Path -LiteralPath $heroicInstalledFile -PathType Leaf) {
+            try {
+                $heroicInstalled = [System.IO.File]::ReadAllText($heroicInstalledFile) | ConvertFrom-Json -ErrorAction Stop
+                $entries = @()
+                if ($heroicInstalled -and $heroicInstalled.PSObject.Properties["installed"]) { $entries = @($heroicInstalled.installed) }
+                else { $entries = @($heroicInstalled) }
+                foreach ($entry in $entries) {
+                    if (-not $entry) { continue }
+                    $gameId = ([string]$entry.appName).Trim()
+                    if ([string]::IsNullOrWhiteSpace($gameId)) { $gameId = ([string]$entry.app_name).Trim() }
+                    if ([string]::IsNullOrWhiteSpace($gameId)) { continue }
+                    if ($map.ContainsKey($gameId)) { continue }
+                    $version = ""
+                    try { if ($entry.PSObject.Properties["version"]) { $version = ([string]$entry.version).Trim() } } catch {}
+                    $map[$gameId] = $version
+                }
+            }
+            catch {}
+        }
+
+        $heroicLibraryFile = Join-Path $heroicRoot "store_cache\gog_library.json"
+        if (Test-Path -LiteralPath $heroicLibraryFile -PathType Leaf) {
+            try {
+                $heroicLibrary = [System.IO.File]::ReadAllText($heroicLibraryFile) | ConvertFrom-Json -ErrorAction Stop
+                $games = @()
+                if ($heroicLibrary -and $heroicLibrary.PSObject.Properties["games"]) { $games = @($heroicLibrary.games) }
+                else { $games = @($heroicLibrary) }
+                foreach ($heroicGame in $games) {
+                    if (-not $heroicGame) { continue }
+                    $gameId = ([string]$heroicGame.app_name).Trim()
+                    if ([string]::IsNullOrWhiteSpace($gameId)) { $gameId = ([string]$heroicGame.appName).Trim() }
+                    if ([string]::IsNullOrWhiteSpace($gameId)) { continue }
+                    $isInstalled = $false
+                    try { if ($heroicGame.PSObject.Properties["is_installed"]) { $isInstalled = [bool]$heroicGame.is_installed } } catch {}
+                    if (-not $isInstalled) { continue }
+                    if ($map.ContainsKey($gameId)) { continue }
+                    $version = ""
+                    try {
+                        if ($heroicGame.PSObject.Properties["install"] -and $heroicGame.install -and $heroicGame.install.PSObject.Properties["version"]) {
+                            $version = ([string]$heroicGame.install.version).Trim()
+                        }
+                    }
+                    catch {}
+                    if ([string]::IsNullOrWhiteSpace($version)) {
+                        try { if ($heroicGame.PSObject.Properties["version"]) { $version = ([string]$heroicGame.version).Trim() } } catch {}
+                    }
+                    $map[$gameId] = $version
+                }
+            }
+            catch {}
+        }
+    }
+}
+catch {}
+
+return $map
+}
+
+# Builds the optional Steam ownership seed used to hide unknown-version winget
+# rows that are actually owned by an installed Steam game. Windows PowerShell
+# 5.1 writes a top-level JSON array from ConvertFrom-Json as one object, so
+# "@($text | ConvertFrom-Json)" yields a single nested array instead of the
+# rows. Parse into a variable first, then normalize it. Defined before the
+# runspace pools so every pooled worker can register it.
+function New-WmtSteamOwnershipSeed {
+param(
+    [string]$SteamCacheFile = "",
+    [string]$SteamOwnershipJson = "",
+    [bool]$Enabled = $false,
+    [int]$MaxAgeHours = 24
+)
+
+$seed = [pscustomobject]@{
+    Enabled                = [bool]$Enabled
+    ProviderOwnershipIndex = @{ Name = @{}; Id = @{}; Path = @{} }
+    SteamInstalledNameKeys = @{}
+    SeededSteamOwners      = 0
+}
+if (-not $Enabled) { return $seed }
+
+$steamOwnership = @()
+if (-not [string]::IsNullOrWhiteSpace($SteamCacheFile) -and (Test-Path -LiteralPath $SteamCacheFile -PathType Leaf)) {
+    try {
+        $cacheInfo = Get-Item -LiteralPath $SteamCacheFile -ErrorAction Stop
+        if (((Get-Date) - $cacheInfo.LastWriteTime).TotalHours -lt $MaxAgeHours) {
+            $parsedOwnership = [System.IO.File]::ReadAllText($SteamCacheFile) | ConvertFrom-Json -ErrorAction Stop
+            $steamOwnership = @($parsedOwnership)
+        }
+    }
+    catch {}
+}
+if ($steamOwnership.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($SteamOwnershipJson)) {
+    try {
+        $parsedOwnership = ConvertFrom-Json -InputObject $SteamOwnershipJson -ErrorAction Stop
+        $steamOwnership = @($parsedOwnership)
+    }
+    catch {}
+}
+
+$nameOwners = @{}
+$installedNameKeys = @{}
+$ownerIds = @{}
+$seededOwners = 0
+foreach ($owned in @($steamOwnership)) {
+    if (-not $owned) { continue }
+    if ($owned.PSObject.Properties["IsInstalled"] -and -not [bool]$owned.IsInstalled) { continue }
+    $ownedName = if ($owned.PSObject.Properties["Title"]) { ([string]$owned.Title).Trim() } elseif ($owned.PSObject.Properties["Name"]) { ([string]$owned.Name).Trim() } else { "" }
+    if ([string]::IsNullOrWhiteSpace($ownedName)) { continue }
+    $ownedId = if ($owned.PSObject.Properties["Id"]) { ([string]$owned.Id).Trim() } else { "" }
+    $nameKey = ($ownedName.ToLowerInvariant() -replace '[^\p{L}\p{Nd}]', '')
+    if ([string]::IsNullOrWhiteSpace($nameKey)) { continue }
+    $nameOwners[$nameKey] = [PSCustomObject]@{ Provider = "steam"; Id = $ownedId; Path = ""; Name = $ownedName }
+    $installedNameKeys[$nameKey] = $ownedId
+    if (-not [string]::IsNullOrWhiteSpace($ownedId)) { $ownerIds["steam|$($ownedId.ToLowerInvariant())"] = $true }
+    $seededOwners++
+}
+
+$seed.ProviderOwnershipIndex = @{ Name = $nameOwners; Id = $ownerIds; Path = @{} }
+$seed.SteamInstalledNameKeys = $installedNameKeys
+$seed.SeededSteamOwners = $seededOwners
+return $seed
+}
+
+# ============================================================================
+# Concurrent provider process helpers
+# Providers that need independent queries (local/global, per-tool searches)
+# start every process before waiting. A slow command therefore does not add
+# its timeout to its sibling's budget, and timeout/kill-tree handling stays
+# consistent without blocking the WPF dispatcher.
+# ============================================================================
+function Start-WmtProviderProcess {
+param(
+    [Parameter(Mandatory = $true)][string]$FileName,
+    [string]$Arguments = "",
+    [switch]$CaptureError
+)
+
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $FileName
+$psi.Arguments = $Arguments
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+$psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+$psi.RedirectStandardOutput = $true
+$psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+if ($CaptureError) {
+    $psi.RedirectStandardError = $true
+    $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+}
+
+$process = [System.Diagnostics.Process]::Start($psi)
+return [pscustomobject]@{
+    Process    = $process
+    OutputTask = $process.StandardOutput.ReadToEndAsync()
+    ErrorTask  = if ($CaptureError) { $process.StandardError.ReadToEndAsync() } else { $null }
+    StartedAt  = [System.Diagnostics.Stopwatch]::StartNew()
+}
+}
+
+function Complete-WmtProviderProcess {
+param(
+    [Parameter(Mandatory = $true)]$Entry,
+    [int]$TimeoutMs = 30000,
+    [switch]$KillTree
+)
+
+$process = $Entry.Process
+if (-not $process) { throw "Provider process entry has no process handle." }
+
+# The timeout budget starts when the process was launched. Completing a
+# sibling first must not give this process a fresh budget.
+$remainingMs = [Math]::Max(0, $TimeoutMs - [int]$Entry.StartedAt.ElapsedMilliseconds)
+$timedOut = -not $process.WaitForExit($remainingMs)
+if ($timedOut) {
+    $killed = $false
+    if ($KillTree) {
+        try {
+            $killInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $killInfo.FileName = "$env:SystemRoot\System32\taskkill.exe"
+            $killInfo.Arguments = "/PID $($process.Id) /T /F"
+            $killInfo.UseShellExecute = $false
+            $killInfo.CreateNoWindow = $true
+            $killInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+            $killProcess = [System.Diagnostics.Process]::Start($killInfo)
+            if ($killProcess) {
+                [void]$killProcess.WaitForExit(5000)
+                $killExitCode = -1
+                try { $killExitCode = [int]$killProcess.ExitCode } catch {}
+                try { $killProcess.Dispose() } catch {}
+                # taskkill returns 128 when the target already exited. Treat
+                # that as success; any other non-zero code means the tree may
+                # still be running, so fall through to Process.Kill().
+                $killed = ($killExitCode -eq 0 -or $killExitCode -eq 128)
+                if (-not $killed) {
+                    try { if ($process.HasExited) { $killed = $true } } catch {}
+                }
+            }
+        }
+        catch {}
+    }
+    if (-not $killed) { try { $process.Kill() } catch {} }
+    try { [void]$process.WaitForExit(2000) } catch {}
+}
+
+$out = ""
+$err = ""
+try {
+    if ($Entry.OutputTask.Wait(5000)) { $out = [string]$Entry.OutputTask.GetAwaiter().GetResult() }
+}
+catch {}
+try {
+    if ($Entry.ErrorTask -and $Entry.ErrorTask.Wait(5000)) { $err = [string]$Entry.ErrorTask.GetAwaiter().GetResult() }
+}
+catch {}
+$exitCode = 124
+if (-not $timedOut) {
+    try { $exitCode = [int]$process.ExitCode } catch { $exitCode = 1 }
+}
+
+return [pscustomobject]@{
+    TimedOut = [bool]$timedOut
+    ExitCode = $exitCode
+    Out      = $out
+    Err      = $err
+}
+}
+
+function Resolve-WmtProviderCommandPath {
+param([Parameter(Mandatory = $true)][string]$Name)
+
+# PowerShell and cmd.exe do not parse a malformed PATH entry in the same way.
+# Resolve the shim here, then pass its absolute path to cmd.exe so a stray quote
+# elsewhere in PATH cannot turn a working npm/pnpm installation into a failure.
+foreach ($extension in @(".cmd", ".bat", ".exe")) {
+    $command = Get-Command ($Name + $extension) -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command -and -not [string]::IsNullOrWhiteSpace([string]$command.Path)) {
+        return [string]$command.Path
+    }
+}
+throw "Provider command '$Name' was not found."
+}
+
+function Get-WmtProviderActionPath {
+param(
+    [Parameter(Mandatory = $true)][string]$Command,
+    [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path
+)
+
+# npm lifecycle scripts spawn a fresh cmd.exe and expect to find node by name.
+# Put the resolved shim and Node directories first for this child process only;
+# a malformed entry later in the user's PATH is then never consulted for either.
+if ($Command -notmatch '^(npm|pnpm)(?=\s|$)') { return $Path }
+$name = $Matches[1].ToLowerInvariant()
+$commandPath = Resolve-WmtProviderCommandPath -Name $name
+$directories = @()
+foreach ($directory in @(
+    [System.IO.Path]::GetDirectoryName($commandPath),
+    [System.IO.Path]::GetDirectoryName([string](Get-Command "node.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Path)
+)) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$directory) -and $directories -notcontains $directory) {
+        $directories += [string]$directory
+    }
+}
+$prefix = $directories -join ";"
+if ([string]::IsNullOrEmpty($Path)) { return $prefix }
+return $prefix + ";" + $Path
+}
+
+function Start-WmtProviderCommand {
+param(
+    [Parameter(Mandatory = $true)][string]$Name,
+    [string]$Arguments = "",
+    [switch]$CaptureError
+)
+
+$commandPath = Resolve-WmtProviderCommandPath -Name $Name
+if ([System.IO.Path]::GetExtension($commandPath) -ieq ".exe") {
+    return Start-WmtProviderProcess -FileName $commandPath -Arguments $Arguments -CaptureError:$CaptureError
+}
+
+$cmdArguments = "/d /s /c `"`"$commandPath`""
+if (-not [string]::IsNullOrWhiteSpace($Arguments)) { $cmdArguments += " $Arguments" }
+$cmdArguments += "`""
+return Start-WmtProviderProcess -FileName "cmd" -Arguments $cmdArguments -CaptureError:$CaptureError
+}
+
+function Get-WmtProviderProcessFailureDetail {
+param([Parameter(Mandatory = $true)]$Result)
+
+$errorLines = @(([string]$Result.Err) -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($errorLines.Count -gt 0) { return $errorLines[0] }
+return "The command returned no valid JSON (exit code $($Result.ExitCode))."
+}
+
 # ============================================================================
 # Shared runspace pools
 # Fast UI-support work is isolated from long-running provider/network jobs so
@@ -3497,7 +5562,7 @@ foreach ($helperBlock in @($script:MyDeviceCommonHelpers, $script:WmtSteamCommon
     }
 }
 
-foreach ($helperName in @("ConvertTo-Int", "ConvertTo-Str", "Invoke-WmtProcess", "Invoke-WmtCliText", "Get-WmtDriverCleanupUsage", "Invoke-WmtDriverCleanupBatch", "Get-WmtLegendaryCachedLibrary", "Merge-WmtLegendaryCachedDetails", "Invoke-WmtLegendaryLibraryJson", "Invoke-WmtLegendaryInstalledData", "Set-WmtJsonCacheFile")) {
+foreach ($helperName in @("ConvertTo-Int", "ConvertTo-Str", "Invoke-WmtProcess", "Invoke-WmtCliText", "Get-WmtDriverCleanupUsage", "Invoke-WmtDriverCleanupBatch", "Get-WmtLegendaryCachedLibrary", "Merge-WmtLegendaryCachedDetails", "Get-WmtLegendaryGameVersion", "Test-WmtLegendaryUeAsset", "Test-WmtLegendaryGameIsUe", "Invoke-WmtLegendaryLibraryJson", "Invoke-WmtLegendaryInstalledData", "Get-WmtGogInstalledMap", "Set-WmtJsonCacheFile", "Get-WmtCapabilityStateInfo", "Get-WmtOptionalFeatureStateInfo", "Test-WmtScoopVersionText", "Get-WmtScoopStatusTableColumns", "ConvertFrom-WmtScoopCurrentStatusRow", "ConvertFrom-WmtScoopStatusLine", "ConvertFrom-WmtScoopStatus", "New-WmtProviderScanStatus", "ConvertFrom-WmtPnpmOutdatedJson", "New-WmtSteamOwnershipSeed", "Start-WmtProviderProcess", "Complete-WmtProviderProcess", "Resolve-WmtProviderCommandPath", "Get-WmtProviderActionPath", "Start-WmtProviderCommand", "Get-WmtProviderProcessFailureDetail")) {
     try {
         $helper = Get-Command $helperName -CommandType Function -ErrorAction SilentlyContinue
         if ($helper) { [void]$iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($helperName, $helper.Definition)) }
@@ -5368,13 +7433,39 @@ try {
 catch {}
 }
 
+function Wait-WmtProcessExitResponsive {
+param(
+    [Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process,
+    [int]$TimeoutMilliseconds = 15000
+)
+
+if ($null -eq $Process) { return $false }
+$timeoutMilliseconds = [Math]::Max(100, [int]$TimeoutMilliseconds)
+$deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMilliseconds)
+try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop } catch {}
+while ($true) {
+    try { if ($Process.HasExited) { return $true } }
+    catch { return $false }
+    $remainingMilliseconds = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
+    if ($remainingMilliseconds -le 0) { return $false }
+
+    # Dispatcher.Invoke from the dispatcher thread does not drain queued input.
+    # Pump this thread's Windows messages briefly so WPF input, rendering, and
+    # timers remain responsive while WinGet collects exact package details.
+    try { [System.Windows.Forms.Application]::DoEvents() }
+    catch { Start-Sleep -Milliseconds 10 }
+    try { Start-Sleep -Milliseconds 10 } catch {}
+}
+}
+
 function Show-WmtMessageBox {
 param(
     [string]$Message,
     [string]$Title = "Windows Maintenance Tool",
     [System.Windows.MessageBoxButton]$Button = [System.Windows.MessageBoxButton]::OK,
     [System.Windows.MessageBoxImage]$Image = [System.Windows.MessageBoxImage]::None,
-    [System.Windows.Window]$Owner = $null
+    [System.Windows.Window]$Owner = $null,
+    [switch]$DefaultToNo
 )
 
 $choices = switch ($Button) {
@@ -5466,7 +7557,11 @@ $iconLabel = $dialog.FindName('lblIcon')
 $iconLabel.Text = $icon.Glyph
 Set-WmtThemedBrush -Object $iconLabel -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ColorOrKey $icon.Resource
 $buttonsPanel = $dialog.FindName('spButtons')
-$firstButton = $true
+$defaultResult = $choices[0].Result
+if ($DefaultToNo) {
+    $noChoice = @($choices | Where-Object { $_.Result -eq [System.Windows.MessageBoxResult]::No })
+    if ($noChoice.Count -gt 0) { $defaultResult = [System.Windows.MessageBoxResult]::No }
+}
 $defaultButtonControl = $null
 foreach ($choice in $choices) {
     $buttonControl = [System.Windows.Controls.Button]::new()
@@ -5478,12 +7573,11 @@ foreach ($choice in $choices) {
     $buttonControl.Cursor = [System.Windows.Input.Cursors]::Hand
     $buttonControl.BorderThickness = [System.Windows.Thickness]::new(1)
     $buttonControl.Focusable = $true
-    if ($firstButton) {
+    if ($choice.Result -eq $defaultResult) {
         Set-WmtThemedBrush -Object $buttonControl -Property ([System.Windows.Controls.Control]::BackgroundProperty) -ColorOrKey 'Accent'
         Set-WmtThemedBrush -Object $buttonControl -Property ([System.Windows.Controls.Control]::ForegroundProperty) -ColorOrKey 'AccentText'
         $buttonControl.IsDefault = $true
         $defaultButtonControl = $buttonControl
-        $firstButton = $false
     }
     else {
         Set-WmtThemedBrush -Object $buttonControl -Property ([System.Windows.Controls.Control]::BackgroundProperty) -ColorOrKey 'BgElevated'
@@ -8122,16 +10216,34 @@ if (-not $SkipCrashWrite) {
 $autoInstallWasActive = [bool]$script:WmtAutoInstallActive
 
 try { Unregister-WmtUiPollOperation -Name "WingetAction" } catch {}
-$failedWingetPs = $script:WingetJob
-$failedWingetAsync = $script:WingetAsyncResult
+$failedActionJobs = @($script:WingetActionJobs)
+if ($script:WingetActionJobs) { $script:WingetActionJobs.Clear() }
+foreach ($failedActionJob in $failedActionJobs) {
+    if (-not $failedActionJob -or -not $failedActionJob.Job) { continue }
+    try {
+        Stop-WmtPowerShellInvocationAsync `
+            -PowerShell $failedActionJob.Job `
+            -Invocation $failedActionJob.Invocation `
+            -Name "$($failedActionJob.ProviderKey) update monitor recovery"
+    }
+    catch {
+        try {
+            Start-WmtPowerShellCleanupDetached `
+                -PowerShell $failedActionJob.Job `
+                -Invocation $failedActionJob.Invocation `
+                -Name "$($failedActionJob.ProviderKey) update monitor recovery"
+        }
+        catch {}
+    }
+}
 $script:WingetJob = $null
 $script:WingetAsyncResult = $null
-if ($failedWingetPs) {
-    try { Start-WmtPowerShellCleanupDetached -PowerShell $failedWingetPs -Invocation $failedWingetAsync -Name "Update monitor recovery" } catch {}
-}
 $script:WingetOutputQueue = $null
 $script:WingetActiveAction = $null
 $script:WingetActionItems = @()
+$script:WingetActionProviderGroups = @()
+$script:WingetActionProviderKey = ""
+$script:WingetActionFinalized = $true
 $script:WingetActionStoreUpdateOnly = $false
 $script:WmtAutoInstallActive = $false
 $script:WingetCurrentIndex = 0
@@ -9258,6 +11370,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Name,
     [Parameter(Mandatory = $true)][string]$Message,
     [object[]]$ListOperations = @(),
+    [object[]]$MapOperations = @(),
     [scriptblock]$OnComplete,
     [scriptblock]$OnError
 )
@@ -9265,9 +11378,9 @@ param(
 $settingsPath = Join-Path (Get-DataPath) "settings.json"
 $baseline = $script:WmtSettingsCache
 if (-not $baseline) { $baseline = Get-WmtSettings }
-$baselineJson = ConvertTo-Json -InputObject $baseline -Depth 8 -Compress
-$patchJson = ConvertTo-Json -InputObject $Patch -Depth 8 -Compress
-$listOperationsJson = ConvertTo-Json -InputObject @($ListOperations) -Depth 8 -Compress
+# The payload is handed to the worker as live objects. Serializing the whole
+# settings file to JSON on the UI thread was the part of an ignore action
+# that made the window stutter, so the conversion happens in the worker now.
 $mutexName = $script:WmtSettingsWriteMutexName
 $userOnComplete = $OnComplete
 $operationId = $Name
@@ -9331,12 +11444,13 @@ $completed = {
     }
 }.GetNewClosure()
 
-$arguments = [object[]]::new(5)
+$arguments = [object[]]::new(6)
 $arguments[0] = $settingsPath
-$arguments[1] = $baselineJson
-$arguments[2] = $patchJson
-$arguments[3] = $listOperationsJson
+$arguments[1] = $baseline
+$arguments[2] = $Patch
+$arguments[3] = @($ListOperations)
 $arguments[4] = $mutexName
+$arguments[5] = @($MapOperations)
 Write-GuiLog "[$operationId] Save stage: queued settings persistence operation."
 $saveError = {
     param($errorRecord)
@@ -9345,7 +11459,7 @@ $saveError = {
     if ($OnError) { & $OnError $errorRecord }
 }.GetNewClosure()
 Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments -SuppressResultLog -OnComplete $completed -OnError $saveError -Sb {
-    param([string]$Path, [string]$BaselineJson, [string]$PatchJson, [string]$ListOperationsJson, [string]$WriteMutexName)
+    param([string]$Path, $Baseline, $Patch, $ListOperations, [string]$WriteMutexName, $MapOperations)
 
     $mutex = $null
     $lockTaken = $false
@@ -9356,7 +11470,10 @@ Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments
         catch [System.Threading.AbandonedMutexException] { $lockTaken = $true }
         if (-not $lockTaken) { throw "Timed out waiting for the settings file lock." }
 
-        $baselineSettings = ConvertFrom-Json -InputObject $BaselineJson -ErrorAction Stop
+        # The caller hands over live objects so the UI thread does not have to
+        # serialize the whole settings file. The worker takes its own copy
+        # before it starts changing anything.
+        $baselineSettings = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Baseline -Depth 8) -ErrorAction Stop
         if ($null -eq $baselineSettings) { throw "Could not load the current settings defaults." }
         $settings = if ([System.IO.File]::Exists($Path)) {
             $raw = [System.IO.File]::ReadAllText($Path)
@@ -9373,33 +11490,137 @@ Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments
                 $settings | Add-Member -MemberType NoteProperty -Name $property.Name -Value $property.Value -Force
             }
         }
-        $patch = ConvertFrom-Json -InputObject $PatchJson -ErrorAction Stop
+        $patch = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Patch -Depth 8) -ErrorAction Stop
         foreach ($property in @($patch.PSObject.Properties)) {
             $settings | Add-Member -MemberType NoteProperty -Name $property.Name -Value $property.Value -Force
         }
-        $listOperations = @(ConvertFrom-Json -InputObject $ListOperationsJson -ErrorAction Stop)
+        $listOperations = @($ListOperations)
         foreach ($operation in $listOperations) {
             if (-not $operation -or [string]::IsNullOrWhiteSpace([string]$operation.Property)) { continue }
+            # Package IDs are matched case-insensitively by the providers. Use
+            # the same rule for persisted ignore entries so case-variant
+            # duplicates collapse and un-ignore removes every matching spelling.
             $list = [System.Collections.Generic.List[string]]::new()
+            $listKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             $existing = $settings.PSObject.Properties[[string]$operation.Property]
             if ($existing) {
                 foreach ($value in @($existing.Value)) {
                     $text = ([string]$value).Trim()
-                    if (-not [string]::IsNullOrWhiteSpace($text) -and -not $list.Contains($text)) { [void]$list.Add($text) }
+                    if (-not [string]::IsNullOrWhiteSpace($text) -and $listKeys.Add($text)) { [void]$list.Add($text) }
                 }
             }
             foreach ($value in @($operation.Values)) {
                 $text = ([string]$value).Trim()
                 if ([string]::IsNullOrWhiteSpace($text)) { continue }
                 if ([string]$operation.Action -eq 'Add') {
-                    if (-not $list.Contains($text)) { [void]$list.Add($text) }
+                    if ($listKeys.Add($text)) { [void]$list.Add($text) }
                 }
                 elseif ([string]$operation.Action -eq 'Remove') {
-                    [void]$list.Remove($text)
+                    [void]$listKeys.Remove($text)
+                    for ($listIndex = $list.Count - 1; $listIndex -ge 0; $listIndex--) {
+                        if ([string]::Equals([string]$list[$listIndex], $text, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $list.RemoveAt($listIndex)
+                        }
+                    }
                 }
                 else { throw "Unsupported settings list operation '$($operation.Action)'." }
             }
             $settings | Add-Member -MemberType NoteProperty -Name ([string]$operation.Property) -Value $list.ToArray() -Force
+        }
+        $mapOperations = @($MapOperations)
+        $ignoredNamesAcceleratorAvailable = $false
+        try {
+            $ignoredNamesAcceleratorAvailable = [bool]([System.Management.Automation.PSTypeName]'WmtIgnoredNames.Accelerator').Type
+        }
+        catch {}
+        foreach ($operation in $mapOperations) {
+            if (-not $operation -or [string]::IsNullOrWhiteSpace([string]$operation.Property)) { continue }
+            $propertyName = ([string]$operation.Property).Trim()
+            $action = ([string]$operation.Action).Trim().ToLowerInvariant()
+            if ($action -notin @('add', 'remove')) { throw "Unsupported settings map operation '$($operation.Action)'." }
+
+            # A case-insensitive ordered dictionary keeps the merge linear:
+            # every lookup is a hash hit instead of a scan through the map.
+            $existing = $settings.PSObject.Properties[$propertyName]
+            $existingValue = if ($existing) { $existing.Value } else { $null }
+            if ($ignoredNamesAcceleratorAvailable) {
+                $map = [WmtIgnoredNames.Accelerator]::MergeNames(
+                    $existingValue,
+                    @($operation.Values),
+                    ($action -eq 'remove')
+                )
+            }
+            else {
+                $map = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
+                if ($null -ne $existingValue) {
+                    if ($existingValue -is [System.Collections.IDictionary]) {
+                        foreach ($key in @($existingValue.Keys)) { $map[[string]$key] = $existingValue[$key] }
+                    }
+                    else {
+                        foreach ($prop in @($existingValue.PSObject.Properties)) { $map[$prop.Name] = $prop.Value }
+                    }
+                }
+
+                foreach ($entry in @($operation.Values)) {
+                    if ($null -eq $entry) { continue }
+                    $key = ""
+                    $value = ""
+                    try {
+                        if ($entry -is [System.Collections.IDictionary]) {
+                            if ($entry.Contains("Key")) { $key = ([string]$entry["Key"]).Trim() }
+                            if ($entry.Contains("Value")) { $value = ([string]$entry["Value"]).Trim() }
+                        }
+                        else {
+                            if ($entry.PSObject.Properties["Key"]) { $key = ([string]$entry.Key).Trim() }
+                            if ($entry.PSObject.Properties["Value"]) { $value = ([string]$entry.Value).Trim() }
+                        }
+                    }
+                    catch {}
+                    if ([string]::IsNullOrWhiteSpace($key)) { continue }
+
+                    if ($action -eq 'add') { $map[$key] = $value }
+                    else { [void]$map.Remove($key) }
+                }
+            }
+            $settings | Add-Member -MemberType NoteProperty -Name $propertyName -Value $map -Force
+        }
+
+        # Keep display names synchronized with the final ignore list. This
+        # removes stale names left by legacy settings or by an earlier failed
+        # transaction while retaining the map for unrelated future settings.
+        $ignoreNamesProperty = $settings.PSObject.Properties['WingetIgnoreNames']
+        $ignoreListProperty = $settings.PSObject.Properties['WingetIgnore']
+        if ($ignoreNamesProperty -and $ignoreListProperty) {
+            if ($ignoredNamesAcceleratorAvailable) {
+                $normalizedIgnoredIds = [WmtIgnoredNames.Accelerator]::NormalizeIds(@($ignoreListProperty.Value))
+                $prunedNames = [WmtIgnoredNames.Accelerator]::PruneNames($ignoreNamesProperty.Value, $normalizedIgnoredIds)
+            }
+            else {
+                $finalIgnoredIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                $normalizedIgnoredIds = [System.Collections.Generic.List[string]]::new()
+                foreach ($ignoredId in @($ignoreListProperty.Value)) {
+                    $idText = ([string]$ignoredId).Trim()
+                    if ([string]::IsNullOrWhiteSpace($idText)) { continue }
+                    if ($finalIgnoredIds.Add($idText)) { [void]$normalizedIgnoredIds.Add($idText) }
+                }
+                $normalizedIgnoredIds = $normalizedIgnoredIds.ToArray()
+                $prunedNames = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
+                $rawNames = $ignoreNamesProperty.Value
+                if ($rawNames -is [System.Collections.IDictionary]) {
+                    foreach ($key in @($rawNames.Keys)) {
+                        $idText = ([string]$key).Trim()
+                        if ($finalIgnoredIds.Contains($idText)) { $prunedNames[[string]$key] = $rawNames[$key] }
+                    }
+                }
+                elseif ($rawNames -and -not ($rawNames -is [string])) {
+                    foreach ($prop in @($rawNames.PSObject.Properties)) {
+                        $idText = ([string]$prop.Name).Trim()
+                        if ($finalIgnoredIds.Contains($idText)) { $prunedNames[$prop.Name] = $prop.Value }
+                    }
+                }
+            }
+            $settings | Add-Member -MemberType NoteProperty -Name 'WingetIgnore' -Value $normalizedIgnoredIds -Force
+            $settings | Add-Member -MemberType NoteProperty -Name 'WingetIgnoreNames' -Value $prunedNames -Force
         }
         $json = ConvertTo-Json -InputObject $settings -Depth 8
         $directory = [System.IO.Path]::GetDirectoryName($Path)
@@ -9594,7 +11815,11 @@ if ($Value -is [System.Collections.IDictionary]) {
     # the keys on every save.
     $copy = [ordered]@{}
     foreach ($key in @($Value.Keys)) {
-        $copy[$key] = Copy-WmtSettingsValue -Value $Value[$key]
+        $item = $Value[$key]
+        # Strings and value types are immutable, so they can be shared with the
+        # copy instead of walking every entry through another function call.
+        if ($null -eq $item -or $item -is [string] -or $item.GetType().IsValueType) { $copy[$key] = $item; continue }
+        $copy[$key] = Copy-WmtSettingsValue -Value $item
     }
     return $copy
 }
@@ -9624,10 +11849,22 @@ function Get-WmtSettingsMapMember {
 # a PSCustomObject. PSCustomObject supports neither ContainsKey() nor index
 # assignment ("Unable to index into an object of type PSObject"), so any member
 # that is read or written by key has to be normalized to a hashtable.
-param($Settings, [Parameter(Mandatory = $true)][string]$Name)
+param(
+    $Settings,
+    [Parameter(Mandatory = $true)][string]$Name,
+    [object]$Default = $null
+)
 $result = [ordered]@{}
-$raw = Get-WmtSettingsMember -Settings $Settings -Name $Name -Default $null
+$raw = Get-WmtSettingsMember -Settings $Settings -Name $Name -Default $Default
 if ($null -eq $raw) { return $result }
+if ($Name -eq 'WingetIgnoreNames') {
+    try {
+        if (([System.Management.Automation.PSTypeName]'WmtIgnoredNames.Accelerator').Type) {
+            return [WmtIgnoredNames.Accelerator]::CopyMap($raw)
+        }
+    }
+    catch {}
+}
 try {
     if ($raw -is [System.Collections.IDictionary]) {
         foreach ($key in @($raw.Keys)) { $result[$key] = $raw[$key] }
@@ -9639,27 +11876,267 @@ catch {}
 return $result
 }
 
+function Test-WmtIgnoredNamesAccelerator {
+# The compiled helper keeps the ignored-name bookkeeping linear. It is
+# optional so a locked-down host that refuses Add-Type still gets a working
+# (pure PowerShell) implementation.
+try { return [bool]([System.Management.Automation.PSTypeName]'WmtIgnoredNames.Accelerator').Type }
+catch { return $false }
+}
+
+function Get-WmtIgnoredPackageNamePairs {
+# Normalizes any supported name-map shape into Key/Value pairs.
+param($Names)
+
+$pairs = [System.Collections.Generic.List[object]]::new()
+try {
+    if ($null -eq $Names -or $Names -is [string]) { return $pairs.ToArray() }
+    if ($Names -is [System.Collections.IDictionary]) {
+        foreach ($key in @($Names.Keys)) {
+            [void]$pairs.Add([PSCustomObject]@{ Key = ([string]$key).Trim(); Value = ([string]$Names[$key]).Trim() })
+        }
+    }
+    elseif ($Names -is [System.Collections.IEnumerable]) {
+        foreach ($entry in @($Names)) {
+            if (-not $entry) { continue }
+            $key = ""
+            $value = ""
+            try {
+                if ($entry -is [System.Collections.IDictionary]) {
+                    if ($entry.Contains("Key")) { $key = ([string]$entry["Key"]).Trim() }
+                    if ($entry.Contains("Value")) { $value = ([string]$entry["Value"]).Trim() }
+                }
+                else {
+                    if ($entry.PSObject.Properties["Key"]) { $key = ([string]$entry.Key).Trim() }
+                    if ($entry.PSObject.Properties["Value"]) { $value = ([string]$entry.Value).Trim() }
+                }
+            }
+            catch {}
+            if (-not [string]::IsNullOrWhiteSpace($key)) { [void]$pairs.Add([PSCustomObject]@{ Key = $key; Value = $value }) }
+        }
+    }
+    else {
+        foreach ($prop in @($Names.PSObject.Properties)) {
+            [void]$pairs.Add([PSCustomObject]@{ Key = ([string]$prop.Name).Trim(); Value = ([string]$prop.Value).Trim() })
+        }
+    }
+}
+catch {}
+return $pairs.ToArray()
+}
+
+function ConvertTo-WmtIgnoredPackageNameMap {
+param(
+    $Names,
+    [object[]]$IgnoredIds = @()
+)
+
+if (Test-WmtIgnoredNamesAccelerator) {
+    try { return [WmtIgnoredNames.Accelerator]::BuildNameMap($IgnoredIds, $Names) }
+    catch {}
+}
+
+# PowerShell fallback. The lookup is a hash set, so the cost stays linear in
+# the number of ignored entries.
+$result = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
+$ignoredIdSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($ignoredId in @($IgnoredIds)) {
+    $idText = ([string]$ignoredId).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($idText)) { [void]$ignoredIdSet.Add($idText) }
+}
+if ($ignoredIdSet.Count -eq 0 -or $null -eq $Names -or $Names -is [string]) { return $result }
+
+foreach ($pair in @(Get-WmtIgnoredPackageNamePairs -Names $Names)) {
+    $idText = ([string]$pair.Key).Trim()
+    $nameText = ([string]$pair.Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($idText) -or
+        [string]::IsNullOrWhiteSpace($nameText) -or
+        -not $ignoredIdSet.Contains($idText)) { continue }
+    $result[$idText] = $nameText
+}
+return $result
+}
+
+function Copy-WmtIgnoredPackageNameMap {
+# Copies a persisted name map. The values are plain strings, so a shallow
+# copy is safe and avoids walking every entry in PowerShell.
+param($Names)
+
+if (Test-WmtIgnoredNamesAccelerator) {
+    try { return [WmtIgnoredNames.Accelerator]::CopyMap($Names) }
+    catch {}
+}
+
+$copy = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($pair in @(Get-WmtIgnoredPackageNamePairs -Names $Names)) {
+    if ([string]::IsNullOrWhiteSpace([string]$pair.Key)) { continue }
+    $copy[[string]$pair.Key] = [string]$pair.Value
+}
+return $copy
+}
+
+function New-WmtIgnoredPackageNameEntries {
+# Every provider row must end up in the name map, otherwise Manage Ignored can
+# only show the raw ID. Providers publish their label as Name; the other
+# members are fallbacks for rows that use a different property.
+param([object[]]$Items = @())
+
+if (Test-WmtIgnoredNamesAccelerator) {
+    try { return [WmtIgnoredNames.Accelerator]::BuildNameEntries($Items) }
+    catch {}
+}
+
+$entries = [System.Collections.Generic.List[object]]::new()
+$entryById = [System.Collections.Generic.Dictionary[string,object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($item in @($Items)) {
+    if (-not $item) { continue }
+    $idText = ""
+    try { if ($item.PSObject.Properties["Id"]) { $idText = ([string]$item.Id).Trim() } } catch {}
+    if ([string]::IsNullOrWhiteSpace($idText)) { continue }
+
+    $nameText = ""
+    foreach ($member in @('Name', 'Title', 'DisplayName', 'PackageName', 'ProductName')) {
+        try {
+            if (-not $item.PSObject.Properties[$member]) { continue }
+            $candidate = ([string]$item.$member).Trim()
+            if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+            $nameText = $candidate
+            break
+        }
+        catch {}
+    }
+    # A row without any label remains in the ID list, but it is not written
+    # to the name map. Manage Ignored renders that entry as its raw ID.
+    if ([string]::IsNullOrWhiteSpace($nameText)) { continue }
+
+    if ($entryById.ContainsKey($idText)) {
+        $entryById[$idText].Value = $nameText
+        continue
+    }
+    $entry = [PSCustomObject]@{ Key = $idText; Value = $nameText }
+    [void]$entries.Add($entry)
+    $entryById[$idText] = $entry
+}
+return $entries.ToArray()
+}
+
+function Get-WmtIgnoredPackageListItems {
+param(
+    [object[]]$IgnoredIds = @(),
+    $Names = $null
+)
+
+if (Test-WmtIgnoredNamesAccelerator) {
+    try { return [WmtIgnoredNames.Accelerator]::BuildListItems($IgnoredIds, $Names) }
+    catch {}
+}
+
+# PowerShell fallback. The name lookup uses the map's own hash index, so the
+# cost stays linear in the number of ignored entries.
+$nameMap = ConvertTo-WmtIgnoredPackageNameMap -Names $Names -IgnoredIds $IgnoredIds
+$items = [System.Collections.Generic.List[object]]::new()
+$seenIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($ignoredId in @($IgnoredIds)) {
+    $idText = ([string]$ignoredId).Trim()
+    if ([string]::IsNullOrWhiteSpace($idText) -or -not $seenIds.Add($idText)) { continue }
+
+    $nameText = ""
+    try {
+        if ($nameMap.Contains($idText)) { $nameText = ([string]$nameMap[$idText]).Trim() }
+    }
+    catch {}
+
+    $displayText = $idText
+    if (-not [string]::IsNullOrWhiteSpace($nameText) -and
+        -not [string]::Equals($nameText, $idText, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $displayText = "$nameText ($idText)"
+    }
+    [void]$items.Add([PSCustomObject]@{
+        Id          = $idText
+        Name        = $nameText
+        DisplayName = $displayText
+    })
+}
+return $items.ToArray()
+}
+
+function Remove-WmtIgnoredPackageListItemsById {
+param(
+    $Items,
+    [string[]]$Ids = @()
+)
+
+if ($null -eq $Items) { return 0 }
+$idSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($id in @($Ids)) {
+    $idText = ([string]$id).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($idText)) { [void]$idSet.Add($idText) }
+}
+if ($idSet.Count -eq 0) { return 0 }
+
+$removed = 0
+foreach ($item in @($Items)) {
+    $itemId = ""
+    try {
+        if ($item -and $item.PSObject.Properties["Id"]) { $itemId = ([string]$item.Id).Trim() }
+        else { $itemId = ([string]$item).Trim() }
+    }
+    catch {}
+    if ([string]::IsNullOrWhiteSpace($itemId) -or -not $idSet.Contains($itemId)) { continue }
+    try {
+        [void]$Items.Remove($item)
+        $removed++
+    }
+    catch {}
+}
+return $removed
+}
+
+function Copy-WmtSettingsMember {
+# Copies one settings member. The ignored-name map holds one label per
+# ignored update and is read on every settings access, so it is copied with
+# the compiled helper instead of one PowerShell call per entry.
+param([string]$Name, $Value)
+
+if ($Name -eq 'WingetIgnoreNames') { return (Copy-WmtIgnoredPackageNameMap -Names $Value) }
+return (Copy-WmtSettingsValue -Value $Value)
+}
+
 function Copy-WmtSettings {
 param($Settings)
 if ($null -eq $Settings) { return $null }
-$copy = Copy-WmtSettingsValue -Value $Settings
-# TempCleanup and RegistryScan are persisted as JSON objects and are both read
-# (ContainsKey) and written (index assignment) by key. Normalize them back to
-# hashtables so the Cleaner and Registry Scan dialogs work after a save, not
-# just on a fresh install where the defaults are still hashtables.
-# This is intentionally self-contained: it must not depend on a helper that a
-# caller might not have loaded, or the invariant would be silently skipped.
-foreach ($member in @('TempCleanup', 'RegistryScan')) {
+
+$isDictionary = $Settings -is [System.Collections.IDictionary]
+$isCustomObject = (-not $isDictionary) -and ($Settings -is [System.Management.Automation.PSCustomObject])
+if (-not $isDictionary -and -not $isCustomObject) { return (Copy-WmtSettingsValue -Value $Settings) }
+
+$members = [ordered]@{}
+if ($isDictionary) {
+    foreach ($key in @($Settings.Keys)) {
+        $members[[string]$key] = Copy-WmtSettingsMember -Name ([string]$key) -Value $Settings[$key]
+    }
+}
+else {
+    foreach ($prop in @($Settings.PSObject.Properties)) {
+        $members[$prop.Name] = Copy-WmtSettingsMember -Name $prop.Name -Value $prop.Value
+    }
+}
+
+$copy = if ($isCustomObject) { [PSCustomObject]$members } else { $members }
+# TempCleanup, RegistryScan, and WingetIgnoreNames are persisted as JSON
+# objects and are read or written by key. Normalize them back to ordered
+# dictionaries so their consumers keep working after a save, not just on a
+# fresh install where the defaults are still hashtables. A member that is
+# already a dictionary is left alone: rebuilding it would copy every entry a
+# second time, and the ignored-name map can hold hundreds of entries.
+foreach ($member in @('TempCleanup', 'RegistryScan', 'WingetIgnoreNames')) {
     try {
         if (-not (Test-WmtSettingsMember -Settings $copy -Name $member)) { continue }
         $raw = Get-WmtSettingsMember -Settings $copy -Name $member -Default $null
         if ($null -eq $raw) { continue }
+        if ($raw -is [System.Collections.IDictionary]) { continue }
         $normalized = [ordered]@{}
-        if ($raw -is [System.Collections.IDictionary]) {
-            foreach ($key in @($raw.Keys)) { $normalized[$key] = $raw[$key] }
-        } else {
-            foreach ($prop in @($raw.PSObject.Properties)) { $normalized[$prop.Name] = $prop.Value }
-        }
+        foreach ($prop in @($raw.PSObject.Properties)) { $normalized[$prop.Name] = $prop.Value }
         if ($copy -is [System.Collections.IDictionary]) { $copy[$member] = $normalized }
         else { $copy.$member = $normalized }
     }
@@ -9701,11 +12178,15 @@ try {
         else { $windowBounds = $null }
     }
 
+    $ignoredIds = @(Get-WmtSettingsMember -Settings $Settings -Name "WingetIgnore" -Default @("228980"))
+    $ignoredNames = ConvertTo-WmtIgnoredPackageNameMap -Names (Get-WmtSettingsMapMember -Settings $Settings -Name "WingetIgnoreNames" -Default ([ordered]@{ "228980" = "Steamworks Common Redistributables" })) -IgnoredIds $ignoredIds
+
     # Convert Hashtable/OrderedDictionary to a stable explicit schema.
     $saveObj = [PSCustomObject]@{
         TempCleanup                = (Get-WmtSettingsMember -Settings $Settings -Name "TempCleanup" -Default @{})
         RegistryScan               = (Get-WmtSettingsMember -Settings $Settings -Name "RegistryScan" -Default @{})
-        WingetIgnore               = @(Get-WmtSettingsMember -Settings $Settings -Name "WingetIgnore" -Default @("228980"))
+        WingetIgnore               = $ignoredIds
+        WingetIgnoreNames          = $ignoredNames
         WingetIncludeUnknown       = [bool](Get-WmtWingetIncludeUnknown -Settings $Settings)
         HideCrossProviderDuplicates = [bool](Get-WmtSettingsMember -Settings $Settings -Name "HideCrossProviderDuplicates" -Default $false)
         CustomUpdateCommands       = @(Get-WmtCustomUpdateCommands -Settings $Settings)
@@ -9756,7 +12237,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($persistedJson)) { throw "settings.json is empty after the save operation." }
     $persistedSettings = ConvertFrom-Json -InputObject $persistedJson -ErrorAction Stop
     if ($null -eq $persistedSettings) { throw "settings.json could not be read back after the save operation." }
-    foreach ($requiredName in @('TempCleanup','CleanerAutoCleanMinutes','CleanerLocalRefreshMinutes','CleanerRemoteCheckMinutes')) {
+    foreach ($requiredName in @('TempCleanup','CleanerAutoCleanMinutes','CleanerLocalRefreshMinutes','CleanerRemoteCheckMinutes','WingetIgnoreNames')) {
         if (-not $persistedSettings.PSObject.Properties[$requiredName]) {
             throw "settings.json is missing the required '$requiredName' setting after save."
         }
@@ -9797,6 +12278,7 @@ $defaults = @{
     TempCleanup                = [ordered]@{}
     RegistryScan               = [ordered]@{}
     WingetIgnore               = @("228980") # Filter false positive updates for Steamworks Redist
+    WingetIgnoreNames          = [ordered]@{ "228980" = "Steamworks Common Redistributables" }
     WingetIncludeUnknown       = $true
     HideCrossProviderDuplicates = $false
     CustomUpdateCommands       = @()
@@ -9900,6 +12382,21 @@ if ($json) {
             if ($raw) { foreach ($item in $raw) { [void]$clean.Add("$item".Trim()) } }
             $defaults.WingetIgnore = $clean.ToArray()
         }
+        if ($json.PSObject.Properties["WingetIgnoreNames"]) {
+            $rawNames = $json.WingetIgnoreNames
+            if ($rawNames -and -not ($rawNames -is [string])) {
+                try {
+                    if ($rawNames -is [System.Collections.IDictionary]) {
+                        foreach ($key in @($rawNames.Keys)) { $defaults.WingetIgnoreNames[[string]$key] = $rawNames[$key] }
+                    }
+                    else {
+                        foreach ($prop in @($rawNames.PSObject.Properties)) { $defaults.WingetIgnoreNames[$prop.Name] = $prop.Value }
+                    }
+                }
+                catch {}
+            }
+        }
+        $defaults.WingetIgnoreNames = ConvertTo-WmtIgnoredPackageNameMap -Names $defaults.WingetIgnoreNames -IgnoredIds @($defaults.WingetIgnore)
         if ($json.PSObject.Properties["WingetIncludeUnknown"]) { $defaults.WingetIncludeUnknown = ConvertTo-WmtSettingsBoolean $json.WingetIncludeUnknown $true }
         if ($json.PSObject.Properties["HideCrossProviderDuplicates"]) { $defaults.HideCrossProviderDuplicates = ConvertTo-WmtSettingsBoolean $json.HideCrossProviderDuplicates $false }
         if ($json.PSObject.Properties["CustomUpdateCommands"]) {
@@ -9954,8 +12451,9 @@ if ($json) {
         }
         if ($json.PSObject.Properties["EnabledProviders"]) { $defaults.EnabledProviders = $json.EnabledProviders }
         if ($json.PSObject.Properties["ProviderToggles"]) {
-            # Normalize the legacy provider-toggle object to the three ordinary
-            # provider controls. Headless/AutoUpdate now live exclusively in
+            # Normalize the legacy provider-toggle object to the ordinary
+            # provider controls plus the WinGet-only running-app bypasses.
+            # Headless/AutoUpdate now live exclusively in
             # ProviderExecutionOverrides so there is only one execution source.
             $normalizedProviderToggles = [ordered]@{}
             if ($json.ProviderToggles) {
@@ -9963,7 +12461,7 @@ if ($json) {
                     $rawEntry = $providerProp.Value
                     $cleanEntry = [ordered]@{}
                     if ($rawEntry) {
-                        foreach ($toggleName in @("Search", "Scan", "Logs")) {
+                        foreach ($toggleName in @("Search", "Scan", "Logs", "IgnoreRunningAppWarning", "AttemptWithRunningApps", "AutoUpdateBypassRunningApps")) {
                             try {
                                 if ($rawEntry.PSObject.Properties[$toggleName]) {
                                     $cleanEntry[$toggleName] = ConvertTo-WmtSettingsBoolean $rawEntry.$toggleName $false
@@ -10063,8 +12561,12 @@ if ($json) {
     }
 }
 $normalizedProviders = New-Object System.Collections.Generic.List[string]
+# Winget is locked on in the Provider dialog. Keep it in normalized settings
+# even when an older or hand-edited settings file omitted it from a non-empty
+# provider list.
+[void]$normalizedProviders.Add("winget")
 foreach ($provider in @($defaults.EnabledProviders)) {
-    $providerKey = ([string]$provider).Trim().ToLowerInvariant()
+    $providerKey = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$provider)
     if ([string]::IsNullOrWhiteSpace($providerKey)) { continue }
     if ($providerKey -eq "comet") { $providerKey = "gogdl" }
     if (-not $normalizedProviders.Contains($providerKey)) {
@@ -10113,6 +12615,48 @@ else {
 Save-WmtSettings -Settings $settings
 }
 
+function Get-WmtCustomCommandSourceKey {
+param(
+    [string]$Source,
+    [string]$Command
+)
+
+# Custom commands are scoped to the operational source, not only to the
+# provider. npm/pnpm local and global installs use different commands, so
+# preserve that scope while still canonicalizing ordinary provider aliases.
+$sourceKey = ([string]$Source).Trim().ToLowerInvariant()
+switch ($sourceKey) {
+    "npm (global)" { return "npm (global)" }
+    "npm-global" { return "npm (global)" }
+    "pnpm (global)" { return "pnpm (global)" }
+    "pnpm-global" { return "pnpm (global)" }
+    default {
+        $canonicalKey = Get-WmtCanonicalProviderKey -ProviderOrSource $sourceKey
+        # bb6dc22 temporarily canonicalized legacy npm/pnpm global command
+        # entries to the local provider key. Recover that persisted form by
+        # recognizing an explicit global flag in the command itself. New
+        # entries continue to persist the operational global source.
+        if ($canonicalKey -in @("npm", "pnpm") -and
+            $Command -match '(?i)(?:^|\s)(?:npm|pnpm)(?:\.cmd|\.exe)?(?=\s)' -and
+            $Command -match '(?i)(?:^|\s)(?:-g|--global)(?=\s|$)') {
+            return "$canonicalKey (global)"
+        }
+        return $canonicalKey
+    }
+}
+}
+
+function Get-WmtCustomCommandEntrySourceKey {
+param($Entry)
+
+if ($null -eq $Entry) { return "" }
+$source = ""
+$command = ""
+try { $source = [string]$Entry.Source } catch {}
+try { $command = [string]$Entry.Command } catch {}
+return (Get-WmtCustomCommandSourceKey -Source $source -Command $command)
+}
+
 function Get-WmtCustomUpdateCommands {
 param($Settings)
 if (-not $Settings) { $Settings = Get-WmtSettings }
@@ -10124,15 +12668,40 @@ catch {}
 return @()
 }
 
+function Get-WmtCustomCommandManagerEntries {
+param($Settings)
+
+# The manager must display and operate on the effective operational scope,
+# not the raw persisted source. bb6dc22 stored some npm/pnpm global commands
+# with the local provider source; their global flag is only visible in the
+# command text, so normalizing here keeps Edit and Remove on the same entry.
+$result = New-Object System.Collections.Generic.List[object]
+foreach ($entry in @(Get-WmtCustomUpdateCommands -Settings $Settings)) {
+    if (-not $entry) { continue }
+    $sourceKey = Get-WmtCustomCommandEntrySourceKey -Entry $entry
+    if ([string]::IsNullOrWhiteSpace($sourceKey)) {
+        try { $sourceKey = ([string]$entry.Source).Trim() } catch {}
+    }
+    [void]$result.Add([PSCustomObject]@{
+        Source  = [string]$sourceKey
+        Id      = ([string]$entry.Id).Trim()
+        Name    = ([string]$entry.Name).Trim()
+        Command = ([string]$entry.Command).Trim()
+    })
+}
+return @($result.ToArray())
+}
+
 function Get-WmtCustomUpdateCommand {
 param([string]$Source, [string]$Id, $Settings)
-$sourceKey = ([string]$Source).Trim().ToLowerInvariant()
+$sourceKey = Get-WmtCustomCommandSourceKey -Source $Source
 $idKey = ([string]$Id).Trim().ToLowerInvariant()
 if ([string]::IsNullOrWhiteSpace($sourceKey) -or [string]::IsNullOrWhiteSpace($idKey)) { return "" }
 
 foreach ($entry in @(Get-WmtCustomUpdateCommands -Settings $Settings)) {
     if (-not $entry) { continue }
-    if (([string]$entry.Source).Trim().ToLowerInvariant() -eq $sourceKey -and ([string]$entry.Id).Trim().ToLowerInvariant() -eq $idKey) {
+    $entrySourceKey = Get-WmtCustomCommandEntrySourceKey -Entry $entry
+    if ($entrySourceKey -eq $sourceKey -and ([string]$entry.Id).Trim().ToLowerInvariant() -eq $idKey) {
         return ([string]$entry.Command).Trim()
     }
 }
@@ -10141,7 +12710,7 @@ return ""
 
 function Set-WmtCustomUpdateCommand {
 param([string]$Source, [string]$Id, [string]$Name, [string]$Command)
-$sourceValue = ([string]$Source).Trim()
+$sourceValue = Get-WmtCustomCommandSourceKey -Source $Source
 $idValue = ([string]$Id).Trim()
 $commandValue = ([string]$Command).Trim()
 if ([string]::IsNullOrWhiteSpace($sourceValue) -or [string]::IsNullOrWhiteSpace($idValue)) { throw "A package source and ID are required." }
@@ -10151,7 +12720,8 @@ $settings = Get-WmtSettings
 $updated = New-Object System.Collections.Generic.List[object]
 foreach ($entry in @(Get-WmtCustomUpdateCommands -Settings $settings)) {
     if (-not $entry) { continue }
-    if (([string]$entry.Source).Trim().ToLowerInvariant() -eq $sourceValue.ToLowerInvariant() -and ([string]$entry.Id).Trim().ToLowerInvariant() -eq $idValue.ToLowerInvariant()) { continue }
+    $entrySourceKey = Get-WmtCustomCommandEntrySourceKey -Entry $entry
+    if ($entrySourceKey -eq $sourceValue -and ([string]$entry.Id).Trim().ToLowerInvariant() -eq $idValue.ToLowerInvariant()) { continue }
     [void]$updated.Add($entry)
 }
 [void]$updated.Add([PSCustomObject]@{ Source = $sourceValue; Id = $idValue; Name = ([string]$Name).Trim(); Command = $commandValue })
@@ -10162,7 +12732,7 @@ Save-WmtSettings -Settings $settings
 
 function Remove-WmtCustomUpdateCommand {
 param([string]$Source, [string]$Id)
-$sourceKey = ([string]$Source).Trim().ToLowerInvariant()
+$sourceKey = Get-WmtCustomCommandSourceKey -Source $Source
 $idKey = ([string]$Id).Trim().ToLowerInvariant()
 if ([string]::IsNullOrWhiteSpace($sourceKey) -or [string]::IsNullOrWhiteSpace($idKey)) { return }
 
@@ -10170,7 +12740,8 @@ $settings = Get-WmtSettings
 $updated = New-Object System.Collections.Generic.List[object]
 foreach ($entry in @(Get-WmtCustomUpdateCommands -Settings $settings)) {
     if (-not $entry) { continue }
-    if (([string]$entry.Source).Trim().ToLowerInvariant() -eq $sourceKey -and ([string]$entry.Id).Trim().ToLowerInvariant() -eq $idKey) { continue }
+    $entrySourceKey = Get-WmtCustomCommandEntrySourceKey -Entry $entry
+    if ($entrySourceKey -eq $sourceKey -and ([string]$entry.Id).Trim().ToLowerInvariant() -eq $idKey) { continue }
     [void]$updated.Add($entry)
 }
 if ($settings -is [System.Collections.IDictionary]) { $settings["CustomUpdateCommands"] = $updated.ToArray() }
@@ -10308,7 +12879,7 @@ $dialog.FindName("lblSelectedPackage").Text = if ($canSetPackage) {
 $reload = {
     param($PreferredItem = $null)
     if (-not $PreferredItem) { $PreferredItem = $grid.SelectedItem }
-    $entries = @(Get-WmtCustomUpdateCommands | Sort-Object Source, Name, Id)
+    $entries = @(Get-WmtCustomCommandManagerEntries | Sort-Object Source, Name, Id)
     $grid.ItemsSource = $entries
     $lblEmpty.Visibility = if ($entries.Count -eq 0) { "Visible" } else { "Collapsed" }
     $grid.SelectedItem = $null
@@ -10736,7 +13307,7 @@ if (-not $isUe -and ([string]$Item.Source).Trim() -match "(?i)^(epic|legendary)$
     $id = [string]$Item.Id
     $isUe = ($id -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or
         $id -match '(?i)(?:^|_)(?:5\.\d+)$' -or
-        $title -match '(?i)\b(plugin|materials?|vfx|assets?|environment|\benv\b|sample|pack|props?|textures?|shaders?|animations?|sounds?|characters?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b')
+        $title -match '(?i)\b(plugin|materials?|vfx|environment|\benv\b|sample|textures?|shaders?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b')
 }
 return $isUe
 }
@@ -34224,6 +36795,10 @@ if ($null -eq $item) {
 
 # UI-thread lookups only consume the last complete background snapshot. A
 # cache miss stays at its supplied default until a worker refreshes the key.
+# Missing keys produce no snapshot at all; treat every value in them as the
+# default instead of indexing into $null (which throws "Cannot index into a
+# null array" in toggles that read optional policy values).
+if ($null -eq $item) { return $Default }
 if ($item -is [System.Collections.IDictionary]) {
     if ($item.Contains($Name)) { return $item[$Name] }
     if ($Name -eq '(Default)' -and $item.Contains('')) { return $item[''] }
@@ -38028,7 +40603,15 @@ if ($targetCtrl) { $script:WmtTabTargetByButton[$btnName] = $targetCtrl }
 
 # --- INITIALIZE ALL CONTROLS ---
 $btnManageProviders = Get-Ctrl "btnManageProviders"
-$btnManageProviders.Add_Click({ Show-ProviderManager })
+$btnManageProviders.Add_Click({
+    try {
+        Show-ProviderManager
+    }
+    catch {
+        Write-GuiLog "[Providers] Provider Settings failed to open: $($_.Exception.Message)"
+        try { Write-GuiLog ("[Providers] " + $_.ScriptStackTrace) } catch {}
+    }
+})
 $btnWingetScan = Get-Ctrl "btnWingetScan"
 $btnWingetUpdateSel = Get-Ctrl "btnWingetUpdateSel"
 $btnWingetUpdateAll = Get-Ctrl "btnWingetUpdateAll"
@@ -41889,12 +44472,15 @@ if ($btnToggleHighContrast) {
 $btnToggleHighContrast.Add_Click({
         $p = "HKCU:\Control Panel\Accessibility\HighContrast"
         Clear-WmtRegCache -PreserveUiSnapshot @("HKCU:\Control Panel\Accessibility\HighContrast")
-        $currentlyOn = (((ConvertTo-Int (Get-WmtRegValue $p "Flags" 0) 0) -band 1) -ne 0)
+        $flags = ConvertTo-Int (Get-WmtRegValue $p "Flags" 0) 0
+        $currentlyOn = (($flags -band 1) -ne 0)
+        # Only HCF_HIGHCONTRASTON changes so the hotkey/confirm bits survive.
+        $newFlags = Get-WmtHighContrastFlags -CurrentFlags $flags -Enable (-not $currentlyOn)
         if ($currentlyOn) {
-            Invoke-UiCommand { Set-WmtRegDword $p "Flags" 0; Write-GuiLog "High contrast mode disabled." } "Disabling high contrast..."
+            Invoke-UiCommand { Set-WmtRegDword $p "Flags" $newFlags; Write-GuiLog "High contrast mode disabled." } "Disabling high contrast..."
         }
         else {
-            Invoke-UiCommand { Set-WmtRegDword $p "Flags" 1; Write-GuiLog "High contrast mode enabled." } "Enabling high contrast..."
+            Invoke-UiCommand { Set-WmtRegDword $p "Flags" $newFlags; Write-GuiLog "High contrast mode enabled." } "Enabling high contrast..."
         }
         Update-WmtTweakToggle $btnToggleHighContrast (-not $currentlyOn) "High Contrast On" "High Contrast Off"
     })
@@ -42289,7 +44875,23 @@ function Update-WmtQuickFindStateLabels {
             $label.Text = "State: $($script:OptionalFeatureUnavailableCache[$name])"
         }
         elseif ($optional -and $script:OptionalFeatureStateCache -and $script:OptionalFeatureStateCache.ContainsKey($name)) {
-            $label.Text = if ($script:OptionalFeatureStateCache[$name]) { "State: Enabled" } else { "State: Disabled" }
+            $pending = if ($script:OptionalFeaturePendingCache -and
+                $script:OptionalFeaturePendingCache.ContainsKey($name)) {
+                [string]$script:OptionalFeaturePendingCache[$name]
+            } else { "" }
+            $label.Text = if ($pending -in @("InstallPending", "EnablePending")) {
+                "State: Pending restart (will be enabled)"
+            } elseif ($pending -in @("UninstallPending", "DisablePending")) {
+                "State: Pending restart (will be disabled)"
+            } elseif ($script:OptionalFeatureStateCache[$name]) {
+                "State: Enabled"
+            } else {
+                "State: Disabled"
+            }
+            if ($script:OptionalFeatureUnknownCache -and
+                $script:OptionalFeatureUnknownCache.ContainsKey($name)) {
+                $label.Text += " (last verified; current state unrecognized)"
+            }
         }
         elseif (-not $optional -and $script:TweakCurrentStates -and $script:TweakCurrentStates.Contains($name)) {
             $state = $script:TweakCurrentStates[$name]
@@ -43548,7 +46150,7 @@ $miRepair.Add_Click({
         $msg = "$($repairable.Count) of $($selected.Count) selected items support repair and will be repaired. The rest will be skipped."
         if ((Show-WmtMessageBox -Message $msg -Title "Repair Selected" -Button YesNo -Image Information) -ne [System.Windows.MessageBoxResult]::Yes) { return }
     }
-    & $Script:StartWingetAction -ListItems $repairable -ActionName "Repair"
+    [void](& $Script:StartWingetAction -ListItems $repairable -ActionName "Repair")
 })
 [void]$ctxMenu.Items.Add($miRepair)
 
@@ -43955,13 +46557,2443 @@ $btnWingetClearSearch.Add_Click({
 $txtWingetSearch.SetResourceReference([System.Windows.Controls.Control]::ForegroundProperty, "TextMuted")
 
 # 2. HELPER TO START JOB
-$Script:StartWingetAction = {
-param($ListItems, $ActionName, $CmdTemplate)
-if (-not $ListItems -or $ListItems.Count -eq 0) { return }
+function Get-WmtUpdateItemKey {
+param($Item)
+if ($null -eq $Item) { return "" }
+$source = ""
+$id = ""
+$name = ""
+try { if ($Item.PSObject.Properties["Source"]) { $source = ([string]$Item.Source).Trim().ToLowerInvariant() } } catch {}
+try { if ($Item.PSObject.Properties["Id"]) { $id = ([string]$Item.Id).Trim().ToLowerInvariant() } } catch {}
+try { if ($Item.PSObject.Properties["Name"]) { $name = ([string]$Item.Name).Trim().ToLowerInvariant() } } catch {}
+if (-not [string]::IsNullOrWhiteSpace($id)) { return "$source|$id" }
+if (-not [string]::IsNullOrWhiteSpace($name)) { return "$source|$name" }
+return $source
+}
 
-$uniqueItems = @($ListItems | Select-Object -Property Source, Name, Id, Version, Available, VersionSort, AvailableSort, IsChecked, LibraryPath, InstallDir, ManifestPath, ExecutablePath, Platform, RawAvailable, WUIsOptional -Unique)
+function Test-WmtUpdateStandardWingetItem {
+param($Item)
+if ($null -eq $Item) { return $false }
+$source = ""
+try { if ($Item.PSObject.Properties["Source"]) { $source = ([string]$Item.Source).Trim() } } catch {}
+if (-not $source.Equals('winget', [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+$hasCustomCommand = $false
+try { if ($Item.PSObject.Properties["CustomUpdateCommand"]) { $hasCustomCommand = -not [string]::IsNullOrWhiteSpace([string]$Item.CustomUpdateCommand) } } catch {}
+return (-not $hasCustomCommand)
+}
+
+function Get-WmtUpdateInstalledApplicationEntries {
+$paths = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+)
+$result = New-Object System.Collections.Generic.List[object]
+try {
+    foreach ($path in $paths) {
+        # Read every uninstall root explicitly. A partial registry view could
+        # hide the executable that blocks an update, so any read failure must
+        # abort the preflight instead of silently treating metadata as absent.
+        $keys = @(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop)
+        foreach ($key in $keys) {
+            $entry = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
+            if ($null -eq $entry) { continue }
+            $childName = ([string]$key.PSChildName).Trim()
+            $displayName = ""
+            $installLocation = ""
+            $displayIcon = ""
+            $uninstallString = ""
+            $wingetPackageIdentifier = ""
+            $wingetSourceIdentifier = ""
+            try { if ($entry.PSObject.Properties["DisplayName"]) { $displayName = ([string]$entry.DisplayName).Trim() } } catch {}
+            try { if ($entry.PSObject.Properties["InstallLocation"]) { $installLocation = ([string]$entry.InstallLocation).Trim() } } catch {}
+            try { if ($entry.PSObject.Properties["DisplayIcon"]) { $displayIcon = ([string]$entry.DisplayIcon).Trim() } } catch {}
+            try { if ($entry.PSObject.Properties["UninstallString"]) { $uninstallString = ([string]$entry.UninstallString).Trim() } } catch {}
+            try { if ($entry.PSObject.Properties["WinGetPackageIdentifier"]) { $wingetPackageIdentifier = ([string]$entry.WinGetPackageIdentifier).Trim() } } catch {}
+            try { if ($entry.PSObject.Properties["WinGetSourceIdentifier"]) { $wingetSourceIdentifier = ([string]$entry.WinGetSourceIdentifier).Trim() } } catch {}
+            [void]$result.Add([PSCustomObject]@{
+                ProductCode             = $childName
+                DisplayName             = $displayName
+                InstallLocation         = $installLocation
+                DisplayIcon             = $displayIcon
+                UninstallString         = $uninstallString
+                WinGetPackageIdentifier = $wingetPackageIdentifier
+                WinGetSourceIdentifier  = $wingetSourceIdentifier
+            })
+        }
+    }
+}
+catch {
+    throw "Installed application metadata could not be read: $($_.Exception.Message)"
+}
+return $result.ToArray()
+}
+
+function Get-WmtUpdateWingetPackageIdFromProductCode {
+param([string]$ProductCode)
+if ([string]::IsNullOrWhiteSpace($ProductCode)) { return "" }
+$match = [regex]::Match(
+    $ProductCode.Trim(),
+    '^(?<PackageId>.+)_Microsoft\.Winget\.Source(?:_[^_]+)?$',
+    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+)
+if (-not $match.Success) { return "" }
+return $match.Groups['PackageId'].Value.Trim()
+}
+
+function Get-WmtUpdateWingetPackageDirectories {
+param(
+    [string]$PackageId,
+    [string]$WingetPackageRoot = ""
+)
+$result = New-Object System.Collections.Generic.List[string]
+if ([string]::IsNullOrWhiteSpace($PackageId)) { return $result.ToArray() }
+if ([string]::IsNullOrWhiteSpace($WingetPackageRoot)) {
+    $WingetPackageRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+}
+if ([string]::IsNullOrWhiteSpace($WingetPackageRoot) -or
+    -not (Test-Path -LiteralPath $WingetPackageRoot -PathType Container)) {
+    return $result.ToArray()
+}
+$requestedPackageId = $PackageId.Trim()
+try {
+    foreach ($directory in @(Get-ChildItem -LiteralPath $WingetPackageRoot -Directory -Force -ErrorAction Stop)) {
+        # WinGet's portable directory name is <package-id>_<source>. Parse the
+        # source suffix and compare the package id exactly so Acme.Tool cannot
+        # accidentally claim Acme.Tool_Extra.
+        $directoryPackageId = Get-WmtUpdateWingetPackageIdFromProductCode -ProductCode $directory.Name
+        if (-not [string]::IsNullOrWhiteSpace($directoryPackageId) -and
+            $directoryPackageId.Equals($requestedPackageId, [System.StringComparison]::OrdinalIgnoreCase)) {
+            [void]$result.Add([string]$directory.FullName)
+        }
+    }
+}
+catch {
+    throw "WinGet package metadata could not be read: $($_.Exception.Message)"
+}
+return $result.ToArray()
+}
+
+function Get-WmtUpdateExecutablePathFromIcon {
+param([string]$DisplayIcon)
+if ([string]::IsNullOrWhiteSpace($DisplayIcon)) { return "" }
+$text = ([string]$DisplayIcon).Trim()
+if ($text.StartsWith('"')) {
+    $endQuote = $text.IndexOf('"', 1)
+    if ($endQuote -gt 1) { $text = $text.Substring(1, $endQuote - 1) }
+}
+else {
+    $text = [regex]::Replace($text, ',\s*-?\d+$', '').Trim().Trim('"')
+}
+try { $text = [Environment]::ExpandEnvironmentVariables($text) } catch {}
+if ([string]::IsNullOrWhiteSpace($text) -or -not [System.IO.Path]::IsPathRooted($text)) { return "" }
+return $text.Trim()
+}
+
+function ConvertFrom-WmtWingetDetailsText {
+param([string]$Text)
+$blocks = New-Object System.Collections.Generic.List[object]
+$currentLines = New-Object System.Collections.Generic.List[string]
+foreach ($rawLine in @(($Text -split "`r?`n"))) {
+    $line = ([string]$rawLine).TrimEnd()
+    $headerMatch = [regex]::Match(
+        $line,
+        '^(?:\(\d+/\d+\)\s+)?(?<name>.*?)\s+\[(?<id>[^\]]+)\]\s*$'
+    )
+    $isUpgradeVersionHeader = (
+        $headerMatch.Success -and
+        $headerMatch.Groups['name'].Value.Trim().Equals('winget', [System.StringComparison]::OrdinalIgnoreCase) -and
+        $headerMatch.Groups['id'].Value.Trim() -match '^\d+(?:\.\d+)*(?:[-+][A-Za-z0-9.-]+)?$'
+    )
+    if ($headerMatch.Success -and -not $isUpgradeVersionHeader) {
+        if ($currentLines.Count -gt 0) {
+            [void]$blocks.Add($currentLines.ToArray())
+            $currentLines = New-Object System.Collections.Generic.List[string]
+        }
+        [void]$currentLines.Add($line)
+        continue
+    }
+    if ($currentLines.Count -gt 0) { [void]$currentLines.Add($line) }
+}
+if ($currentLines.Count -gt 0) { [void]$blocks.Add($currentLines.ToArray()) }
+
+$result = New-Object System.Collections.Generic.List[object]
+foreach ($block in $blocks) {
+    if (-not $block -or @($block).Count -eq 0) { continue }
+    $headerMatch = [regex]::Match(
+        ([string]$block[0]),
+        '^(?:\(\d+/\d+\)\s+)?(?<name>.*?)\s+\[(?<id>[^\]]+)\]\s*$'
+    )
+    if (-not $headerMatch.Success) { continue }
+
+    $details = [PSCustomObject]@{
+        Id                = $headerMatch.Groups['id'].Value.Trim()
+        Name              = $headerMatch.Groups['name'].Value.Trim()
+        Version           = ''
+        ProductCode       = ''
+        InstallerCategory = ''
+        InstalledLocation = ''
+        LocalIdentifier   = ''
+        OriginSource      = ''
+    }
+    for ($lineIndex = 1; $lineIndex -lt @($block).Count; $lineIndex++) {
+        $fieldMatch = [regex]::Match([string]$block[$lineIndex], '^(?<label>[^:]+):\s*(?<value>.*)$')
+        if (-not $fieldMatch.Success) { continue }
+        $label = $fieldMatch.Groups['label'].Value.Trim()
+        $value = $fieldMatch.Groups['value'].Value.Trim()
+        switch ($label.ToLowerInvariant()) {
+            'version' { $details.Version = $value }
+            'product code' { $details.ProductCode = $value }
+            'installer category' { $details.InstallerCategory = $value }
+            'installed location' { $details.InstalledLocation = $value }
+            'local identifier' { $details.LocalIdentifier = $value }
+            'origin source' { $details.OriginSource = $value }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$details.Id)) {
+        [void]$result.Add($details)
+    }
+}
+return @($result.ToArray())
+}
+
+function Invoke-WmtWingetDetailsCommand {
+param(
+    [string]$Arguments,
+    [int]$TimeoutMilliseconds = 15000
+)
+$wingetPath = "winget.exe"
+$process = $null
+$stdoutTask = $null
+$stderrTask = $null
+try {
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $wingetPath
+    $startInfo.Arguments = $Arguments
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    try { $startInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+    try { $startInfo.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    if (-not $process) { throw 'winget could not be started.' }
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    $timeoutMilliseconds = [Math]::Max(1000, [int]$TimeoutMilliseconds)
+    # Keep the WPF dispatcher responsive while WinGet gathers details. A slow
+    # source must not freeze the window before the process dialog can be shown.
+    $exited = Wait-WmtProcessExitResponsive -Process $process -TimeoutMilliseconds $timeoutMilliseconds
+    if (-not $exited) {
+        try { $process.Kill() } catch {}
+        try { [void]$process.WaitForExit(2000) } catch {}
+        throw "winget list --details timed out after $([int][Math]::Ceiling($timeoutMilliseconds / 1000.0)) seconds."
+    }
+    try { $process.WaitForExit() } catch {}
+    $stdout = ""
+    $stderr = ""
+    if ($stdoutTask) { try { $stdout = $stdoutTask.GetAwaiter().GetResult() } catch {} }
+    if ($stderrTask) { try { $stderr = $stderrTask.GetAwaiter().GetResult() } catch {} }
+    if ($process.ExitCode -ne 0) {
+        $errorText = $stderr.Trim()
+        if ([string]::IsNullOrWhiteSpace($errorText)) { $errorText = $stdout.Trim() }
+        if ([string]::IsNullOrWhiteSpace($errorText)) { $errorText = "exit code $($process.ExitCode)" }
+        throw "winget list --details failed: $errorText"
+    }
+    return $stdout
+}
+finally {
+    try { if ($process) { $process.Dispose() } } catch {}
+}
+}
+
+function Get-WmtUpdateWingetPackageDetails {
+param([string[]]$PackageIds = @())
+$requestedIds = New-Object System.Collections.Generic.List[string]
+foreach ($packageId in @($PackageIds)) {
+    $candidate = ([string]$packageId).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($candidate) -and -not $requestedIds.Contains($candidate)) {
+        [void]$requestedIds.Add($candidate)
+    }
+}
+if ($requestedIds.Count -eq 0) { return @() }
+
+$parsedDetails = New-Object System.Collections.Generic.List[object]
+$batchError = ""
+# Bound the complete details lookup, including exact-id retries. This keeps the
+# manual update path responsive even when several package ids are missing from
+# a partial aggregate listing.
+$detailsLookupDeadline = [DateTime]::UtcNow.AddSeconds(20)
+try {
+    $aggregateTimeoutMilliseconds = [int][Math]::Max(
+        1000,
+        [Math]::Min(15000, ($detailsLookupDeadline - [DateTime]::UtcNow).TotalMilliseconds)
+    )
+    $batchText = Invoke-WmtWingetDetailsCommand `
+        -Arguments 'list --source winget --details --output-locale en-US --accept-source-agreements --disable-interactivity' `
+        -TimeoutMilliseconds $aggregateTimeoutMilliseconds
+    foreach ($detail in @(ConvertFrom-WmtWingetDetailsText -Text $batchText)) {
+        [void]$parsedDetails.Add($detail)
+    }
+}
+catch { $batchError = $_.Exception.Message }
+
+# Retry every requested id that is missing from the aggregate output. WinGet
+# can return a successful but partial listing when one source entry is slow
+# or malformed. Exact-id retries preserve authoritative package-id matching
+# and use a bounded total budget so preflight cannot stall for minutes.
+$parsedIdSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($detail in $parsedDetails) {
+    if ($null -eq $detail) { continue }
+    $detailId = ([string]$detail.Id).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($detailId)) { [void]$parsedIdSet.Add($detailId) }
+}
+$missingRequestedIds = @($requestedIds | Where-Object { -not $parsedIdSet.Contains([string]$_) })
+$exactRetryDeadline = [DateTime]::UtcNow.AddSeconds(15)
+if ($exactRetryDeadline -gt $detailsLookupDeadline) { $exactRetryDeadline = $detailsLookupDeadline }
+foreach ($requestedId in @($missingRequestedIds)) {
+    if ($requestedId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { continue }
+    $remainingMilliseconds = [int]($exactRetryDeadline - [DateTime]::UtcNow).TotalMilliseconds
+    if ($remainingMilliseconds -lt 1000) { break }
+    try {
+        $exactText = Invoke-WmtWingetDetailsCommand `
+            -Arguments "list --id `"$requestedId`" --exact --source winget --details --output-locale en-US --accept-source-agreements --disable-interactivity" `
+            -TimeoutMilliseconds ([Math]::Min(5000, $remainingMilliseconds))
+        foreach ($detail in @(ConvertFrom-WmtWingetDetailsText -Text $exactText)) {
+            [void]$parsedDetails.Add($detail)
+        }
+    }
+    catch {}
+}
+if ($parsedDetails.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($batchError)) {
+    throw $batchError
+}
+
+$requestedIdSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($requestedId in @($requestedIds)) { [void]$requestedIdSet.Add([string]$requestedId) }
+$result = New-Object System.Collections.Generic.List[object]
+foreach ($detail in $parsedDetails) {
+    if ($null -eq $detail) { continue }
+    $detailId = ([string]$detail.Id).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($detailId) -and $requestedIdSet.Contains($detailId)) {
+        [void]$result.Add($detail)
+    }
+}
+return @($result.ToArray())
+}
+
+function Get-WmtUpdateMsiExecutablePaths {
+param([string]$ProductCode)
+$product = ([string]$ProductCode).Trim()
+if ($product -notmatch '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$') {
+    throw 'The MSI product code is not a GUID.'
+}
+
+$installer = $null
+$database = $null
+$componentView = $null
+$fileView = $null
+try {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $installerType = $installer.GetType()
+    $localPackage = [string]$installer.ProductInfo($product, 'LocalPackage')
+    if ([string]::IsNullOrWhiteSpace($localPackage)) {
+        throw "Windows Installer did not provide a cached package for $product."
+    }
+    $database = $installerType.InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($localPackage, 0))
+
+    $componentIds = @{}
+    $componentView = $database.GetType().InvokeMember(
+        'OpenView',
+        'InvokeMethod',
+        $null,
+        $database,
+        @('SELECT `Component`,`ComponentId` FROM `Component`')
+    )
+    $componentView.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $componentView, $null) | Out-Null
+    while ($record = $componentView.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $componentView, $null)) {
+        $componentKey = [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 1)
+        $componentId = [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 2)
+        if (-not [string]::IsNullOrWhiteSpace($componentKey) -and -not [string]::IsNullOrWhiteSpace($componentId)) {
+            $componentIds[$componentKey] = $componentId
+        }
+    }
+
+    $paths = New-Object System.Collections.Generic.List[string]
+    $fileView = $database.GetType().InvokeMember(
+        'OpenView',
+        'InvokeMethod',
+        $null,
+        $database,
+        @('SELECT `File`,`FileName`,`Component_` FROM `File`')
+    )
+    $fileView.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $fileView, $null) | Out-Null
+    while ($record = $fileView.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $fileView, $null)) {
+        $fileKey = [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 1)
+        $fileName = [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 2)
+        $componentKey = [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 3)
+        $fileCandidates = @($fileKey) + @(([string]$fileName) -split '\|')
+        $isExecutable = $false
+        foreach ($fileCandidate in @($fileCandidates)) {
+            if ([IO.Path]::GetExtension([string]$fileCandidate) -match '^\.(exe|com)$') {
+                $isExecutable = $true
+                break
+            }
+        }
+        if (-not $isExecutable -or -not $componentIds.ContainsKey($componentKey)) { continue }
+
+        $componentPath = ""
+        try {
+            $componentPath = [string]$installerType.InvokeMember(
+                'ComponentPath',
+                'GetProperty',
+                $null,
+                $installer,
+                @($product, [string]$componentIds[$componentKey])
+            )
+        }
+        catch { continue }
+        $componentPath = ([string]$componentPath).Trim()
+        if ([string]::IsNullOrWhiteSpace($componentPath) -or -not [IO.Path]::IsPathRooted($componentPath)) { continue }
+
+        $candidatePaths = New-Object System.Collections.Generic.List[string]
+        [void]$candidatePaths.Add($componentPath)
+        if ([IO.Path]::GetExtension($componentPath) -notmatch '^\.(exe|com)$') {
+            $componentDirectory = [IO.Path]::GetDirectoryName($componentPath)
+            if (-not [string]::IsNullOrWhiteSpace($componentDirectory)) {
+                foreach ($fileCandidate in @($fileCandidates)) {
+                    if ([IO.Path]::GetExtension([string]$fileCandidate) -notmatch '^\.(exe|com)$') { continue }
+                    [void]$candidatePaths.Add((Join-Path $componentDirectory ([string]$fileCandidate)))
+                }
+            }
+        }
+        foreach ($candidatePath in @($candidatePaths)) {
+            try {
+                if (Test-Path -LiteralPath $candidatePath -PathType Leaf) {
+                    $fullPath = [IO.Path]::GetFullPath($candidatePath)
+                    if (-not $paths.Contains($fullPath)) { [void]$paths.Add($fullPath) }
+                }
+            }
+            catch {}
+        }
+    }
+
+    if ($paths.Count -eq 0) {
+        throw "No installed executable component could be resolved for MSI product $product."
+    }
+    return @($paths.ToArray())
+}
+catch {
+    if ($_.Exception.Message -match '^(The MSI product code|Windows Installer did not provide|No installed executable component)') {
+        throw
+    }
+    throw "The MSI executable mapping could not be read for $product`: $($_.Exception.Message)"
+}
+finally {
+    try { if ($fileView) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($fileView) } } catch {}
+    try { if ($componentView) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($componentView) } } catch {}
+    try { if ($database) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database) } } catch {}
+    try { if ($installer) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer) } } catch {}
+}
+}
+
+function Get-WmtUpdatePackageMetadata {
+param(
+    $Item,
+    [object[]]$InstalledEntries = @(),
+    [string]$WingetPackageRoot = "",
+    [object[]]$WingetDetails = @(),
+    [string]$WingetDetailsError = ""
+)
+$directories = New-Object System.Collections.Generic.List[string]
+$executables = New-Object System.Collections.Generic.List[string]
+$source = ""
+$id = ""
+$name = ""
+try { if ($Item.PSObject.Properties["Source"]) { $source = ([string]$Item.Source).Trim() } } catch {}
+try { if ($Item.PSObject.Properties["Id"]) { $id = ([string]$Item.Id).Trim() } } catch {}
+try { if ($Item.PSObject.Properties["Name"]) { $name = ([string]$Item.Name).Trim() } } catch {}
+
+# This preflight deliberately uses installed WinGet paths only. Display names are
+# not treated as executable names, so an unrelated process with a similar name
+# cannot be selected for termination.
+if (($source.ToLowerInvariant() -ne 'winget') -or [string]::IsNullOrWhiteSpace($id)) {
+    return [PSCustomObject]@{
+        PackageKey       = Get-WmtUpdateItemKey -Item $Item
+        Source           = $source
+        Id               = $id
+        Name             = $name
+        ProductCode      = ''
+        InstallerCategory = ''
+        Directories      = @()
+        ExecutablePaths  = @()
+        MappingVerified  = $false
+        MappingError     = ''
+    }
+}
+
+$detailsRecords = New-Object System.Collections.Generic.List[object]
+foreach ($detail in @($WingetDetails)) {
+    if ($null -eq $detail) { continue }
+    $detailId = ([string]$detail.Id).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($detailId) -and
+        $detailId.Equals($id, [System.StringComparison]::OrdinalIgnoreCase)) {
+        [void]$detailsRecords.Add($detail)
+    }
+}
+$detailsProductCode = ""
+$detailsInstallerCategory = ""
+$detailsInstalledLocations = New-Object System.Collections.Generic.List[string]
+foreach ($detailsRecord in $detailsRecords) {
+    if ($null -eq $detailsRecord) { continue }
+    if ([string]::IsNullOrWhiteSpace($detailsProductCode)) {
+        try { $detailsProductCode = ([string]$detailsRecord.ProductCode).Trim() } catch {}
+    }
+    if ([string]::IsNullOrWhiteSpace($detailsInstallerCategory)) {
+        try { $detailsInstallerCategory = ([string]$detailsRecord.InstallerCategory).Trim().ToLowerInvariant() } catch {}
+    }
+    try {
+        $detailsInstalledLocation = ([string]$detailsRecord.InstalledLocation).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($detailsInstalledLocation) -and
+            -not $detailsInstalledLocations.Contains($detailsInstalledLocation)) {
+            [void]$detailsInstalledLocations.Add($detailsInstalledLocation)
+        }
+    }
+    catch {}
+}
+
+foreach ($directory in @(Get-WmtUpdateWingetPackageDirectories -PackageId $id -WingetPackageRoot $WingetPackageRoot)) {
+    if (-not $directories.Contains([string]$directory)) { [void]$directories.Add([string]$directory) }
+}
+
+foreach ($detailsInstalledLocation in @($detailsInstalledLocations)) {
+    try { $detailsInstalledLocation = [Environment]::ExpandEnvironmentVariables($detailsInstalledLocation).Trim() } catch {}
+    if (-not [string]::IsNullOrWhiteSpace($detailsInstalledLocation)) {
+        try {
+            $normalizedDetailsLocation = [IO.Path]::GetFullPath($detailsInstalledLocation).TrimEnd('\')
+            $rootPath = [IO.Path]::GetPathRoot($normalizedDetailsLocation).TrimEnd('\')
+            if (-not $normalizedDetailsLocation.Equals($rootPath, [System.StringComparison]::OrdinalIgnoreCase) -and
+                -not $directories.Contains($normalizedDetailsLocation)) {
+                [void]$directories.Add($normalizedDetailsLocation)
+            }
+        }
+        catch {}
+    }
+}
+
+foreach ($entry in @($InstalledEntries)) {
+    if ($null -eq $entry) { continue }
+    $productCode = ([string]$entry.ProductCode).Trim()
+    $uninstallString = ([string]$entry.UninstallString).Trim()
+    $uninstallProductCode = ""
+    $uninstallMsiProductCode = ""
+    $uninstallPackageIdentifier = ""
+    if (-not [string]::IsNullOrWhiteSpace($uninstallString)) {
+        $uninstallMatch = [regex]::Match(
+            $uninstallString,
+            '(?i)(?:--product-code(?:=|\s+))["'']?([^"''\s]+)'
+        )
+        if ($uninstallMatch.Success) { $uninstallProductCode = $uninstallMatch.Groups[1].Value.Trim() }
+        $uninstallIdMatch = [regex]::Match(
+            $uninstallString,
+            '(?i)(?:--id(?:=|\s+))["'']?([^"''\s]+)'
+        )
+        if ($uninstallIdMatch.Success) { $uninstallPackageIdentifier = $uninstallIdMatch.Groups[1].Value.Trim() }
+        $uninstallMsiMatch = [regex]::Match(
+            $uninstallString,
+            '(?i)(?:^|\s)/(?:x|i)\s+["'']?(\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\})'
+        )
+        if ($uninstallMsiMatch.Success) { $uninstallMsiProductCode = $uninstallMsiMatch.Groups[1].Value.Trim() }
+    }
+
+    $entryPackageIdentifier = ""
+    $entrySourceIdentifier = ""
+    try { if ($entry.PSObject.Properties["WinGetPackageIdentifier"]) { $entryPackageIdentifier = ([string]$entry.WinGetPackageIdentifier).Trim() } } catch {}
+    try { if ($entry.PSObject.Properties["WinGetSourceIdentifier"]) { $entrySourceIdentifier = ([string]$entry.WinGetSourceIdentifier).Trim() } } catch {}
+
+    $packageMatch = $false
+    if (-not [string]::IsNullOrWhiteSpace($entryPackageIdentifier)) {
+        # WinGet writes this exact package identifier even when the uninstall
+        # product code is a vendor GUID. It is the authoritative registry link.
+        $packageMatch = $entryPackageIdentifier.Equals($id, [System.StringComparison]::OrdinalIgnoreCase)
+    }
+    if (-not $packageMatch -and -not [string]::IsNullOrWhiteSpace($entrySourceIdentifier)) {
+        $expectedProductCode = $id + "_" + $entrySourceIdentifier
+        $packageMatch = (
+            (-not [string]::IsNullOrWhiteSpace($productCode) -and
+                $productCode.Equals($expectedProductCode, [System.StringComparison]::OrdinalIgnoreCase)) -or
+            (-not [string]::IsNullOrWhiteSpace($uninstallProductCode) -and
+                $uninstallProductCode.Equals($expectedProductCode, [System.StringComparison]::OrdinalIgnoreCase))
+        )
+    }
+    if (-not $packageMatch -and -not [string]::IsNullOrWhiteSpace($detailsProductCode)) {
+        # WinGet's exact product code links normal MSI and EXE registrations to
+        # the selected package id without consulting the display name.
+        $packageMatch = (
+            (-not [string]::IsNullOrWhiteSpace($productCode) -and
+                $productCode.Equals($detailsProductCode, [System.StringComparison]::OrdinalIgnoreCase)) -or
+            (-not [string]::IsNullOrWhiteSpace($uninstallMsiProductCode) -and
+                $uninstallMsiProductCode.Equals($detailsProductCode, [System.StringComparison]::OrdinalIgnoreCase)) -or
+            (-not [string]::IsNullOrWhiteSpace($uninstallProductCode) -and
+                $uninstallProductCode.Equals($detailsProductCode, [System.StringComparison]::OrdinalIgnoreCase))
+        )
+    }
+    if (-not $packageMatch -and
+        [string]::IsNullOrWhiteSpace($entryPackageIdentifier) -and
+        [string]::IsNullOrWhiteSpace($entrySourceIdentifier)) {
+        # Older WinGet registry entries may not have the explicit identifier
+        # fields. Recover an id only from the known WinGet source suffix and
+        # require an exact comparison; never use a package-id prefix.
+        $productPackageId = Get-WmtUpdateWingetPackageIdFromProductCode -ProductCode $productCode
+        $uninstallPackageId = Get-WmtUpdateWingetPackageIdFromProductCode -ProductCode $uninstallProductCode
+        $packageMatch = (
+            (-not [string]::IsNullOrWhiteSpace($productPackageId) -and
+                $productPackageId.Equals($id, [System.StringComparison]::OrdinalIgnoreCase)) -or
+            (-not [string]::IsNullOrWhiteSpace($uninstallPackageId) -and
+                $uninstallPackageId.Equals($id, [System.StringComparison]::OrdinalIgnoreCase)) -or
+            (-not [string]::IsNullOrWhiteSpace($uninstallPackageIdentifier) -and
+                $uninstallPackageIdentifier.Equals($id, [System.StringComparison]::OrdinalIgnoreCase))
+        )
+    }
+    if (-not $packageMatch) { continue }
+
+    $installLocation = ([string]$entry.InstallLocation).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($installLocation)) {
+        try { $installLocation = [Environment]::ExpandEnvironmentVariables($installLocation).Trim() } catch {}
+        if (-not [string]::IsNullOrWhiteSpace($installLocation)) {
+            try {
+                $normalizedInstallLocation = [IO.Path]::GetFullPath($installLocation).TrimEnd('\')
+                $rootPath = [IO.Path]::GetPathRoot($normalizedInstallLocation).TrimEnd('\')
+                if (-not $normalizedInstallLocation.Equals($rootPath, [System.StringComparison]::OrdinalIgnoreCase) -and
+                    -not $directories.Contains($normalizedInstallLocation)) {
+                    [void]$directories.Add($normalizedInstallLocation)
+                }
+            }
+            catch {}
+        }
+    }
+
+    # A registry icon identifies one exact executable. Do not treat its parent
+    # directory as an application root because that could match unrelated tools.
+    $iconExecutable = Get-WmtUpdateExecutablePathFromIcon -DisplayIcon ([string]$entry.DisplayIcon)
+    if (-not [string]::IsNullOrWhiteSpace($iconExecutable) -and -not $executables.Contains($iconExecutable)) {
+        [void]$executables.Add($iconExecutable)
+    }
+}
+
+$msiMappingError = ''
+if ($detailsInstallerCategory -eq 'msi') {
+    if ([string]::IsNullOrWhiteSpace($detailsProductCode)) {
+        $msiMappingError = 'WinGet did not report a product code for the MSI package.'
+    }
+    else {
+        try {
+            foreach ($msiExecutable in @(Get-WmtUpdateMsiExecutablePaths -ProductCode $detailsProductCode)) {
+                $normalizedMsiExecutable = [IO.Path]::GetFullPath([string]$msiExecutable)
+                if (-not $executables.Contains($normalizedMsiExecutable)) {
+                    [void]$executables.Add($normalizedMsiExecutable)
+                }
+            }
+        }
+        catch { $msiMappingError = $_.Exception.Message }
+    }
+}
+
+$mappingError = ''
+if (-not [string]::IsNullOrWhiteSpace($msiMappingError)) {
+    $mappingError = $msiMappingError
+}
+elseif ($directories.Count -eq 0 -and $executables.Count -eq 0) {
+    if ($detailsRecords.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($WingetDetailsError)) {
+        $mappingError = $WingetDetailsError
+    }
+    elseif ($detailsRecords.Count -eq 0) {
+        $mappingError = 'WinGet did not report an exact installed package record for this package id.'
+    }
+    else {
+        $mappingError = 'No exact installed executable path could be resolved for this WinGet package.'
+    }
+}
+
+return [PSCustomObject]@{
+    PackageKey        = Get-WmtUpdateItemKey -Item $Item
+    Source            = $source
+    Id                = $id
+    Name              = $name
+    ProductCode       = $detailsProductCode
+    InstallerCategory = $detailsInstallerCategory
+    Directories       = @($directories.ToArray())
+    ExecutablePaths   = @($executables.ToArray())
+    MappingVerified   = ([string]::IsNullOrWhiteSpace($mappingError) -and ($directories.Count -gt 0 -or $executables.Count -gt 0))
+    MappingError      = $mappingError
+}
+}
+
+function Test-WmtUpdatePathWithinDirectory {
+param(
+    [string]$Path,
+    [string]$Directory
+)
+if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($Directory)) { return $false }
+try {
+    $fullPath = [System.IO.Path]::GetFullPath($Path.Trim().Replace('/', '\'))
+    $fullDirectory = [System.IO.Path]::GetFullPath($Directory.Trim().Replace('/', '\')).TrimEnd('\')
+}
+catch { return $false }
+if ($fullPath.Equals($fullDirectory, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+return $fullPath.StartsWith($fullDirectory + '\', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-WmtUpdatePathEqual {
+param(
+    [string]$LeftPath,
+    [string]$RightPath
+)
+if ([string]::IsNullOrWhiteSpace($LeftPath) -or [string]::IsNullOrWhiteSpace($RightPath)) { return $false }
+try {
+    $fullLeft = [System.IO.Path]::GetFullPath($LeftPath.Trim().Replace('/', '\'))
+    $fullRight = [System.IO.Path]::GetFullPath($RightPath.Trim().Replace('/', '\'))
+}
+catch { return $false }
+return $fullLeft.Equals($fullRight, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-WmtUpdateProcessSnapshot {
+# A failed snapshot is not an empty process list. Let the preflight fail
+# closed rather than starting an update without blocker detection.
+return @(Get-CimInstance Win32_Process -ErrorAction Stop)
+}
+
+function Get-WmtUpdateProcessCreationTicks {
+param($Process)
+if ($null -eq $Process) { return [long]0 }
+try {
+    if ($Process.PSObject.Properties["CreationDate"] -and $Process.CreationDate) {
+        return [long]([datetime]$Process.CreationDate).ToUniversalTime().Ticks
+    }
+}
+catch {}
+return [long]0
+}
+
+function Test-WmtUpdateProcessIdentityPresent {
+param(
+    [object[]]$ProcessSnapshot,
+    [int]$ProcessId,
+    [string]$ExpectedPath = "",
+    [long]$ExpectedCreationTicks = 0
+)
+if ($ProcessId -le 0) { return $false }
+foreach ($process in @($ProcessSnapshot)) {
+    if ($null -eq $process) { continue }
+    $candidateId = 0
+    try { $candidateId = [int]$process.ProcessId } catch {}
+    if ($candidateId -ne $ProcessId) { continue }
+
+    $actualTicks = Get-WmtUpdateProcessCreationTicks -Process $process
+    if ($ExpectedCreationTicks -le 0 -or $actualTicks -le 0 -or $actualTicks -ne $ExpectedCreationTicks) {
+        continue
+    }
+
+    $actualPath = ""
+    try { if ($process.PSObject.Properties["ExecutablePath"]) { $actualPath = ([string]$process.ExecutablePath).Trim() } } catch {}
+    if ([string]::IsNullOrWhiteSpace($ExpectedPath) -or
+        [string]::IsNullOrWhiteSpace($actualPath) -or
+        -not (Test-WmtUpdatePathEqual -LeftPath $actualPath -RightPath $ExpectedPath)) {
+        continue
+    }
+    return $true
+}
+return $false
+}
+
+function Test-WmtUpdateProcessChildRelationship {
+param($ParentProcess, $ChildProcess)
+
+if ($null -eq $ParentProcess -or $null -eq $ChildProcess) { return $false }
+$parentId = 0
+$childId = 0
+try { $parentId = [int]$ParentProcess.ProcessId; $childId = [int]$ChildProcess.ProcessId } catch {}
+if ($parentId -le 0 -or $childId -le 0 -or $parentId -eq $childId) { return $false }
+$parentTicks = Get-WmtUpdateProcessCreationTicks -Process $ParentProcess
+$childTicks = Get-WmtUpdateProcessCreationTicks -Process $ChildProcess
+if ($parentTicks -le 0 -or $childTicks -le 0) { return $false }
+# A child cannot have started before its parent. This rejects stale parent
+# PID references after PID reuse instead of treating them as a live tree.
+return ($childTicks -ge $parentTicks)
+}
+
+function Get-WmtUpdateProtectedProcessIds {
+param(
+    [object[]]$ProcessSnapshot,
+    [int]$CurrentProcessId = 0
+)
+$protected = New-Object 'System.Collections.Generic.HashSet[int]'
+if ($CurrentProcessId -gt 0) { [void]$protected.Add($CurrentProcessId) }
+$byId = @{}
+foreach ($process in @($ProcessSnapshot)) {
+    if ($null -eq $process) { continue }
+    try { $byId[[int]$process.ProcessId] = $process } catch {}
+}
+$currentId = $CurrentProcessId
+$visitedAncestors = New-Object 'System.Collections.Generic.HashSet[int]'
+while ($currentId -gt 0 -and $byId.ContainsKey($currentId)) {
+    if (-not $visitedAncestors.Add([int]$currentId)) { break }
+    [void]$protected.Add($currentId)
+    $parentId = 0
+    try { $parentId = [int]$byId[$currentId].ParentProcessId } catch {}
+    if ($parentId -eq $currentId -or $parentId -le 0) { break }
+    $currentId = $parentId
+}
+# WMT-owned child processes are helpers, not update blockers. Protect them as
+# well so an approved application-tree termination cannot stop WMT itself.
+if ($CurrentProcessId -gt 0) {
+    foreach ($descendantId in @(Get-WmtUpdateDescendantProcessIds -RootProcessId $CurrentProcessId -ProcessSnapshot $ProcessSnapshot)) {
+        [void]$protected.Add([int]$descendantId)
+    }
+}
+return @($protected)
+}
+
+function Get-WmtUpdateDescendantProcessIds {
+param(
+    [int]$RootProcessId,
+    [object[]]$ProcessSnapshot
+)
+$processById = @{}
+foreach ($process in @($ProcessSnapshot)) {
+    if ($null -eq $process) { continue }
+    try { $processById[[int]$process.ProcessId] = $process } catch {}
+}
+$childrenByParent = @{}
+foreach ($process in @($ProcessSnapshot)) {
+    if ($null -eq $process) { continue }
+    $processId = 0
+    $parentId = 0
+    try { $processId = [int]$process.ProcessId; $parentId = [int]$process.ParentProcessId } catch {}
+    if ($processId -le 0 -or $parentId -le 0) { continue }
+    if (-not $processById.ContainsKey($parentId)) { continue }
+    if (-not (Test-WmtUpdateProcessChildRelationship `
+            -ParentProcess $processById[$parentId] `
+            -ChildProcess $process)) {
+        continue
+    }
+    if (-not $childrenByParent.ContainsKey($parentId)) {
+        $childrenByParent[$parentId] = New-Object System.Collections.Generic.List[int]
+    }
+    [void]$childrenByParent[$parentId].Add($processId)
+}
+$pending = New-Object System.Collections.Generic.Queue[int]
+$seen = New-Object 'System.Collections.Generic.HashSet[int]'
+if ($childrenByParent.ContainsKey($RootProcessId)) {
+    foreach ($childId in @($childrenByParent[$RootProcessId])) { $pending.Enqueue([int]$childId) }
+}
+$result = New-Object System.Collections.Generic.List[int]
+while ($pending.Count -gt 0) {
+    $processId = $pending.Dequeue()
+    if (-not $seen.Add($processId)) { continue }
+    [void]$result.Add([int]$processId)
+    if ($childrenByParent.ContainsKey($processId)) {
+        foreach ($childId in @($childrenByParent[$processId])) { $pending.Enqueue([int]$childId) }
+    }
+}
+return @($result.ToArray())
+}
+
+function Get-WmtUpdateDisconnectedDescendantProcessIds {
+param(
+    [int]$RootProcessId,
+    [int[]]$KnownProcessIds = @(),
+    [object[]]$ProcessSnapshot = @()
+)
+$knownIds = New-Object 'System.Collections.Generic.HashSet[int]'
+if ($RootProcessId -gt 0) { [void]$knownIds.Add($RootProcessId) }
+foreach ($knownProcessId in @($KnownProcessIds)) {
+    $knownProcessIdValue = [int]$knownProcessId
+    if ($knownProcessIdValue -gt 0) { [void]$knownIds.Add($knownProcessIdValue) }
+}
+
+$childrenByParent = @{}
+foreach ($process in @($ProcessSnapshot)) {
+    if ($null -eq $process) { continue }
+    $processId = 0
+    $parentId = 0
+    try { $processId = [int]$process.ProcessId; $parentId = [int]$process.ParentProcessId } catch {}
+    if ($processId -le 0 -or $processId -eq $RootProcessId) { continue }
+    if (-not $childrenByParent.ContainsKey($parentId)) {
+        $childrenByParent[$parentId] = New-Object System.Collections.Generic.List[int]
+    }
+    [void]$childrenByParent[$parentId].Add($processId)
+}
+
+# Seed every process whose recorded parent belongs to the known tree. This is
+# intentionally conservative: if an intermediate parent exited during
+# taskkill, a surviving grandchild can no longer be found by walking from the
+# killed root, but its parent id still proves membership in that tree.
+$pending = New-Object System.Collections.Generic.Queue[int]
+foreach ($parentId in @($knownIds)) {
+    if (-not $childrenByParent.ContainsKey($parentId)) { continue }
+    foreach ($childId in @($childrenByParent[$parentId])) { $pending.Enqueue([int]$childId) }
+}
+$seen = New-Object 'System.Collections.Generic.HashSet[int]'
+$result = New-Object System.Collections.Generic.List[int]
+while ($pending.Count -gt 0) {
+    $processId = $pending.Dequeue()
+    if (-not $seen.Add($processId)) { continue }
+    [void]$result.Add([int]$processId)
+    [void]$knownIds.Add([int]$processId)
+    if ($childrenByParent.ContainsKey($processId)) {
+        foreach ($childId in @($childrenByParent[$processId])) { $pending.Enqueue([int]$childId) }
+    }
+}
+return @($result.ToArray())
+}
+
+function Test-WmtUpdateBlockerTreeTerminationSafety {
+param(
+    [int]$RootProcessId,
+    [string]$RootExpectedPath,
+    [long]$RootExpectedCreationTicks,
+    [object[]]$ProcessSnapshot = @(),
+    [object[]]$KnownDependentProcesses = @(),
+    [int[]]$ProtectedProcessIds = @()
+)
+
+$processById = @{}
+foreach ($process in @($ProcessSnapshot)) {
+    if ($null -eq $process) { continue }
+    try { $processById[[int]$process.ProcessId] = $process } catch {}
+}
+if (-not $processById.ContainsKey($RootProcessId)) {
+    return [PSCustomObject]@{ Safe = $false; Error = 'The process root is no longer present.'; DescendantProcessIds = @() }
+}
+if (-not (Test-WmtUpdateProcessIdentityPresent `
+        -ProcessSnapshot $ProcessSnapshot `
+        -ProcessId $RootProcessId `
+        -ExpectedPath $RootExpectedPath `
+        -ExpectedCreationTicks $RootExpectedCreationTicks)) {
+    return [PSCustomObject]@{ Safe = $false; Error = 'The process root identity could not be verified.'; DescendantProcessIds = @() }
+}
+
+$expectedDependentsById = @{}
+foreach ($dependent in @($KnownDependentProcesses)) {
+    if ($null -eq $dependent) { continue }
+    $dependentId = 0
+    try { $dependentId = [int]$dependent.ProcessId } catch {}
+    if ($dependentId -gt 0 -and -not $expectedDependentsById.ContainsKey($dependentId)) {
+        $expectedDependentsById[$dependentId] = $dependent
+    }
+}
+
+$rawChildrenByParent = @{}
+foreach ($process in @($ProcessSnapshot)) {
+    if ($null -eq $process) { continue }
+    $processId = 0
+    $parentId = 0
+    try { $processId = [int]$process.ProcessId; $parentId = [int]$process.ParentProcessId } catch {}
+    if ($processId -le 0 -or $parentId -le 0) { continue }
+    if (-not $rawChildrenByParent.ContainsKey($parentId)) {
+        $rawChildrenByParent[$parentId] = New-Object System.Collections.Generic.List[int]
+    }
+    [void]$rawChildrenByParent[$parentId].Add($processId)
+}
+
+$pending = New-Object System.Collections.Generic.Queue[int]
+$pending.Enqueue($RootProcessId)
+$visited = New-Object 'System.Collections.Generic.HashSet[int]'
+$descendantIds = New-Object System.Collections.Generic.List[int]
+while ($pending.Count -gt 0) {
+    $parentId = [int]$pending.Dequeue()
+    if (-not $visited.Add([int]$parentId)) {
+        return [PSCustomObject]@{ Safe = $false; Error = 'The process tree contains a parent/child cycle.'; DescendantProcessIds = @($descendantIds.ToArray()) }
+    }
+    if (-not $rawChildrenByParent.ContainsKey($parentId)) { continue }
+    $parentProcess = $processById[$parentId]
+    foreach ($childId in @($rawChildrenByParent[$parentId])) {
+        $childId = [int]$childId
+        if ($visited.Contains($childId)) {
+            return [PSCustomObject]@{ Safe = $false; Error = 'The process tree contains a parent/child cycle.'; DescendantProcessIds = @($descendantIds.ToArray()) }
+        }
+        if (-not $processById.ContainsKey($childId)) { continue }
+        $childProcess = $processById[$childId]
+        if (-not (Test-WmtUpdateProcessChildRelationship -ParentProcess $parentProcess -ChildProcess $childProcess)) {
+            return [PSCustomObject]@{ Safe = $false; Error = 'A descendant has an invalid parent/start-time relationship; the process tree was not terminated.'; DescendantProcessIds = @($descendantIds.ToArray()) }
+        }
+        $childPath = ""
+        try { if ($childProcess.PSObject.Properties["ExecutablePath"]) { $childPath = ([string]$childProcess.ExecutablePath).Trim() } } catch {}
+        $childTicks = Get-WmtUpdateProcessCreationTicks -Process $childProcess
+        if ([string]::IsNullOrWhiteSpace($childPath) -or $childTicks -le 0) {
+            return [PSCustomObject]@{ Safe = $false; Error = 'A descendant process path or start time could not be verified; the process tree was not terminated.'; DescendantProcessIds = @($descendantIds.ToArray()) }
+        }
+        if ($ProtectedProcessIds -contains $childId) {
+            return [PSCustomObject]@{ Safe = $false; Error = 'A descendant is a protected WMT process; the process tree was not terminated.'; DescendantProcessIds = @($descendantIds.ToArray()) }
+        }
+        if ($expectedDependentsById.ContainsKey($childId)) {
+            $expectedDependent = $expectedDependentsById[$childId]
+            $expectedPath = ([string]$expectedDependent.ExecutablePath).Trim()
+            $expectedTicks = [long]0
+            try { if ($expectedDependent.PSObject.Properties["CreationTicks"]) { $expectedTicks = [long]$expectedDependent.CreationTicks } } catch {}
+            if (-not (Test-WmtUpdateProcessIdentityPresent `
+                    -ProcessSnapshot $ProcessSnapshot `
+                    -ProcessId $childId `
+                    -ExpectedPath $expectedPath `
+                    -ExpectedCreationTicks $expectedTicks)) {
+                return [PSCustomObject]@{ Safe = $false; Error = 'A descendant PID was reused or changed identity; the process tree was not terminated.'; DescendantProcessIds = @($descendantIds.ToArray()) }
+            }
+        }
+        [void]$descendantIds.Add([int]$childId)
+        $pending.Enqueue([int]$childId)
+    }
+}
+
+return [PSCustomObject]@{ Safe = $true; Error = ''; DescendantProcessIds = @($descendantIds.ToArray()) }
+}
+
+function Get-WmtRunningUpdateBlockers {
+param(
+    [object[]]$Items,
+    [object[]]$ProcessSnapshot = @(),
+    [object[]]$InstalledEntries = @(),
+    [string]$WingetPackageRoot = "",
+    [int]$CurrentProcessId = 0,
+    [object[]]$PackageMetadata = @()
+)
+$groups = @{}
+$processById = @{}
+$metadataByKey = @{}
+foreach ($packageMetadata in @($PackageMetadata)) {
+    if ($null -eq $packageMetadata) { continue }
+    $packageMetadataKey = ([string]$packageMetadata.PackageKey).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($packageMetadataKey) -and -not $metadataByKey.ContainsKey($packageMetadataKey)) {
+        $metadataByKey[$packageMetadataKey] = $packageMetadata
+    }
+}
+foreach ($process in @($ProcessSnapshot)) {
+    if ($null -eq $process) { continue }
+    try { $processById[[int]$process.ProcessId] = $process } catch {}
+}
+$protectedIds = @(Get-WmtUpdateProtectedProcessIds -ProcessSnapshot $ProcessSnapshot -CurrentProcessId $CurrentProcessId)
+
+foreach ($item in @($Items)) {
+    if ($null -eq $item) { continue }
+    $hasCustomCommand = $false
+    try { if ($item.PSObject.Properties["CustomUpdateCommand"]) { $hasCustomCommand = -not [string]::IsNullOrWhiteSpace([string]$item.CustomUpdateCommand) } } catch {}
+    if ($hasCustomCommand) { continue }
+    $itemKey = Get-WmtUpdateItemKey -Item $item
+    $metadata = $null
+    if ($metadataByKey.ContainsKey($itemKey)) { $metadata = $metadataByKey[$itemKey] }
+    else {
+        $metadata = Get-WmtUpdatePackageMetadata -Item $item -InstalledEntries $InstalledEntries -WingetPackageRoot $WingetPackageRoot
+    }
+    if ($null -eq $metadata) { continue }
+    try { if ($metadata.PSObject.Properties["MappingError"] -and -not [string]::IsNullOrWhiteSpace([string]$metadata.MappingError)) { continue } } catch {}
+    if (-not $metadata.Directories -and -not $metadata.ExecutablePaths) { continue }
+
+    foreach ($process in @($ProcessSnapshot)) {
+        if ($null -eq $process) { continue }
+        $processId = 0
+        try { $processId = [int]$process.ProcessId } catch {}
+        if ($processId -le 0 -or $protectedIds -contains $processId) { continue }
+        $executablePath = ""
+        try { if ($process.PSObject.Properties["ExecutablePath"]) { $executablePath = ([string]$process.ExecutablePath).Trim() } } catch {}
+        if ([string]::IsNullOrWhiteSpace($executablePath)) { continue }
+
+        $matched = $false
+        foreach ($executable in @($metadata.ExecutablePaths)) {
+            if (Test-WmtUpdatePathEqual -LeftPath $executablePath -RightPath $executable) {
+                $matched = $true
+                break
+            }
+        }
+        if (-not $matched) {
+            foreach ($directory in @($metadata.Directories)) {
+                if (Test-WmtUpdatePathWithinDirectory -Path $executablePath -Directory $directory) {
+                    $matched = $true
+                    break
+                }
+            }
+        }
+        if (-not $matched) { continue }
+
+        $groupKey = [string]$processId
+        if (-not $groups.ContainsKey($groupKey)) {
+            $groups[$groupKey] = [PSCustomObject]@{
+                ProcessId        = $processId
+                ProcessName      = [string]$process.Name
+                ExecutablePath   = $executablePath
+                CreationTicks    = Get-WmtUpdateProcessCreationTicks -Process $process
+                PackageKeys      = (New-Object System.Collections.Generic.List[string])
+                PackageNames     = (New-Object System.Collections.Generic.List[string])
+                PackageIds       = (New-Object System.Collections.Generic.List[string])
+                DependentProcessIds   = @()
+                DependentProcessNames = @()
+                DependentProcesses    = @()
+            }
+        }
+        $group = $groups[$groupKey]
+        if (-not $group.PackageKeys.Contains([string]$metadata.PackageKey)) {
+            [void]$group.PackageKeys.Add([string]$metadata.PackageKey)
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$metadata.Name) -and
+            -not $group.PackageNames.Contains([string]$metadata.Name)) {
+            [void]$group.PackageNames.Add([string]$metadata.Name)
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$metadata.Id) -and
+            -not $group.PackageIds.Contains([string]$metadata.Id)) {
+            [void]$group.PackageIds.Add([string]$metadata.Id)
+        }
+    }
+}
+
+# If two selected packages resolve to the same process tree, keep only the
+# ancestor root. Merge every removed group's package ownership into that root;
+# otherwise a descendant package could be allowed while its process stays open.
+$mergedGroup = $true
+while ($mergedGroup) {
+    $mergedGroup = $false
+    foreach ($groupKey in @($groups.Keys)) {
+        $groupId = [int]$groupKey
+        $parentId = 0
+        try { $parentId = [int]$processById[$groupId].ParentProcessId } catch {}
+        $visitedParents = New-Object 'System.Collections.Generic.HashSet[int]'
+        while ($parentId -gt 0 -and $parentId -ne $groupId -and $visitedParents.Add([int]$parentId)) {
+            $parentKey = [string]$parentId
+            if ($groups.ContainsKey($parentKey)) {
+                $childGroup = $groups[$groupKey]
+                $ancestorGroup = $groups[$parentKey]
+                foreach ($packageKey in @($childGroup.PackageKeys)) {
+                    if (-not $ancestorGroup.PackageKeys.Contains([string]$packageKey)) {
+                        [void]$ancestorGroup.PackageKeys.Add([string]$packageKey)
+                    }
+                }
+                foreach ($packageName in @($childGroup.PackageNames)) {
+                    if (-not $ancestorGroup.PackageNames.Contains([string]$packageName)) {
+                        [void]$ancestorGroup.PackageNames.Add([string]$packageName)
+                    }
+                }
+                foreach ($packageIdValue in @($childGroup.PackageIds)) {
+                    if (-not $ancestorGroup.PackageIds.Contains([string]$packageIdValue)) {
+                        [void]$ancestorGroup.PackageIds.Add([string]$packageIdValue)
+                    }
+                }
+                $groups.Remove($groupKey)
+                $mergedGroup = $true
+                break
+            }
+            $nextParent = 0
+            try { $nextParent = [int]$processById[$parentId].ParentProcessId } catch {}
+            if ($nextParent -eq $parentId) { break }
+            $parentId = $nextParent
+        }
+        if ($mergedGroup) { break }
+    }
+}
+
+$result = New-Object System.Collections.Generic.List[object]
+foreach ($group in @($groups.Values)) {
+    $dependentIds = @(Get-WmtUpdateDescendantProcessIds -RootProcessId ([int]$group.ProcessId) -ProcessSnapshot $ProcessSnapshot)
+    $dependentNames = New-Object System.Collections.Generic.List[string]
+    $dependentProcesses = New-Object System.Collections.Generic.List[object]
+    foreach ($process in @($ProcessSnapshot)) {
+        if ($null -eq $process) { continue }
+        $processId = 0
+        try { $processId = [int]$process.ProcessId } catch {}
+        if ($dependentIds -contains $processId) {
+            $processName = [string]$process.Name
+            $processPath = ""
+            try { if ($process.PSObject.Properties["ExecutablePath"]) { $processPath = ([string]$process.ExecutablePath).Trim() } } catch {}
+            if (-not [string]::IsNullOrWhiteSpace($processName) -and -not $dependentNames.Contains($processName)) {
+                [void]$dependentNames.Add($processName)
+            }
+            [void]$dependentProcesses.Add([PSCustomObject]@{
+                ProcessId      = $processId
+                ProcessName    = $processName
+                ExecutablePath = $processPath
+                CreationTicks  = Get-WmtUpdateProcessCreationTicks -Process $process
+            })
+        }
+    }
+    $group.DependentProcessIds = $dependentIds
+    $group.DependentProcessNames = @($dependentNames.ToArray())
+    $group.DependentProcesses = @($dependentProcesses.ToArray())
+    [void]$result.Add($group)
+}
+return @($result.ToArray() | Sort-Object ProcessId)
+}
+
+function Get-WmtUpdateBlockerMessage {
+param([object[]]$Blockers)
+$lines = New-Object System.Collections.Generic.List[string]
+[void]$lines.Add('The following running application may prevent the selected update(s):')
+foreach ($blocker in @($Blockers | Sort-Object ProcessId)) {
+    $packageNames = @($blocker.PackageNames | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Sort-Object -Unique)
+    $packageIds = @($blocker.PackageIds | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Sort-Object -Unique)
+    $packageText = if ($packageNames.Count -gt 0) { $packageNames -join ', ' } else { 'Selected package' }
+    if ($packageIds.Count -gt 0) { $packageText = "$packageText [$($packageIds -join ', ')]" }
+    [void]$lines.Add('')
+    [void]$lines.Add("- Package: $packageText")
+    [void]$lines.Add("  Process: $($blocker.ProcessName) (PID $($blocker.ProcessId))")
+    [void]$lines.Add("  Path: $($blocker.ExecutablePath)")
+    $dependentProcesses = @($blocker.DependentProcesses)
+    if ($dependentProcesses.Count -gt 0) {
+        [void]$lines.Add("  Dependent processes: $($dependentProcesses.Count)")
+        foreach ($dependent in $dependentProcesses) {
+            $dependentPath = ([string]$dependent.ExecutablePath).Trim()
+            $pathText = if (-not [string]::IsNullOrWhiteSpace($dependentPath)) { " - $dependentPath" } else { "" }
+            [void]$lines.Add("    - $($dependent.ProcessName) (PID $($dependent.ProcessId))$pathText")
+        }
+    }
+}
+[void]$lines.Add('')
+[void]$lines.Add('Close these process trees now and continue? Unsaved work in the affected applications may be lost.')
+[void]$lines.Add('Choose No to leave them running and skip the affected update(s).')
+return ($lines -join [Environment]::NewLine)
+}
+
+function New-WmtRunningApplicationDialog {
+param([object[]]$Blockers)
+
+# A native MessageBox renders the complete process list as one TextBlock. Large
+# trees then become expensive to measure and redraw while scrolling. Keep one
+# lightweight, virtualized ListView row per process instead.
+$dialogRows = New-Object System.Collections.Generic.List[object]
+foreach ($blocker in @($Blockers | Sort-Object ProcessId)) {
+    $packageNames = @($blocker.PackageNames | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Sort-Object -Unique)
+    $packageIds = @($blocker.PackageIds | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Sort-Object -Unique)
+    $packageText = if ($packageNames.Count -gt 0) { $packageNames -join ', ' } else { 'Selected package' }
+    if ($packageIds.Count -gt 0) { $packageText = "$packageText [$($packageIds -join ', ')]" }
+
+    $rootProcessText = "$($blocker.ProcessName) (PID $($blocker.ProcessId))"
+    [void]$dialogRows.Add([PSCustomObject]@{
+        RoleText    = 'Running application'
+        PackageText = $packageText
+        ProcessText = $rootProcessText
+        PathText    = ([string]$blocker.ExecutablePath).Trim()
+    })
+
+    # Keep every process in its own bounded row. A single row containing the
+    # complete dependency text can still become very expensive to measure when
+    # one application owns hundreds of descendants.
+    foreach ($dependent in @($blocker.DependentProcesses | Sort-Object ProcessId)) {
+        $dependentPath = ([string]$dependent.ExecutablePath).Trim()
+        [void]$dialogRows.Add([PSCustomObject]@{
+            RoleText    = "Dependent of $rootProcessText"
+            PackageText = $packageText
+            ProcessText = "$($dependent.ProcessName) (PID $($dependent.ProcessId))"
+            PathText    = $dependentPath
+        })
+    }
+}
+
+[xml]$dialogXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Running Application Detected" Width="900" Height="640" MinWidth="720" MinHeight="460"
+    WindowStartupLocation="CenterOwner" ResizeMode="CanResize" ShowInTaskbar="False"
+    Background="{DynamicResource BgDark}" Foreground="{DynamicResource TextPrimary}"
+    FontFamily="Segoe UI Variable Display, Segoe UI, Arial" FontSize="13">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0" Margin="0,0,0,12">
+            <TextBlock Text="Running applications may prevent the selected WinGet updates."
+                       FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap"/>
+            <TextBlock Text="Skip is the safe default. You can also force-close the affected process trees, or attempt the installers while the applications remain open. An attempted update that fails is reported in the Update panel."
+                       Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,5,0,0"/>
+        </StackPanel>
+        <ListView Name="lstRunningApplications" Grid.Row="1" Margin="0,0,0,14"
+                  Background="{DynamicResource BgDark}" Foreground="{DynamicResource TextPrimary}"
+                  BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                  ScrollViewer.CanContentScroll="True" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                  VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
+                  VirtualizingPanel.ScrollUnit="Pixel" AlternationCount="2">
+            <ListView.ItemTemplate>
+                <DataTemplate>
+                    <Border Margin="2" Padding="10,7">
+                        <Grid>
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="220"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="{Binding RoleText}"
+                                       Margin="0,0,8,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                       ToolTip="{Binding RoleText}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding ProcessText}"
+                                       Margin="0,0,8,0" FontWeight="SemiBold" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                       ToolTip="{Binding ProcessText}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="2" Text="{Binding PackageText}"
+                                       TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                       ToolTip="{Binding PackageText}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Text="{Binding PathText}"
+                                       Margin="0,4,0,0" Foreground="{DynamicResource TextSecondary}"
+                                       TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                       ToolTip="{Binding PathText}"/>
+                        </Grid>
+                    </Border>
+                </DataTemplate>
+            </ListView.ItemTemplate>
+        </ListView>
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Name="btnSkipRunningApplications" Content="Skip affected updates" MinWidth="150" Margin="0,0,8,0" IsDefault="True" IsCancel="True"
+                    ToolTip="Leave the applications running and skip only the affected updates."/>
+            <Button Name="btnAttemptRunningApplications" Content="Attempt update anyway" MinWidth="160" Margin="0,0,8,0"
+                    ToolTip="Run the installers without closing the applications. The installer may fail if files are in use."/>
+            <Button Name="btnCloseRunningApplications" Content="Close apps &#38; update" MinWidth="150"
+                    ToolTip="Force-close each affected process tree, then continue. Unsaved work may be lost."/>
+        </StackPanel>
+    </Grid>
+</Window>
+"@
+
+$dialog = New-WmtWindowFromFullXaml -Xaml $dialogXaml -NoOwner
+if ($window -and $window.IsVisible) {
+    $dialog.Owner = $window
+    $dialog.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterOwner
+}
+else {
+    $dialog.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen
+    $dialog.ShowInTaskbar = $true
+    $dialog.Topmost = $true
+}
+$dialog.FindName('lstRunningApplications').ItemsSource = @($dialogRows.ToArray())
+
+$skipButton = $dialog.FindName('btnSkipRunningApplications')
+$attemptButton = $dialog.FindName('btnAttemptRunningApplications')
+$closeButton = $dialog.FindName('btnCloseRunningApplications')
+try { Set-WmtThemedBrush -Object $attemptButton -Property ([System.Windows.Controls.Control]::BackgroundProperty) -ColorOrKey 'Accent' } catch {}
+try { Set-WmtThemedBrush -Object $attemptButton -Property ([System.Windows.Controls.Control]::ForegroundProperty) -ColorOrKey 'AccentText' } catch {}
+try { Set-WmtThemedBrush -Object $closeButton -Property ([System.Windows.Controls.Control]::BorderBrushProperty) -ColorOrKey 'Danger' } catch {}
+
+$skipButton.Add_Click({ param($s, $e) $null = $s; $null = $e; $dialog.Tag = 'Skip'; $dialog.Close() }.GetNewClosure())
+$attemptButton.Add_Click({ param($s, $e) $null = $s; $null = $e; $dialog.Tag = 'Attempt'; $dialog.Close() }.GetNewClosure())
+$closeButton.Add_Click({ param($s, $e) $null = $s; $null = $e; $dialog.Tag = 'Terminate'; $dialog.Close() }.GetNewClosure())
+$dialog.Add_Closing({ param($s, $e) $null = $s; if ([string]::IsNullOrWhiteSpace([string]$s.Tag)) { $s.Tag = 'Skip' }; $null = $e }.GetNewClosure())
+$dialog.Add_KeyDown({
+    param($s, $e)
+    if ($e.Key -eq [System.Windows.Input.Key]::Escape) {
+        $s.Tag = 'Skip'
+        $s.Close()
+        $e.Handled = $true
+    }
+}.GetNewClosure())
+$dialog.Add_ContentRendered({
+    try { [void]$skipButton.Focus() } catch {}
+    try { [void]$dialog.Activate() } catch {}
+}.GetNewClosure())
+
+return $dialog
+}
+
+function Show-WmtRunningApplicationDialog {
+param([object[]]$Blockers)
+
+$dialog = New-WmtRunningApplicationDialog -Blockers $Blockers
+[void]$dialog.ShowDialog()
+$decision = ([string]$dialog.Tag).Trim()
+if ([string]::IsNullOrWhiteSpace($decision)) { $decision = 'Skip' }
+return $decision
+}
+
+function Add-WmtUpdateCompletionIssue {
+param(
+    [string]$IssueKey,
+    [string]$Message,
+    [switch]$Failure,
+    [switch]$AttemptedFailure
+)
+
+$text = ([string]$Message).Trim()
+if ([string]::IsNullOrWhiteSpace($text)) { return }
+if ($AttemptedFailure) { $Failure = $true }
+if (-not $script:WingetActionCompletionIssues) {
+    $script:WingetActionCompletionIssues = New-Object System.Collections.Generic.List[string]
+}
+if (-not ($script:WingetActionIssueKeys -is [System.Collections.IDictionary])) {
+    $script:WingetActionIssueKeys = @{}
+}
+$key = ([string]$IssueKey).Trim()
+if (-not [string]::IsNullOrWhiteSpace($key)) {
+    if ($script:WingetActionIssueKeys.ContainsKey($key)) { return }
+    $script:WingetActionIssueKeys[$key] = $true
+}
+[void]$script:WingetActionCompletionIssues.Add($text)
+if ($Failure) {
+    if (-not $script:WingetActionFailureIssues) {
+        $script:WingetActionFailureIssues = New-Object System.Collections.Generic.List[string]
+    }
+    [void]$script:WingetActionFailureIssues.Add($text)
+}
+if ($AttemptedFailure) {
+    if (-not $script:WingetActionAttemptedFailureIssues) {
+        $script:WingetActionAttemptedFailureIssues = New-Object System.Collections.Generic.List[string]
+    }
+    if (-not $script:WingetActionAttemptedFailureIssues.Contains($text)) {
+        [void]$script:WingetActionAttemptedFailureIssues.Add($text)
+    }
+}
+}
+
+function Set-WmtUpdateLastResultUi {
+param(
+    [string]$ResultCode,
+    [string]$PackageName,
+    [int]$DoneIndex,
+    [int]$TotalCount,
+    [string]$Detail = "",
+    [switch]$Attempted
+)
+
+if (-not $lblWingetLastResult) { return }
+$detailText = ([string]$Detail).Trim()
+if ($detailText.Length -gt 700) { $detailText = $detailText.Substring(0, 700) + '...' }
+
+$isFailure = $ResultCode -in @("FAILED", "CANCELLED")
+if ($isFailure -and [string]::IsNullOrWhiteSpace($detailText)) {
+    $detailText = 'The provider reported an unsuccessful update without additional error detail.'
+}
+$retainedIssue = ""
+if ($isFailure -and -not [string]::IsNullOrWhiteSpace($detailText)) {
+    $issueKey = "$DoneIndex|$ResultCode|$PackageName"
+    Add-WmtUpdateCompletionIssue `
+        -IssueKey $issueKey `
+        -Message "${PackageName}: $detailText" `
+        -Failure `
+        -AttemptedFailure:$Attempted
+}
+elseif ($script:WingetActionFailureIssues -and $script:WingetActionFailureIssues.Count -gt 0) {
+    # A later success must not erase an earlier failure from the only visible
+    # result line. Prefer the most recent attempted-install failure because
+    # that is the error the user explicitly chose to run despite a blocker.
+    $preferredFailureList = $script:WingetActionAttemptedFailureIssues
+    if (-not $preferredFailureList -or $preferredFailureList.Count -eq 0) {
+        $preferredFailureList = $script:WingetActionFailureIssues
+    }
+    $retainedIssue = ([string]$preferredFailureList[$preferredFailureList.Count - 1]).Trim()
+    if ($retainedIssue.Length -gt 500) { $retainedIssue = $retainedIssue.Substring(0, 500) + '...' }
+}
+
+$text = "Last: [$ResultCode] $DoneIndex/$TotalCount - $PackageName"
+if (-not [string]::IsNullOrWhiteSpace($detailText)) { $text = "$text - $detailText" }
+if (-not [string]::IsNullOrWhiteSpace($retainedIssue)) {
+    $text = "$text - Previous issue: $retainedIssue"
+}
+
+$brush = [System.Windows.Media.Brushes]::LightGray
+switch ($ResultCode) {
+    "SUCCESS" { $brush = if ($retainedIssue) { [System.Windows.Media.Brushes]::Gold } else { [System.Windows.Media.Brushes]::LightGreen } }
+    "SKIPPED" { $brush = [System.Windows.Media.Brushes]::Gold }
+    "CANCELLED" { $brush = [System.Windows.Media.Brushes]::Orange }
+    "FAILED" { $brush = [System.Windows.Media.Brushes]::Tomato }
+}
+
+$lblWingetLastResult.Text = $text
+$lblWingetLastResult.Foreground = $brush
+$lblWingetLastResult.Visibility = "Visible"
+}
+
+function Set-WmtUpdateCompletionSummaryUi {
+param(
+    [int]$TotalCount = 0,
+    [int]$SuccessCount = 0,
+    [int]$SkippedCount = 0,
+    [int]$FailedCount = 0,
+    [int]$PreflightSkippedCount = 0,
+    [object[]]$Issues = @(),
+    [object[]]$FailureIssues = @(),
+    [object[]]$AttemptedFailureIssues = @()
+)
+
+if (-not $lblWingetLastResult) { return }
+$issueList = @($Issues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+$failureList = @($FailureIssues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+if ($failureList.Count -eq 0 -and $script:WingetActionFailureIssues -and $script:WingetActionFailureIssues.Count -gt 0) {
+    $failureList = @($script:WingetActionFailureIssues.ToArray())
+}
+$attemptedFailureList = @($AttemptedFailureIssues | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+if ($attemptedFailureList.Count -eq 0 -and $script:WingetActionAttemptedFailureIssues -and $script:WingetActionAttemptedFailureIssues.Count -gt 0) {
+    $attemptedFailureList = @($script:WingetActionAttemptedFailureIssues.ToArray())
+}
+$otherFailureList = @($failureList | Where-Object { -not $attemptedFailureList.Contains([string]$_) })
+$orderedFailureList = @($attemptedFailureList) + @($otherFailureList)
+$preflightText = if ($PreflightSkippedCount -gt 0) { ", $PreflightSkippedCount preflight-skipped" } else { "" }
+if ($orderedFailureList.Count -gt 0) {
+    if ($orderedFailureList.Count -eq 1) {
+        $failureText = [string]$orderedFailureList[0]
+        $failureLabel = if ($attemptedFailureList.Count -gt 0) { 'Attempted update error' } else { 'Last error' }
+    }
+    else {
+        $failureText = ($orderedFailureList -join ' | ')
+        $failureLabel = if ($attemptedFailureList.Count -gt 0) {
+            "$($orderedFailureList.Count) errors (attempted updates first)"
+        }
+        else {
+            "$($orderedFailureList.Count) errors"
+        }
+    }
+    if ($failureText.Length -gt 1800) { $failureText = $failureText.Substring(0, 1800) + '...' }
+    $text = "Completion: $SuccessCount succeeded, $FailedCount failed, $SkippedCount skipped$preflightText. ${failureLabel}: $failureText"
+    $brush = [System.Windows.Media.Brushes]::Tomato
+}
+elseif ($issueList.Count -gt 0) {
+    $lastIssue = [string]$issueList[$issueList.Count - 1]
+    if ($lastIssue.Length -gt 700) { $lastIssue = $lastIssue.Substring(0, 700) + '...' }
+    $text = "Completion: $SuccessCount succeeded, $SkippedCount skipped$preflightText. Last skipped update: $lastIssue"
+    $brush = [System.Windows.Media.Brushes]::Gold
+}
+elseif ($FailedCount -gt 0) {
+    $text = "Completion: $SuccessCount succeeded, $SkippedCount skipped$preflightText, $FailedCount failed."
+    $brush = [System.Windows.Media.Brushes]::Tomato
+}
+elseif ($SkippedCount -gt 0 -or $PreflightSkippedCount -gt 0) {
+    $text = "Completion: $SuccessCount succeeded, $SkippedCount skipped$preflightText."
+    $brush = [System.Windows.Media.Brushes]::Gold
+}
+else {
+    $text = "Completion: $SuccessCount succeeded, $SkippedCount skipped$preflightText, $FailedCount failed."
+    $brush = [System.Windows.Media.Brushes]::LightGreen
+}
+
+$lblWingetLastResult.Text = $text
+$lblWingetLastResult.Foreground = $brush
+$lblWingetLastResult.Visibility = 'Visible'
+}
+
+function Clear-WmtUpdateLastResultUi {
+param([switch]$Preserve)
+
+if (-not $lblWingetLastResult) { return }
+if ($Preserve) {
+    # The automatic verification scan must not erase a retained update error.
+    # Keep the current completion text visible until a later explicit action
+    # or manual scan replaces it.
+    if (-not [string]::IsNullOrWhiteSpace([string]$lblWingetLastResult.Text)) {
+        $lblWingetLastResult.Visibility = 'Visible'
+    }
+    return
+}
+$lblWingetLastResult.Text = ""
+$lblWingetLastResult.Visibility = "Collapsed"
+}
+
+function Stop-WmtUpdateBlockerProcesses {
+param([object[]]$Blockers)
+$results = New-Object System.Collections.Generic.List[object]
+if (-not $Blockers -or $Blockers.Count -eq 0) { return @($results.ToArray()) }
+$currentSnapshot = @()
+$currentSnapshotSucceeded = $false
+try {
+    $currentSnapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $currentSnapshotSucceeded = $true
+}
+catch {}
+if (-not $currentSnapshotSucceeded) {
+    foreach ($blocker in @($Blockers)) {
+        $processId = 0
+        try { $processId = [int]$blocker.ProcessId } catch {}
+        [void]$results.Add([PSCustomObject]@{
+            ProcessId   = $processId
+            ProcessName = [string]$blocker.ProcessName
+            PackageKeys = @($blocker.PackageKeys)
+            Stopped     = $false
+            Error       = 'The current process snapshot could not be verified; the process tree was not terminated.'
+        })
+    }
+    return @($results.ToArray())
+}
+$currentById = @{}
+foreach ($process in $currentSnapshot) {
+    if ($null -eq $process) { continue }
+    try { $currentById[[int]$process.ProcessId] = $process } catch {}
+}
+$protectedIds = @(Get-WmtUpdateProtectedProcessIds -ProcessSnapshot $currentSnapshot -CurrentProcessId $PID)
+$taskkillPath = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+
+foreach ($blocker in @($Blockers)) {
+    $processId = 0
+    try { $processId = [int]$blocker.ProcessId } catch {}
+    $stopped = $false
+    $errorText = ""
+    if ($processId -le 0) {
+        $errorText = 'Invalid process ID.'
+    }
+    elseif ($protectedIds -contains $processId) {
+        $errorText = 'The process is WMT, an ancestor of WMT, or a WMT-owned child process.'
+    }
+    elseif (-not $currentById.ContainsKey($processId)) {
+        # The root may have exited naturally before taskkill. Its dependencies
+        # can still be alive, so verify them before treating the tree as closed.
+        $remainingDependencies = New-Object System.Collections.Generic.List[string]
+        $currentTreeIds = @(Get-WmtUpdateDisconnectedDescendantProcessIds `
+                -RootProcessId $processId `
+                -KnownProcessIds @(@($blocker.DependentProcesses) | ForEach-Object {
+                        $knownDependentId = 0
+                        try { $knownDependentId = [int]$_.ProcessId } catch {}
+                        if ($knownDependentId -gt 0) { $knownDependentId }
+                    }) `
+                -ProcessSnapshot $currentSnapshot)
+        foreach ($currentTreeId in @($currentTreeIds)) {
+            $currentTreeId = [int]$currentTreeId
+            if (-not $currentById.ContainsKey($currentTreeId)) { continue }
+            $currentTreeProcess = $currentById[$currentTreeId]
+            $remainingLabel = "$([string]$currentTreeProcess.Name) (PID $currentTreeId)"
+            if (-not $remainingDependencies.Contains($remainingLabel)) {
+                [void]$remainingDependencies.Add($remainingLabel)
+            }
+        }
+        foreach ($dependent in @($blocker.DependentProcesses)) {
+            $dependentId = 0
+            try { $dependentId = [int]$dependent.ProcessId } catch {}
+            if ($dependentId -le 0) { continue }
+            $dependentTicks = [long]0
+            try { if ($dependent.PSObject.Properties["CreationTicks"]) { $dependentTicks = [long]$dependent.CreationTicks } } catch {}
+            if ($currentById.ContainsKey($dependentId)) {
+                if (Test-WmtUpdateProcessIdentityPresent `
+                        -ProcessSnapshot $currentSnapshot `
+                        -ProcessId $dependentId `
+                        -ExpectedPath ([string]$dependent.ExecutablePath) `
+                        -ExpectedCreationTicks $dependentTicks) {
+                    [void]$remainingDependencies.Add("$($dependent.ProcessName) (PID $dependentId)")
+                }
+                else {
+                    [void]$remainingDependencies.Add("$($dependent.ProcessName) (PID $dependentId; identity could not be verified)")
+                }
+            }
+
+        }
+        if ($remainingDependencies.Count -gt 0) {
+            $stopped = $false
+            $errorText = "The root process exited, but dependent processes are still running: $($remainingDependencies -join ', ')."
+        }
+        else {
+            $stopped = $true
+        }
+    }
+    else {
+        $current = $currentById[$processId]
+        $currentPath = ""
+        try { if ($current.PSObject.Properties["ExecutablePath"]) { $currentPath = ([string]$current.ExecutablePath).Trim() } } catch {}
+        $expectedPath = ([string]$blocker.ExecutablePath).Trim()
+        if ([string]::IsNullOrWhiteSpace($expectedPath) -or [string]::IsNullOrWhiteSpace($currentPath)) {
+            $errorText = 'The executable path could not be verified; refusing to terminate the process.'
+        }
+        elseif (-not (Test-WmtUpdatePathEqual -LeftPath $currentPath -RightPath $expectedPath)) {
+            $errorText = 'The executable path changed; refusing to terminate a possibly reused PID.'
+        }
+        else {
+            $expectedTicks = [long]$blocker.CreationTicks
+            $currentTicks = Get-WmtUpdateProcessCreationTicks -Process $current
+            if ($expectedTicks -le 0 -or $currentTicks -le 0) {
+                $errorText = 'The process start time could not be verified; refusing to terminate the process.'
+            }
+            elseif ($expectedTicks -ne $currentTicks) {
+                $errorText = 'The process start time changed; refusing to terminate a possibly reused PID.'
+            }
+            else {
+                $treeSafety = Test-WmtUpdateBlockerTreeTerminationSafety `
+                    -RootProcessId $processId `
+                    -RootExpectedPath $expectedPath `
+                    -RootExpectedCreationTicks $expectedTicks `
+                    -ProcessSnapshot $currentSnapshot `
+                    -KnownDependentProcesses @($blocker.DependentProcesses) `
+                    -ProtectedProcessIds $protectedIds
+                if (-not [bool]$treeSafety.Safe) {
+                    $errorText = [string]$treeSafety.Error
+                }
+                else {
+                # Hold an opened process handle across taskkill. The handle keeps
+                # the validated process identity alive while taskkill reopens it
+                # by PID, preventing a rapid exit/PID-reuse race.
+                $handleProcess = $null
+                $handleValidated = $false
+                try {
+                    $handleProcess = [System.Diagnostics.Process]::GetProcessById($processId)
+                    $null = $handleProcess.Handle
+                    $handlePath = ""
+                    try { $handlePath = ([string]$handleProcess.MainModule.FileName).Trim() } catch {}
+                    $handleTicks = [long]0
+                    try { $handleTicks = [long]$handleProcess.StartTime.ToUniversalTime().Ticks } catch {}
+                    if ([string]::IsNullOrWhiteSpace($handlePath) -or
+                        [string]::IsNullOrWhiteSpace($expectedPath) -or
+                        -not (Test-WmtUpdatePathEqual -LeftPath $handlePath -RightPath $expectedPath)) {
+                        $errorText = 'The opened process handle did not match the expected executable path; refusing to terminate the process.'
+                    }
+                    elseif ($expectedTicks -le 0 -or $handleTicks -le 0 -or
+                        [Math]::Abs([long]($handleTicks - $expectedTicks)) -gt 100000) {
+                        $errorText = 'The opened process handle did not match the expected start time; refusing to terminate the process.'
+                    }
+                    else { $handleValidated = $true }
+                }
+                catch { $errorText = "The process identity could not be opened for termination: $($_.Exception.Message)" }
+
+                $killProcess = $null
+                $killExitCode = -1
+                $taskkillSucceeded = $false
+                try {
+                    if ($handleValidated) {
+                        $killInfo = New-Object System.Diagnostics.ProcessStartInfo
+                        $killInfo.FileName = $taskkillPath
+                        $killInfo.Arguments = "/PID $processId /T /F"
+                        $killInfo.UseShellExecute = $false
+                        $killInfo.CreateNoWindow = $true
+                        $killInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+                        $killProcess = [System.Diagnostics.Process]::Start($killInfo)
+                        if ($killProcess) {
+                            $killExited = $false
+                            try { $killExited = $killProcess.WaitForExit(5000) } catch {}
+                            if (-not $killExited) {
+                                $errorText = 'taskkill did not exit within 5 seconds.'
+                                try { $killProcess.Kill() } catch {}
+                            }
+                            else {
+                                try { $killExitCode = [int]$killProcess.ExitCode } catch {}
+                                if ($killExitCode -eq 0 -or $killExitCode -eq 128) {
+                                    $taskkillSucceeded = $true
+                                }
+                                else {
+                                    $errorText = "taskkill exited with code $killExitCode."
+                                }
+                            }
+                        }
+                        else { $errorText = 'taskkill could not be started.' }
+                    }
+                }
+                catch { $errorText = $_.Exception.Message }
+                finally {
+                    try { if ($killProcess) { $killProcess.Dispose() } } catch {}
+                    try { if ($handleProcess) { $handleProcess.Dispose() } } catch {}
+                }
+
+                # The exit code alone is not proof that the process tree exited.
+                # Verify both the root and every dependency by PID, path, and
+                # start time so a surviving child causes the update to be skipped.
+                $verificationSnapshot = @()
+                $verificationSucceeded = $false
+                try {
+                    $verificationSnapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+                    $verificationSucceeded = $true
+                }
+                catch {}
+                $remainingProcesses = New-Object System.Collections.Generic.List[string]
+                if ($verificationSucceeded) {
+                    $verificationById = @{}
+                    foreach ($process in $verificationSnapshot) {
+                        if ($null -eq $process) { continue }
+                        try { $verificationById[[int]$process.ProcessId] = $process } catch {}
+                    }
+                    if (Test-WmtUpdateProcessIdentityPresent `
+                            -ProcessSnapshot $verificationSnapshot `
+                            -ProcessId $processId `
+                            -ExpectedPath $expectedPath `
+                            -ExpectedCreationTicks ([long]$blocker.CreationTicks)) {
+                        [void]$remainingProcesses.Add("$($blocker.ProcessName) (PID $processId)")
+                    }
+                    $originalDependentIds = New-Object 'System.Collections.Generic.HashSet[int]'
+                    $reportedProcessIds = New-Object 'System.Collections.Generic.HashSet[int]'
+                    foreach ($dependent in @($blocker.DependentProcesses)) {
+                        $dependentId = 0
+                        try { $dependentId = [int]$dependent.ProcessId } catch {}
+                        if ($dependentId -le 0) { continue }
+                        [void]$originalDependentIds.Add([int]$dependentId)
+                        $dependentTicks = [long]0
+                        try { if ($dependent.PSObject.Properties["CreationTicks"]) { $dependentTicks = [long]$dependent.CreationTicks } } catch {}
+                        if (-not $verificationById.ContainsKey($dependentId)) { continue }
+                        if (Test-WmtUpdateProcessIdentityPresent `
+                                -ProcessSnapshot $verificationSnapshot `
+                                -ProcessId $dependentId `
+                                -ExpectedPath ([string]$dependent.ExecutablePath) `
+                                -ExpectedCreationTicks $dependentTicks) {
+                            [void]$remainingProcesses.Add("$($dependent.ProcessName) (PID $dependentId)")
+                        }
+                        else {
+                            [void]$remainingProcesses.Add("$($dependent.ProcessName) (PID $dependentId; identity could not be verified)")
+                        }
+                        [void]$reportedProcessIds.Add([int]$dependentId)
+                    }
+                    # A process can spawn another dependent while taskkill is
+                    # running. Include both ordinary descendants and descendants
+                    # whose intermediate parent exited. Walking only from the
+                    # killed root would miss the latter.
+                    $knownOriginalDependentIds = @($originalDependentIds | ForEach-Object { [int]$_ })
+                    $currentTreeIds = @(Get-WmtUpdateDisconnectedDescendantProcessIds `
+                            -RootProcessId $processId `
+                            -KnownProcessIds $knownOriginalDependentIds `
+                            -ProcessSnapshot $verificationSnapshot)
+                    foreach ($currentTreeId in @($currentTreeIds)) {
+                        $currentTreeId = [int]$currentTreeId
+                        if ($originalDependentIds.Contains($currentTreeId) -or
+                            $reportedProcessIds.Contains($currentTreeId) -or
+                            -not $verificationById.ContainsKey($currentTreeId)) {
+                            continue
+                        }
+                        $currentTreeProcess = $verificationById[$currentTreeId]
+                        [void]$remainingProcesses.Add("$([string]$currentTreeProcess.Name) (PID $currentTreeId)")
+                        [void]$reportedProcessIds.Add([int]$currentTreeId)
+                    }
+                }
+
+                if ($remainingProcesses.Count -gt 0) {
+                    $stopped = $false
+                    $errorText = "The process tree is still running: $($remainingProcesses -join ', ')."
+                }
+                elseif (-not $verificationSucceeded) {
+                    $stopped = $false
+                    $confirmationError = 'The process tree could not be confirmed stopped because the current process state could not be read.'
+                    if ([string]::IsNullOrWhiteSpace($errorText)) {
+                        $errorText = $confirmationError
+                    }
+                    else {
+                        $errorText = "$errorText $confirmationError"
+                    }
+                }
+                elseif (-not $taskkillSucceeded) {
+                    $stopped = $false
+                    if ([string]::IsNullOrWhiteSpace($errorText)) {
+                        $errorText = 'taskkill did not confirm that the process tree was terminated.'
+                    }
+                }
+                elseif (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
+                    $stopped = $false
+                    if ([string]::IsNullOrWhiteSpace($errorText)) {
+                        $errorText = 'The process is still running after taskkill.'
+                    }
+                }
+                else {
+                    $stopped = $true
+                }
+                }
+            }
+        }
+    }
+    [void]$results.Add([PSCustomObject]@{
+        ProcessId   = $processId
+        ProcessName = [string]$blocker.ProcessName
+        PackageKeys = @($blocker.PackageKeys)
+        Stopped     = [bool]$stopped
+        Error       = $errorText
+    })
+}
+return @($results.ToArray())
+}
+
+function Invoke-WmtUpdateRunningProcessPreflight {
+param(
+    [object[]]$Items,
+    [switch]$Prompt,
+    [switch]$IgnoreWarning,
+    [switch]$AttemptWithRunningApps,
+    [switch]$AutoUpdateBypassRunningApps
+)
+$allItems = @($Items)
+$allowedItems = @($allItems)
+$blockedItems = @()
+$blockers = @()
+$attemptedItems = New-Object System.Collections.Generic.List[object]
+$attemptedPackageKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+if (-not $allItems -or $allItems.Count -eq 0) {
+    return [PSCustomObject]@{ AllowedItems = @(); BlockedItems = @(); Blockers = @(); AttemptedItems = @(); ErrorMessage = ''; WarningSuppressed = $false }
+}
+
+# Only standard WinGet updates have a safe package-to-process mapping. Avoid
+# touching process or registry state when the selected action contains none.
+$preflightItems = @($allItems | Where-Object {
+        Test-WmtUpdateStandardWingetItem -Item $_
+    })
+if ($preflightItems.Count -eq 0) {
+    return [PSCustomObject]@{ AllowedItems = $allowedItems; BlockedItems = @(); Blockers = @(); AttemptedItems = @(); ErrorMessage = ''; WarningSuppressed = $false }
+}
+
+$installedEntries = @()
+try {
+    $installedEntries = @(Get-WmtUpdateInstalledApplicationEntries)
+}
+catch {
+    $metadataError = "Installed application metadata could not be read: $($_.Exception.Message)"
+    Write-GuiLog "[Update] Running-application preflight failed; standard WinGet updates were skipped: $metadataError"
+    $failedKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($preflightItem in @($preflightItems)) {
+        [void]$failedKeys.Add((Get-WmtUpdateItemKey -Item $preflightItem))
+    }
+    $blockedItems = @($preflightItems)
+    $allowedItems = @($allItems | Where-Object { -not $failedKeys.Contains((Get-WmtUpdateItemKey -Item $_)) })
+    return [PSCustomObject]@{
+        AllowedItems = @($allowedItems)
+        BlockedItems = @($blockedItems)
+        Blockers     = @()
+        AttemptedItems = @()
+        ErrorMessage = $metadataError
+        WarningSuppressed = $false
+    }
+}
+
+$wingetDetails = @()
+$wingetDetailsError = ''
+$requestedPackageIds = @($preflightItems | ForEach-Object {
+        $requestedId = ([string]$_.Id).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($requestedId)) { $requestedId }
+    } | Sort-Object -Unique)
+try {
+    $wingetDetails = @(Get-WmtUpdateWingetPackageDetails -PackageIds $requestedPackageIds)
+}
+catch { $wingetDetailsError = $_.Exception.Message }
+
+$packageMetadata = New-Object System.Collections.Generic.List[object]
+$failedMappingKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$mappingErrors = New-Object System.Collections.Generic.List[string]
+foreach ($preflightItem in @($preflightItems)) {
+    $preflightItemKey = Get-WmtUpdateItemKey -Item $preflightItem
+    $metadata = $null
+    try {
+        $metadata = Get-WmtUpdatePackageMetadata `
+            -Item $preflightItem `
+            -InstalledEntries $installedEntries `
+            -WingetDetails $wingetDetails `
+            -WingetDetailsError $wingetDetailsError
+    }
+    catch {
+        $metadata = [PSCustomObject]@{
+            PackageKey      = $preflightItemKey
+            Source          = [string]$preflightItem.Source
+            Id              = [string]$preflightItem.Id
+            Name            = [string]$preflightItem.Name
+            Directories     = @()
+            ExecutablePaths = @()
+            MappingVerified = $false
+            MappingError    = $_.Exception.Message
+        }
+    }
+    [void]$packageMetadata.Add($metadata)
+
+    $mappingVerified = $false
+    try { $mappingVerified = [bool]$metadata.MappingVerified } catch {}
+    if (-not $mappingVerified) {
+        [void]$failedMappingKeys.Add([string]$preflightItemKey)
+        $mappingError = ([string]$metadata.MappingError).Trim()
+        if ([string]::IsNullOrWhiteSpace($mappingError)) {
+            $mappingError = 'The exact installed package mapping could not be verified.'
+        }
+        [void]$mappingErrors.Add("$($preflightItemKey): $mappingError")
+        Write-GuiLog "[Update] Running-application preflight could not verify $($preflightItemKey); its update will be skipped: $mappingError"
+    }
+}
+
+$processSnapshot = @()
+try {
+    $processSnapshot = @(Get-WmtUpdateProcessSnapshot)
+}
+catch {
+    $snapshotError = "The running process list could not be read: $($_.Exception.Message)"
+    Write-GuiLog "[Update] Running-application preflight failed; standard WinGet updates were skipped: $snapshotError"
+    $failedKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($preflightItem in @($preflightItems)) {
+        [void]$failedKeys.Add((Get-WmtUpdateItemKey -Item $preflightItem))
+    }
+    $blockedItems = @($preflightItems)
+    $allowedItems = @($allItems | Where-Object { -not $failedKeys.Contains((Get-WmtUpdateItemKey -Item $_)) })
+    return [PSCustomObject]@{
+        AllowedItems = @($allowedItems)
+        BlockedItems = @($blockedItems)
+        Blockers     = @()
+        AttemptedItems = @()
+        ErrorMessage = $snapshotError
+        WarningSuppressed = $false
+    }
+}
+$blockers = @(Get-WmtRunningUpdateBlockers `
+        -Items $preflightItems `
+        -ProcessSnapshot $processSnapshot `
+        -InstalledEntries $installedEntries `
+        -CurrentProcessId $PID `
+        -PackageMetadata @($packageMetadata.ToArray()))
+$failedStopPackageKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$postTerminationSnapshotError = ''
+$dialogError = ''
+$warningSuppressed = $false
+$attemptRequested = $false
+
+if ($blockers.Count -gt 0) {
+    $decision = 'Skip'
+    if (-not $Prompt) {
+        if ($AutoUpdateBypassRunningApps) {
+            $decision = 'Attempt'
+            Write-GuiLog "[Update] Auto/headless always-bypass is enabled; attempting $($blockers.Count) running application process tree(s) without closing them."
+        }
+        else {
+            # Unattended auto-install remains conservative by default: detect
+            # and log running applications, but never terminate them or bypass
+            # the affected update.
+            Write-GuiLog "[Update] Auto-update skipped $($blockers.Count) running application process tree(s) that could block the update."
+        }
+    }
+    elseif ($AttemptWithRunningApps) {
+        $decision = 'Attempt'
+        $attemptRequested = $true
+        Write-GuiLog '[Update] Provider Settings enabled an update attempt with running applications; no processes will be terminated.'
+    }
+    elseif ($IgnoreWarning) {
+        $warningSuppressed = $true
+        Write-GuiLog '[Update] Running-application warning suppressed by Provider Settings; affected updates will be skipped.'
+    }
+    else {
+        try {
+            $decision = [string](Show-WmtRunningApplicationDialog -Blockers $blockers)
+        }
+        catch {
+            $decision = 'Skip'
+            $dialogError = "The running-application decision dialog could not be shown: $($_.Exception.Message)"
+            Write-GuiLog "[Update] $dialogError Affected standard WinGet updates will be skipped."
+        }
+    }
+
+    if ($decision -eq 'Attempt') {
+        $attemptRequested = $true
+        foreach ($blocker in @($blockers)) {
+            foreach ($packageKey in @($blocker.PackageKeys)) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$packageKey)) {
+                    [void]$attemptedPackageKeys.Add([string]$packageKey)
+                }
+            }
+        }
+        foreach ($candidateItem in @($allItems)) {
+            $candidateKey = Get-WmtUpdateItemKey -Item $candidateItem
+            if (-not $attemptedPackageKeys.Contains([string]$candidateKey)) { continue }
+            $matchingBlockers = @($blockers | Where-Object {
+                    @($_.PackageKeys) -contains [string]$candidateKey
+                })
+            $runningSummary = @($matchingBlockers | ForEach-Object {
+                    "$($_.ProcessName) (PID $($_.ProcessId))"
+                } | Sort-Object -Unique)
+            try {
+                $candidateItem | Add-Member -MemberType NoteProperty -Name 'WmtAttemptedWithRunningApps' -Value $true -Force
+                $candidateItem | Add-Member -MemberType NoteProperty -Name 'WmtRunningAppSummary' -Value ($runningSummary -join ', ') -Force
+            }
+            catch {}
+            [void]$attemptedItems.Add($candidateItem)
+        }
+        Write-GuiLog "[Update] Attempting $($attemptedItems.Count) affected update(s) without closing the running applications."
+    }
+    elseif ($decision -eq 'Terminate') {
+        $stopResults = @(Stop-WmtUpdateBlockerProcesses -Blockers $blockers)
+        foreach ($stopResult in $stopResults) {
+            if ($stopResult.Stopped) {
+                Write-GuiLog "[Update] Closed $($stopResult.ProcessName) (PID $($stopResult.ProcessId)) and its dependent processes."
+            }
+            else {
+                Write-GuiLog "[Update] Could not close $($stopResult.ProcessName) (PID $($stopResult.ProcessId)): $($stopResult.Error)"
+                foreach ($packageKey in @($stopResult.PackageKeys)) {
+                    if (-not [string]::IsNullOrWhiteSpace([string]$packageKey)) {
+                        [void]$failedStopPackageKeys.Add([string]$packageKey)
+                    }
+                }
+            }
+        }
+        # Re-read process state after termination. A process that exited, was
+        # replaced, or respawned must be evaluated from its current identity.
+        try {
+            $processSnapshot = @(Get-WmtUpdateProcessSnapshot)
+            $blockers = @(Get-WmtRunningUpdateBlockers `
+                    -Items $preflightItems `
+                    -ProcessSnapshot $processSnapshot `
+                    -InstalledEntries $installedEntries `
+                    -CurrentProcessId $PID `
+                    -PackageMetadata @($packageMetadata.ToArray()))
+        }
+        catch {
+            $postTerminationSnapshotError = "The running process list could not be verified after termination: $($_.Exception.Message)"
+            Write-GuiLog "[Update] $postTerminationSnapshotError Standard WinGet updates will be skipped."
+            foreach ($preflightItem in @($preflightItems)) {
+                [void]$failedStopPackageKeys.Add((Get-WmtUpdateItemKey -Item $preflightItem))
+            }
+        }
+    }
+    else {
+        Write-GuiLog '[Update] Running applications were left open; their updates will be skipped.'
+    }
+}
+
+$blockedKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($packageKey in @($failedMappingKeys)) { [void]$blockedKeys.Add([string]$packageKey) }
+foreach ($packageKey in @($failedStopPackageKeys)) { [void]$blockedKeys.Add([string]$packageKey) }
+foreach ($blocker in @($blockers)) {
+    foreach ($packageKey in @($blocker.PackageKeys)) {
+        if ($attemptRequested -and $attemptedPackageKeys.Contains([string]$packageKey)) { continue }
+        [void]$blockedKeys.Add([string]$packageKey)
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace($dialogError)) {
+    foreach ($blocker in @($blockers)) {
+        foreach ($packageKey in @($blocker.PackageKeys)) { [void]$blockedKeys.Add([string]$packageKey) }
+    }
+}
+$blockedItems = @($allItems | Where-Object { $blockedKeys.Contains((Get-WmtUpdateItemKey -Item $_)) })
+$blockedItems = @($blockedItems | Select-Object -Unique)
+$allowedItems = @($allItems | Where-Object { -not $blockedKeys.Contains((Get-WmtUpdateItemKey -Item $_)) })
+if ($blockedItems.Count -gt 0) {
+    $blockedNames = @($blockedItems | ForEach-Object {
+            if ($_.PSObject.Properties["Name"] -and -not [string]::IsNullOrWhiteSpace([string]$_.Name)) { [string]$_.Name } else { [string]$_.Id }
+        } | Sort-Object -Unique)
+    Write-GuiLog "[Update] Skipped update(s) affected by the running-application preflight: $($blockedNames -join ', ')."
+}
+$errorMessages = New-Object System.Collections.Generic.List[string]
+foreach ($mappingError in @($mappingErrors)) { [void]$errorMessages.Add([string]$mappingError) }
+if (-not [string]::IsNullOrWhiteSpace($postTerminationSnapshotError)) {
+    [void]$errorMessages.Add([string]$postTerminationSnapshotError)
+}
+if (-not [string]::IsNullOrWhiteSpace($dialogError)) {
+    [void]$errorMessages.Add([string]$dialogError)
+}
+return [PSCustomObject]@{
+    AllowedItems = @($allowedItems)
+    BlockedItems = @($blockedItems)
+    Blockers     = @($blockers)
+    AttemptedItems = @($attemptedItems.ToArray())
+    ErrorMessage = (@($errorMessages.ToArray()) -join [Environment]::NewLine)
+    WarningSuppressed = $warningSuppressed
+}
+}
+
+function Get-WmtUpdateActionTimeoutSeconds {
+param([string]$ProviderKey)
+
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
+switch ($key) {
+    "pip" { return 600 }
+    "msstore" { return 900 }
+    "windowsupdate" { return 1800 }
+    "steam" { return 14400 }
+    "legendary" { return 43200 }
+    "gogdl" { return 43200 }
+    default { return 7200 }
+}
+}
+
+function Initialize-WmtUpdateActionItems {
+param([object[]]$Items)
+
+# Preserve each row's operational Source exactly. Some source variants carry
+# command semantics (for example, "npm (global)" must run "npm update -g").
+# Keep the canonical provider identity separately for grouping, policy lookup,
+# custom-command matching, and failure attribution.
+$uniqueItems = @($Items | Select-Object -Property Source, Name, Id, Version, Available, VersionSort, AvailableSort, IsChecked, LibraryPath, InstallDir, ManifestPath, ExecutablePath, Platform, RawAvailable, WUIsOptional, WmtProviderKey -Unique)
+for ($actionIndex = 0; $actionIndex -lt $uniqueItems.Count; $actionIndex++) {
+    $uniqueItems[$actionIndex] | Add-Member -MemberType NoteProperty -Name "WmtActionIndex" -Value ($actionIndex + 1) -Force
+}
+return $uniqueItems
+}
+
+function Group-WmtUpdateActionItemsByProvider {
+param([object[]]$Items)
+
+$groups = [ordered]@{}
+foreach ($item in @($Items)) {
+    if ($null -eq $item) { continue }
+    $providerKey = ""
+    try {
+        if ($item.PSObject.Properties["WmtProviderKey"] -and $item.WmtProviderKey) {
+            $providerKey = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$item.WmtProviderKey)
+        }
+        else {
+            $providerKey = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$item.Source)
+        }
+    }
+    catch {}
+    if ([string]::IsNullOrWhiteSpace($providerKey)) { $providerKey = "provider" }
+    if (-not $groups.Contains($providerKey)) {
+        $groups[$providerKey] = [System.Collections.Generic.List[object]]::new()
+    }
+    $groups[$providerKey].Add($item)
+}
+
+$result = [System.Collections.Generic.List[object]]::new()
+foreach ($providerKey in @($groups.Keys)) {
+    [void]$result.Add([PSCustomObject]@{
+        ProviderKey = [string]$providerKey
+        Items = @($groups[$providerKey].ToArray())
+    })
+}
+return $result.ToArray()
+}
+
+function Complete-WmtUpdateActionProviderFailure {
+param(
+    [string]$ProviderKey,
+    [object[]]$Items,
+    [string]$Message = "Provider action failed."
+)
+
+$provider = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
+if ([string]::IsNullOrWhiteSpace($provider)) { $provider = "provider" }
+$detail = ([string]$Message).Trim()
+if ([string]::IsNullOrWhiteSpace($detail)) { $detail = "Provider action failed." }
+
+$failedCount = 0
+foreach ($item in @($Items)) {
+    if ($null -eq $item) { continue }
+    $actionIndex = 0
+    try {
+        if ($item.PSObject.Properties["WmtActionIndex"]) { $actionIndex = [int]$item.WmtActionIndex }
+    }
+    catch {}
+    if ($actionIndex -le 0) { continue }
+    if (-not ($script:WingetCompletedIndexes -is [System.Collections.IDictionary])) {
+        $script:WingetCompletedIndexes = @{}
+    }
+    if ($script:WingetCompletedIndexes.ContainsKey($actionIndex)) { continue }
+
+    $script:WingetCompletedIndexes[$actionIndex] = $true
+    $script:WingetProgressDone = [int]$script:WingetProgressDone + 1
+    $script:WingetProgressFailed = [int]$script:WingetProgressFailed + 1
+    $failedCount++
+
+    $itemName = "item $actionIndex"
+    try {
+        if ($item.PSObject.Properties["Name"]) {
+            $candidateName = [string]$item.Name
+            if (-not [string]::IsNullOrWhiteSpace($candidateName)) { $itemName = $candidateName }
+        }
+    }
+    catch {}
+    $attemptedWithRunningApps = $false
+    $runningSummary = ""
+    try {
+        if ($item.PSObject.Properties["WmtAttemptedWithRunningApps"]) {
+            $attemptedWithRunningApps = [bool]$item.WmtAttemptedWithRunningApps
+        }
+        if ($item.PSObject.Properties["WmtRunningAppSummary"]) {
+            $runningSummary = ([string]$item.WmtRunningAppSummary).Trim()
+        }
+    }
+    catch {}
+    $itemDetail = $detail
+    if ($attemptedWithRunningApps) {
+        $attemptContext = if (-not [string]::IsNullOrWhiteSpace($runningSummary)) {
+            "Attempted while $($runningSummary) remained running."
+        }
+        else {
+            'Attempted with running applications.'
+        }
+        if ([string]::IsNullOrWhiteSpace($itemDetail)) { $itemDetail = $attemptContext }
+        elseif (-not $itemDetail.Contains($attemptContext)) { $itemDetail = "$itemDetail $attemptContext" }
+    }
+    Write-GuiLog "[$($script:WingetActiveAction)][$provider] FAILED: $itemName ($itemDetail)"
+    try { & $script:SetWingetLastResultUi "FAILED" $itemName $actionIndex $script:WingetProgressTotal $itemDetail -Attempted:$attemptedWithRunningApps } catch {}
+}
+
+try { & $script:RefreshWingetProgressUi } catch {}
+return $failedCount
+}
+
+function Receive-WmtUpdateActionProviderOutput {
+param(
+    [Parameter(Mandatory = $true)]$ActionJob,
+    [scriptblock]$ProcessLines
+)
+
+if (-not $ActionJob -or -not $ActionJob.Queue) { return $false }
+$batch = [System.Collections.Generic.List[object]]::new()
+$queuedItem = $null
+while ($ActionJob.Queue.TryDequeue([ref]$queuedItem)) {
+    [void]$batch.Add($queuedItem)
+    $queuedItem = $null
+}
+if ($batch.Count -eq 0 -or -not $ProcessLines) { return $true }
+
+try {
+    & $ProcessLines $batch.ToArray() $ActionJob
+    return $true
+}
+catch {
+    $providerKey = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$ActionJob.ProviderKey)
+    $detail = "Action output could not be processed: $($_.Exception.Message)"
+    Write-GuiLog "[$($script:WingetActiveAction)][$providerKey] $detail"
+    [void](Complete-WmtUpdateActionProviderFailure -ProviderKey $providerKey -Items @($ActionJob.Items) -Message $detail)
+    return $false
+}
+}
+
+function Receive-WmtUpdateActionProviderWorker {
+param(
+    [Parameter(Mandatory = $true)]$ActionJob,
+    [scriptblock]$ProcessLines,
+    [switch]$ForceTimeout
+)
+
+$providerKey = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$ActionJob.ProviderKey)
+if ([string]::IsNullOrWhiteSpace($providerKey)) { $providerKey = "provider" }
+$items = @($ActionJob.Items)
+
+# Receive once before deciding whether the provider is complete. A result may
+# have been queued in the small interval between the previous UI tick and the
+# invocation's completion signal.
+[void](Receive-WmtUpdateActionProviderOutput -ActionJob $ActionJob -ProcessLines $ProcessLines)
+
+$isCompleted = $false
+try { $isCompleted = [bool]$ActionJob.Invocation.IsCompleted } catch {}
+if (-not $isCompleted -and -not $ForceTimeout) {
+    $providerStarted = $false
+    try {
+        if ($ActionJob.PSObject.Properties["Started"]) { $providerStarted = [bool]$ActionJob.Started }
+        elseif ($ActionJob.PSObject.Properties["StartedAt"] -and $ActionJob.StartedAt) { $providerStarted = $true }
+    }
+    catch {}
+    if (-not $providerStarted) {
+        # The invocation may still be queued behind another provider. Do not
+        # charge that queue wait against this provider's execution timeout.
+        return "Running"
+    }
+    $deadlineReached = $false
+    try { $deadlineReached = ([DateTime]::UtcNow -ge [DateTime]$ActionJob.DeadlineUtc) } catch {}
+    if (-not $deadlineReached) { return "Running" }
+}
+
+if (-not $isCompleted) {
+    $ActionJob.TimedOut = $true
+    $timeoutMessage = "Provider action timed out after $([int]$ActionJob.TimeoutSeconds) seconds."
+    Write-GuiLog "[$($script:WingetActiveAction)][$providerKey] $timeoutMessage"
+    [void](Complete-WmtUpdateActionProviderFailure -ProviderKey $providerKey -Items $items -Message $timeoutMessage)
+    try {
+        Stop-WmtPowerShellInvocationAsync -PowerShell $ActionJob.Job -Invocation $ActionJob.Invocation -Name "$providerKey action timeout"
+    }
+    catch {
+        try { Start-WmtPowerShellCleanupDetached -PowerShell $ActionJob.Job -Invocation $ActionJob.Invocation -Name "$providerKey action timeout" } catch {}
+    }
+    return "TimedOut"
+}
+
+$workerError = ""
+$finalOutput = @()
+try {
+    $finalOutput = @($ActionJob.Job.EndInvoke($ActionJob.Invocation))
+}
+catch {
+    $workerError = $_.Exception.Message
+}
+finally {
+    try { $ActionJob.Job.Dispose() } catch {}
+}
+
+if (-not [string]::IsNullOrWhiteSpace($workerError)) {
+    $failureMessage = "Provider action worker failed: $workerError"
+    Write-GuiLog "[$($script:WingetActiveAction)][$providerKey] $failureMessage"
+    [void](Complete-WmtUpdateActionProviderFailure -ProviderKey $providerKey -Items $items -Message $failureMessage)
+    $ActionJob.Completed = $true
+    return "Failed"
+}
+
+if ($finalOutput.Count -gt 0 -and $ProcessLines) {
+    try { & $ProcessLines $finalOutput $ActionJob }
+    catch {
+        $failureMessage = "Provider action output could not be processed: $($_.Exception.Message)"
+        Write-GuiLog "[$($script:WingetActiveAction)][$providerKey] $failureMessage"
+        [void](Complete-WmtUpdateActionProviderFailure -ProviderKey $providerKey -Items $items -Message $failureMessage)
+    }
+}
+[void](Receive-WmtUpdateActionProviderOutput -ActionJob $ActionJob -ProcessLines $ProcessLines)
+$ActionJob.Completed = $true
+
+# A provider worker must account for every item it owns. If it exited without
+# a RESULT line, fail only its remaining items; sibling providers stay active.
+$missingItems = @($items | Where-Object {
+        $actionIndex = 0
+        try {
+            if ($_.PSObject.Properties["WmtActionIndex"]) { $actionIndex = [int]$_.WmtActionIndex }
+        }
+        catch {}
+        $actionIndex -gt 0 -and -not $script:WingetCompletedIndexes.ContainsKey($actionIndex)
+    })
+if ($missingItems.Count -gt 0) {
+    $failureMessage = "Provider action ended without a result for $($missingItems.Count) item(s)."
+    Write-GuiLog "[$($script:WingetActiveAction)][$providerKey] $failureMessage"
+    [void](Complete-WmtUpdateActionProviderFailure -ProviderKey $providerKey -Items $missingItems -Message $failureMessage)
+}
+
+return "Completed"
+}
+
+function Complete-WmtUpdateActionFinalization {
+# Reconcile every grouped action item exactly once. Provider workers normally
+# account for their own items; this final pass attributes any remaining item
+# to its provider without allowing a repeated monitor tick to count it twice.
+if ($script:WingetActionFinalized) { return $false }
+$script:WingetActionFinalized = $true
+
+$providerGroups = @($script:WingetActionProviderGroups)
+if ($providerGroups.Count -eq 0 -and @($script:WingetActionItems).Count -gt 0) {
+    try { $providerGroups = @(Group-WmtUpdateActionItemsByProvider -Items @($script:WingetActionItems)) } catch { $providerGroups = @() }
+}
+
+foreach ($providerGroup in @($providerGroups)) {
+    if (-not $providerGroup) { continue }
+    $providerKey = ""
+    try { $providerKey = [string]$providerGroup.ProviderKey } catch {}
+    if ([string]::IsNullOrWhiteSpace($providerKey)) { $providerKey = "provider" }
+    $providerMissingItems = @(@($providerGroup.Items) | Where-Object {
+            $actionIndex = 0
+            try {
+                if ($_.PSObject.Properties["WmtActionIndex"]) { $actionIndex = [int]$_.WmtActionIndex }
+            }
+            catch {}
+            $actionIndex -gt 0 -and -not $script:WingetCompletedIndexes.ContainsKey($actionIndex)
+        })
+    if ($providerMissingItems.Count -gt 0) {
+        [void](Complete-WmtUpdateActionProviderFailure `
+                -ProviderKey $providerKey `
+                -Items $providerMissingItems `
+                -Message "Provider action ended without a result.")
+    }
+}
+
+# Defensive reconciliation for an item that was not present in any provider
+# group. It is still counted only if the provider-local pass did not account
+# for it, so progress and failure totals cannot be incremented twice.
+$remainingMissing = [Math]::Max(0, [int]$script:WingetProgressTotal - [int]$script:WingetProgressDone)
+if ($remainingMissing -gt 0) {
+    $script:WingetProgressFailed += $remainingMissing
+    $script:WingetProgressDone = $script:WingetProgressTotal
+    Write-GuiLog "[$($script:WingetActiveAction)] FAILED: $remainingMissing action item(s) ended without a provider result."
+}
+
+return $true
+}
+
+$Script:StartWingetAction = {
+param(
+    $ListItems,
+    $ActionName,
+    $CmdTemplate,
+    [switch]$NonInteractive
+)
+if (-not $ListItems -or $ListItems.Count -eq 0) { return $false }
+if ($script:WingetActiveAction) {
+    Write-GuiLog "[$ActionName] Not started because another package action is already running."
+    return $false
+}
+if ($script:WmtUpdateActionReserved) {
+    Write-GuiLog "[$ActionName] Not started because another package action is being prepared."
+    return $false
+}
+$script:WmtUpdateActionReserved = $true
+try {
+$uniqueItems = @(Initialize-WmtUpdateActionItems -Items @($ListItems))
+$providerActionGroups = @(Group-WmtUpdateActionItemsByProvider -Items $uniqueItems)
 $actionSettings = Get-WmtSettings
 $providerCapsForAction = Get-WmtProviderCapabilities
+$preflightErrorMessage = ""
+$preflightBlockedItems = @()
+$preflightBlockedCount = 0
+$preflightBlockers = @()
+$preflightIssues = New-Object System.Collections.Generic.List[string]
+# Reset completion state before preflight so an all-blocked action cannot
+# inherit a previous action's failure text.
+$script:WingetActionCompletionIssues = New-Object System.Collections.Generic.List[string]
+$script:WingetActionFailureIssues = New-Object System.Collections.Generic.List[string]
+$script:WingetActionAttemptedFailureIssues = New-Object System.Collections.Generic.List[string]
+$script:WingetActionIssueKeys = @{}
+$ignoreRunningAppWarning = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "IgnoreRunningAppWarning")
+$attemptWithRunningApps = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "AttemptWithRunningApps")
+$autoUpdateBypassRunningApps = [bool](Get-WmtProviderToggle -Settings $actionSettings -ProviderKey "winget" -ToggleName "AutoUpdateBypassRunningApps")
 $globalHeadlessEnabled = [bool](Get-WmtUpdateSilentInstallEnabled -Settings $actionSettings)
 foreach ($actionItem in @($uniqueItems)) {
     $providerKey = Get-WmtProviderKeyForPackageSource -Source ([string]$actionItem.Source)
@@ -43980,6 +49012,93 @@ if ($ActionName -eq "Update") {
         $customUpdateCommand = Get-WmtCustomUpdateCommand -Source ([string]$updateItem.Source) -Id ([string]$updateItem.Id) -Settings $customSettings
         $updateItem | Add-Member -MemberType NoteProperty -Name "CustomUpdateCommand" -Value $customUpdateCommand -Force
     }
+
+    # Detect running applications only after custom-command metadata exists so
+    # packages using arbitrary update commands are excluded. The preflight runs
+    # on the UI thread before any provider worker starts.
+    $script:WmtUpdatePreflightActive = $true
+    try {
+        $lblWingetStatus.Text = "Checking for running applications..."
+        $lblWingetStatus.Visibility = "Visible"
+        $processPreflight = Invoke-WmtUpdateRunningProcessPreflight `
+            -Items $uniqueItems `
+            -Prompt:(-not $NonInteractive) `
+            -IgnoreWarning:$ignoreRunningAppWarning `
+            -AttemptWithRunningApps:$attemptWithRunningApps `
+            -AutoUpdateBypassRunningApps:$autoUpdateBypassRunningApps
+        $uniqueItems = @($processPreflight.AllowedItems)
+        try { $preflightErrorMessage = [string]$processPreflight.ErrorMessage } catch {}
+        try { $preflightBlockedItems = @($processPreflight.BlockedItems) } catch { $preflightBlockedItems = @() }
+        try { $preflightBlockers = @($processPreflight.Blockers) } catch { $preflightBlockers = @() }
+    }
+    catch {
+        $preflightErrorMessage = $_.Exception.Message
+        # Fail closed only for standard WinGet items whose running-application
+        # state could not be verified. Unrelated providers can still proceed.
+        $failedWingetItems = @($uniqueItems | Where-Object { Test-WmtUpdateStandardWingetItem -Item $_ })
+        $preflightBlockedItems = @($failedWingetItems)
+        $uniqueItems = @($uniqueItems | Where-Object { -not (Test-WmtUpdateStandardWingetItem -Item $_) })
+        Write-GuiLog "[Update] Running-application preflight failed; standard WinGet updates were skipped: $preflightErrorMessage"
+    }
+    finally {
+        $script:WmtUpdatePreflightActive = $false
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($preflightErrorMessage) -and -not $NonInteractive) {
+        try {
+            $preflightMessage = if ($uniqueItems.Count -gt 0) {
+                "WMT could not verify whether running applications would block the selected standard WinGet updates. Those WinGet updates were skipped; other selected updates can continue.`n`n$preflightErrorMessage"
+            }
+            else {
+                "WMT could not verify whether running applications would block the selected standard WinGet updates. No updates were started.`n`n$preflightErrorMessage"
+            }
+            Show-WmtMessageBox `
+                -Message $preflightMessage `
+                -Title 'Running Application Check Failed' `
+                -Image ([System.Windows.MessageBoxImage]::Error) | Out-Null
+        }
+        catch {}
+    }
+
+    $preflightIssues = New-Object System.Collections.Generic.List[string]
+    foreach ($blockedItem in @($preflightBlockedItems)) {
+        $blockedItemKey = Get-WmtUpdateItemKey -Item $blockedItem
+        $blockedItemName = if ($blockedItem.PSObject.Properties["Name"] -and -not [string]::IsNullOrWhiteSpace([string]$blockedItem.Name)) { [string]$blockedItem.Name } else { [string]$blockedItem.Id }
+        $matchingBlockers = @($preflightBlockers | Where-Object { @($_.PackageKeys) -contains [string]$blockedItemKey })
+        if ($matchingBlockers.Count -gt 0) {
+            $runningLabels = @($matchingBlockers | ForEach-Object {
+                    "$($_.ProcessName) (PID $($_.ProcessId))"
+                } | Sort-Object -Unique)
+            [void]$preflightIssues.Add("${blockedItemName}: update skipped because $($runningLabels -join ', ') remained running.")
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($preflightErrorMessage)) {
+            [void]$preflightIssues.Add("${blockedItemName}: update skipped because the running-application check failed. $preflightErrorMessage")
+        }
+        else {
+            [void]$preflightIssues.Add("${blockedItemName}: update skipped by the running-application preflight.")
+        }
+    }
+
+    $preflightBlockedCount = @($preflightBlockedItems).Count
+    if ($uniqueItems.Count -eq 0) {
+        Write-GuiLog "[Update] No updates remain after the running-application preflight."
+        $lblWingetStatus.Text = "Update skipped: the running-application preflight blocked every selected update."
+        Set-WmtUpdateCompletionSummaryUi `
+            -TotalCount $preflightBlockedCount `
+            -SuccessCount 0 `
+            -SkippedCount 0 `
+            -FailedCount 0 `
+            -PreflightSkippedCount $preflightBlockedCount `
+            -Issues @($preflightIssues.ToArray())
+        return $false
+    }
+
+    # Blocked rows are removed before action indexes and provider groups are
+    # finalized, so progress and RESULT:<index> stay aligned with the workers.
+    for ($actionIndex = 0; $actionIndex -lt $uniqueItems.Count; $actionIndex++) {
+        $uniqueItems[$actionIndex] | Add-Member -MemberType NoteProperty -Name "WmtActionIndex" -Value ($actionIndex + 1) -Force
+    }
+    $providerActionGroups = @(Group-WmtUpdateActionItemsByProvider -Items $uniqueItems)
 }
 $totalItems = $uniqueItems.Count
 
@@ -44006,11 +49125,26 @@ $script:WingetCurrentItemName = ""
 $script:WingetCurrentItemSource = ""
 $script:WingetCurrentItemStartedAt = $null
 $script:WingetActionForcedTimeout = $false
+$script:WingetActionFinalized = $false
+$script:WingetActionProviderKey = ""
 $script:WingetCompletedIndexes = @{}
+$script:WingetActionItemLogMessages = @{}
+$script:WingetActionCompletionIssues = New-Object System.Collections.Generic.List[string]
+$script:WingetActionFailureIssues = New-Object System.Collections.Generic.List[string]
+$script:WingetActionAttemptedFailureIssues = New-Object System.Collections.Generic.List[string]
+$script:WingetActionIssueKeys = @{}
+foreach ($preflightIssue in @($preflightIssues.ToArray())) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$preflightIssue)) {
+        [void]$script:WingetActionCompletionIssues.Add([string]$preflightIssue)
+    }
+}
+$script:WingetPreflightSkippedCount = [int]$preflightBlockedCount
 # Preserve the exact action-order package identities so RESULT:<index> can
 # update only the row that actually completed instead of forcing a provider
 # rescan while uninstall registry/provider state may still be settling.
 $script:WingetActionItems = @($uniqueItems)
+$script:WingetActionProviderGroups = @($providerActionGroups)
+$script:WingetActionJobs = [System.Collections.Generic.List[object]]::new()
 $script:WingetActionStoreUpdateOnly = (
     $ActionName -eq "Update" -and
     $totalItems -gt 0 -and
@@ -44032,10 +49166,8 @@ if ($lblWingetProgress) {
     $lblWingetProgress.Text = "0/$totalItems done | 0 success | 0 skipped | 0 failed"
     $lblWingetProgress.Visibility = "Visible"
 }
-if ($lblWingetLastResult) {
-    $lblWingetLastResult.Text = ""
-    $lblWingetLastResult.Visibility = "Collapsed"
-}
+$script:WmtPreserveUpdateResultOnNextScan = $false
+Clear-WmtUpdateLastResultUi
 
 $script:RefreshWingetProgressUi = {
     $total = [Math]::Max(1, [int]$script:WingetProgressTotal)
@@ -44071,22 +49203,17 @@ $script:SetWingetLastResultUi = {
         [string]$ResultCode,
         [string]$PackageName,
         [int]$DoneIndex,
-        [int]$TotalCount
+        [int]$TotalCount,
+        [string]$Detail = "",
+        [switch]$Attempted
     )
-    if (-not $lblWingetLastResult) { return }
-
-    $text = "Last: [$ResultCode] $DoneIndex/$TotalCount - $PackageName"
-    $brush = [System.Windows.Media.Brushes]::LightGray
-    switch ($ResultCode) {
-        "SUCCESS" { $brush = [System.Windows.Media.Brushes]::LightGreen }
-        "SKIPPED" { $brush = [System.Windows.Media.Brushes]::Gold }
-        "CANCELLED" { $brush = [System.Windows.Media.Brushes]::Orange }
-        "FAILED" { $brush = [System.Windows.Media.Brushes]::Tomato }
-    }
-
-    $lblWingetLastResult.Text = $text
-    $lblWingetLastResult.Foreground = $brush
-    $lblWingetLastResult.Visibility = "Visible"
+    Set-WmtUpdateLastResultUi `
+        -ResultCode $ResultCode `
+        -PackageName $PackageName `
+        -DoneIndex $DoneIndex `
+        -TotalCount $TotalCount `
+        -Detail $Detail `
+        -Attempted:$Attempted
 }
 
 # 1. Define the Job Arguments
@@ -44112,6 +49239,8 @@ if ($needsPackageInstallLogRoot) {
 
 $jobArgs = @{
     Items                      = $uniqueItems
+    TotalItems                 = $totalItems
+    ProviderKey                = ""
     ActionName                 = $ActionName
     CmdTemplate                = $CmdTemplate
     TempPath                   = $env:TEMP
@@ -44122,6 +49251,11 @@ $jobArgs = @{
     LegendaryExePath           = Get-WmtLegendaryExePath
     GogdlExePath               = Get-WmtGogdlExePath
     GogdlAuthConfigPath        = Get-WmtGogdlAuthConfigPath
+    WmtProcessPath             = [string]$script:WmtSelfUpdateExePath
+    WmtIsCompiledExe           = [bool]$script:WmtIsCompiledExe
+    WmtWingetPackageId         = [string]$script:WmtWingetPackageId
+    WmtWingetExeName           = [string]$script:WmtWingetExeName
+    WmtWingetCommandExeName    = [string]$script:WmtWingetCommandExeName
 }
 
 # 2. Start the background worker on the shared in-process runspace pool.
@@ -44173,6 +49307,9 @@ $wingetWorkerScript = {
             }
         }
     }
+    # The provider timeout starts when this worker actually begins, not while
+    # it is queued behind another provider in the shared runspace pool.
+    Write-Output "ACTION_PROVIDER_STARTED:$($ArgsDict.ProviderKey)"
     $items = $ArgsDict.Items
     $act = $ArgsDict.ActionName
     $tmpl = $ArgsDict.CmdTemplate
@@ -44184,6 +49321,11 @@ $wingetWorkerScript = {
     $legendaryExePath = [string]$ArgsDict.LegendaryExePath
     $gogdlExePath = [string]$ArgsDict.GogdlExePath
     $gogdlAuthConfigPath = [string]$ArgsDict.GogdlAuthConfigPath
+    $wmtProcessPath = [string]$ArgsDict.WmtProcessPath
+    $wmtIsCompiledExe = [bool]$ArgsDict.WmtIsCompiledExe
+    $wmtWingetPackageId = [string]$ArgsDict.WmtWingetPackageId
+    $wmtWingetExeName = [string]$ArgsDict.WmtWingetExeName
+    $wmtWingetCommandExeName = [string]$ArgsDict.WmtWingetCommandExeName
 
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
@@ -44217,6 +49359,7 @@ $wingetWorkerScript = {
         "0x8a150012" = "WinGet source name does not exist"
         "0x8a150013" = "WinGet source location is already configured"
         "0x8a150014" = "No packages found"
+        "0x8a15007d" = "Administrator context is not permitted for a user-scoped package"
         "0x8a15008e" = "Upgrade uses a different install technology than the current installation"
         "0x80070002" = "File Not Found"; "0x80070003" = "Path Not Found"; "0x80070005" = "Access Denied"
         "0x80070490" = "Element Not Found"; "0x80072ee7" = "DNS Lookup Fail"; "0x80072f8f" = "SSL Cert Error"
@@ -44244,6 +49387,330 @@ $wingetWorkerScript = {
         if ([string]::IsNullOrWhiteSpace($safeAction)) { $safeAction = "action" }
         $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss-fff")
         return (Join-Path $root "$stamp-$safeAction-$safeId")
+    }
+
+    # WinGet's portable installer deletes the target EXE before installing the
+    # new one, so a running WMT cannot be upgraded in place. When this row is
+    # WMT's own package and the running image is the installed package EXE,
+    # move it aside first. WinGet then installs the new EXE at the original
+    # path while this process keeps running from the .bak image. The next
+    # launch removes the leftover .bak.
+    function Get-WmtSelfUpdateExePath {
+        param(
+            [string]$PackageId,
+            [string]$ProcessPath,
+            [bool]$IsCompiledExe,
+            [string]$PackageExeName,
+            [string]$CommandExeName
+        )
+        if (-not $IsCompiledExe -or
+            [string]::IsNullOrWhiteSpace($PackageId) -or
+            [string]::IsNullOrWhiteSpace($ProcessPath)) {
+            return ""
+        }
+        try {
+            $fullPath = [System.IO.Path]::GetFullPath($ProcessPath)
+            if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { return "" }
+            # Never treat the backup image as the WinGet package EXE.
+            if ($fullPath.EndsWith('.bak', [System.StringComparison]::OrdinalIgnoreCase)) { return "" }
+            $fileName = Split-Path -Leaf $fullPath
+            $isPackageFile = $false
+            foreach ($name in @($PackageExeName, $CommandExeName)) {
+                if (-not [string]::IsNullOrWhiteSpace($name) -and
+                    $fileName.Equals($name, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $isPackageFile = $true
+                    break
+                }
+            }
+            if (-not $isPackageFile) { return "" }
+            $directoryName = Split-Path -Leaf (Split-Path -Parent $fullPath)
+            # WinGet stores portable packages in a directory named
+            # <package-id>_<source>. Do not rename a manual/dev copy.
+            if (-not ($directoryName.Equals($PackageId, [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $directoryName.StartsWith($PackageId + '_', [System.StringComparison]::OrdinalIgnoreCase))) {
+                return ""
+            }
+            return $fullPath
+        }
+        catch { return "" }
+    }
+
+    function Move-WmtSelfUpdateExeAside {
+        param([string]$ExePath)
+        if ([string]::IsNullOrWhiteSpace($ExePath)) { return "" }
+        $backupPath = "$ExePath.bak"
+        try {
+            if (Test-Path -LiteralPath $backupPath -PathType Leaf) {
+                if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+                    # A previous attempt already moved the image aside. WinGet
+                    # can install at the free original path; the caller's
+                    # finally block restores it if the upgrade fails.
+                    return $backupPath
+                }
+                Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
+            }
+            [System.IO.File]::Move($ExePath, $backupPath)
+            return $backupPath
+        }
+        catch {
+            Write-Output "LOG:[Update] Could not move the running WMT EXE aside for the WinGet self-upgrade: $($_.Exception.Message)"
+            return ""
+        }
+    }
+
+    function Restore-WmtSelfUpdateExe {
+        param([string]$ExePath)
+        if ([string]::IsNullOrWhiteSpace($ExePath)) { return }
+        $backupPath = "$ExePath.bak"
+        $directory = Split-Path -Parent $ExePath
+        $mainExePath = if ([string]::IsNullOrWhiteSpace($wmtWingetExeName)) { "" } else { Join-Path $directory $wmtWingetExeName }
+        $aliasExePath = if ([string]::IsNullOrWhiteSpace($wmtWingetCommandExeName)) { "" } else { Join-Path $directory $wmtWingetCommandExeName }
+        $isAliasRun = (-not [string]::IsNullOrWhiteSpace($aliasExePath) -and
+            [string]::Equals($ExePath, $aliasExePath, [System.StringComparison]::OrdinalIgnoreCase))
+        $isMainRun = (-not [string]::IsNullOrWhiteSpace($mainExePath) -and
+            [string]::Equals($ExePath, $mainExePath, [System.StringComparison]::OrdinalIgnoreCase))
+        try {
+            if (Test-Path -LiteralPath $ExePath -PathType Leaf) {
+                # The renamed path exists. WinGet may have installed the new
+                # main EXE but not recreated the command alias (or the reverse).
+                if ($isAliasRun -and -not [string]::IsNullOrWhiteSpace($mainExePath) -and
+                    -not (Test-Path -LiteralPath $mainExePath -PathType Leaf)) {
+                    New-Item -ItemType HardLink -Path $mainExePath -Target $ExePath -ErrorAction Stop | Out-Null
+                    Write-Output "LOG:[Update] Recreated the WMT package EXE as a hardlink to the command alias."
+                }
+                elseif ($isMainRun -and -not [string]::IsNullOrWhiteSpace($aliasExePath) -and
+                        -not (Test-Path -LiteralPath $aliasExePath -PathType Leaf)) {
+                    New-Item -ItemType HardLink -Path $aliasExePath -Target $ExePath -ErrorAction Stop | Out-Null
+                    Write-Output "LOG:[Update] Recreated the WMT command alias as a hardlink to the package EXE."
+                }
+                Write-Output "LOG:[Update] WinGet installed the new WMT EXE. The previous EXE remains at $backupPath and will be removed on the next launch."
+                return
+            }
+
+            # The renamed path is missing. If WinGet installed the main EXE,
+            # recreate the alias from it instead of restoring the old alias.
+            if ($isAliasRun -and -not [string]::IsNullOrWhiteSpace($mainExePath) -and
+                (Test-Path -LiteralPath $mainExePath -PathType Leaf)) {
+                New-Item -ItemType HardLink -Path $ExePath -Target $mainExePath -ErrorAction Stop | Out-Null
+                Write-Output "LOG:[Update] The WMT command alias was recreated from the package EXE. The previous alias remains at $backupPath and will be removed on the next launch."
+                return
+            }
+
+            if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) { return }
+            [System.IO.File]::Move($backupPath, $ExePath)
+            Write-Output "LOG:[Update] The WinGet self-upgrade did not replace the WMT EXE; the running EXE was restored."
+
+            # WinGet may have deleted the companion hardlink before failing.
+            # Recreate it from the restored image so both package names work.
+            if ($isAliasRun -and -not [string]::IsNullOrWhiteSpace($mainExePath) -and
+                -not (Test-Path -LiteralPath $mainExePath -PathType Leaf)) {
+                New-Item -ItemType HardLink -Path $mainExePath -Target $ExePath -ErrorAction Stop | Out-Null
+                Write-Output "LOG:[Update] Recreated the WMT package EXE as a hardlink to the restored command alias."
+            }
+            elseif ($isMainRun -and -not [string]::IsNullOrWhiteSpace($aliasExePath) -and
+                    -not (Test-Path -LiteralPath $aliasExePath -PathType Leaf)) {
+                New-Item -ItemType HardLink -Path $aliasExePath -Target $ExePath -ErrorAction Stop | Out-Null
+                Write-Output "LOG:[Update] Recreated the WMT command alias as a hardlink to the restored EXE."
+            }
+        }
+        catch {
+            Write-Output "LOG:[Update] Could not restore the WMT EXE from its .bak image: $($_.Exception.Message)"
+        }
+    }
+
+    # Current pnpm stores each global install in an isolated group. Neither
+    # `pnpm rebuild` (project-scoped) nor `pnpm update -g` (skips an unchanged
+    # lockfile) guarantees a reinstall, and re-adding only the selected
+    # package can discard siblings from the same group. Re-add the complete
+    # group at the installed versions instead, then verify every expected
+    # global shim. A forced group install alone repairs package files but
+    # leaves deleted shims missing.
+    function New-WmtPnpmGlobalRepairCommand {
+        param([string]$PackageId)
+
+        $repairScript = @'
+$ErrorActionPreference = 'Stop'
+$packageId = '__WMT_PNPM_PACKAGE_ID__'
+
+function ConvertTo-WmtPlainPath {
+    param([string]$Value)
+    $text = ([string]$Value).Trim()
+    if ($text.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        return '\\' + $text.Substring(8)
+    }
+    if ($text.StartsWith('\\?\', [StringComparison]::Ordinal)) {
+        return $text.Substring(4)
+    }
+    return $text
+}
+
+function Get-WmtPnpmGroups {
+    $lines = @(& pnpm list -g --json --long 2>$null)
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -notin @(0, 1)) {
+        throw "pnpm list -g failed with exit code $exitCode."
+    }
+    $text = ($lines -join [Environment]::NewLine).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        throw 'pnpm list -g returned no JSON.'
+    }
+    $parsedValue = $text | ConvertFrom-Json -ErrorAction Stop
+    $parsed = @($parsedValue)
+    if ($parsed.Count -eq 0) {
+        throw 'pnpm list -g returned no global groups.'
+    }
+    return $parsed
+}
+
+function Find-WmtPnpmGroupForPackage {
+    param([object[]]$Groups, [string]$Id)
+    foreach ($group in @($Groups)) {
+        if ($null -eq $group) { continue }
+        $dependenciesProperty = $group.PSObject.Properties['dependencies']
+        if (-not $dependenciesProperty -or $null -eq $dependenciesProperty.Value) { continue }
+        $dependencyProperty = $dependenciesProperty.Value.PSObject.Properties[$Id]
+        if (-not $dependencyProperty -or $null -eq $dependencyProperty.Value) { continue }
+        $packagePathProperty = $dependencyProperty.Value.PSObject.Properties['path']
+        if (-not $packagePathProperty) { continue }
+        $packagePath = ConvertTo-WmtPlainPath -Value ([string]$packagePathProperty.Value)
+        if ([string]::IsNullOrWhiteSpace($packagePath)) { continue }
+        $nodeModulesPath = Split-Path -Parent $packagePath
+        if ([string]::IsNullOrWhiteSpace($nodeModulesPath)) { continue }
+        $groupPath = Split-Path -Parent $nodeModulesPath
+        if ([string]::IsNullOrWhiteSpace($groupPath)) { continue }
+        return [PSCustomObject]@{
+            GroupPath   = $groupPath
+            PackagePath = $packagePath
+        }
+    }
+    return $null
+}
+
+function Get-WmtPnpmRepairSelector {
+    param([string]$Alias, [string]$Spec, [string]$GroupPath)
+    $specText = ([string]$Spec).Trim()
+    if ($specText -match '^(?i)(?:file|link|git|git\+|https?|npm|jsr|workspace|catalog|patch):' -or
+        $specText -match '[/\\]') {
+        return "$Alias@$specText"
+    }
+    $installedManifestPath = Join-Path (Join-Path (Join-Path $GroupPath 'node_modules') $Alias) 'package.json'
+    if (Test-Path -LiteralPath $installedManifestPath -PathType Leaf) {
+        try {
+            $installedManifest = Get-Content -LiteralPath $installedManifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $installedVersion = ([string]$installedManifest.version).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($installedVersion)) {
+                return "$Alias@$installedVersion"
+            }
+        }
+        catch {}
+    }
+    return "$Alias@$specText"
+}
+
+function Test-WmtPnpmRepairShims {
+    param([object[]]$Groups, [string]$Id, [string]$GlobalBinDir)
+    $match = Find-WmtPnpmGroupForPackage -Groups $Groups -Id $Id
+    if (-not $match) {
+        throw "The repaired pnpm group no longer contains $Id."
+    }
+    $manifestPath = Join-Path $match.GroupPath 'package.json'
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $dependenciesProperty = $manifest.PSObject.Properties['dependencies']
+    if (-not $dependenciesProperty -or $null -eq $dependenciesProperty.Value) {
+        throw 'The repaired pnpm group has no dependency manifest.'
+    }
+    foreach ($dependencyProperty in @($dependenciesProperty.Value.PSObject.Properties)) {
+        $alias = [string]$dependencyProperty.Name
+        $installedPath = Join-Path (Join-Path (Join-Path $match.GroupPath 'node_modules') $alias) 'package.json'
+        if (-not (Test-Path -LiteralPath $installedPath -PathType Leaf)) {
+            throw "The repaired pnpm group is missing $alias."
+        }
+        $installedManifest = Get-Content -LiteralPath $installedPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $binProperty = $installedManifest.PSObject.Properties['bin']
+        if (-not $binProperty -or $null -eq $binProperty.Value) { continue }
+        $binNames = @()
+        if ($binProperty.Value -is [string]) {
+            $binNames = @($alias)
+        }
+        else {
+            $binNames = @($binProperty.Value.PSObject.Properties.Name)
+        }
+        foreach ($binName in $binNames) {
+            if ([string]::IsNullOrWhiteSpace([string]$binName)) { continue }
+            $found = $false
+            foreach ($extension in @('', '.cmd', '.ps1', '.exe', '.bat')) {
+                if (Test-Path -LiteralPath (Join-Path $GlobalBinDir ($binName + $extension)) -PathType Leaf) {
+                    $found = $true
+                    break
+                }
+            }
+            if (-not $found) {
+                throw "The repaired pnpm group is missing the global shim for $binName."
+            }
+        }
+    }
+}
+
+try {
+    $groups = @(Get-WmtPnpmGroups)
+    $match = Find-WmtPnpmGroupForPackage -Groups $groups -Id $packageId
+    if (-not $match) {
+        throw "The global pnpm group for $packageId could not be found."
+    }
+    $manifestPath = Join-Path $match.GroupPath 'package.json'
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $dependenciesProperty = $manifest.PSObject.Properties['dependencies']
+    if (-not $dependenciesProperty -or $null -eq $dependenciesProperty.Value) {
+        throw 'The pnpm global group has no dependency manifest.'
+    }
+    $selectors = [System.Collections.Generic.List[string]]::new()
+    foreach ($dependencyProperty in @($dependenciesProperty.Value.PSObject.Properties)) {
+        $alias = ([string]$dependencyProperty.Name).Trim()
+        if ([string]::IsNullOrWhiteSpace($alias)) { continue }
+        if ($alias -in @('pnpm', '@pnpm/exe')) {
+            throw 'pnpm itself must be updated with "pnpm self-update", not through a global package repair.'
+        }
+        $selector = Get-WmtPnpmRepairSelector -Alias $alias -Spec ([string]$dependencyProperty.Value) -GroupPath $match.GroupPath
+        if ([string]::IsNullOrWhiteSpace($selector)) {
+            throw "The installed version for $alias could not be resolved."
+        }
+        [void]$selectors.Add($selector)
+    }
+    if ($selectors.Count -eq 0) {
+        throw 'The pnpm global group has no packages to repair.'
+    }
+    $selectorArgs = $selectors.ToArray()
+    Write-Host "WMT pnpm repair: reinstalling the complete global group at installed versions: $($selectorArgs -join ', ')"
+    & pnpm add -g --force --save-exact @selectorArgs
+    $addExitCode = $LASTEXITCODE
+    if ($addExitCode -ne 0) {
+        throw "pnpm add -g failed with exit code $addExitCode."
+    }
+
+    $verifyGroups = @(Get-WmtPnpmGroups)
+    $binLines = @(& pnpm bin -g 2>$null)
+    $binExitCode = $LASTEXITCODE
+    if ($binExitCode -ne 0) {
+        throw "pnpm bin -g failed with exit code $binExitCode."
+    }
+    $globalBinDir = ConvertTo-WmtPlainPath -Value (($binLines -join [Environment]::NewLine).Trim())
+    if ([string]::IsNullOrWhiteSpace($globalBinDir)) {
+        throw 'pnpm bin -g did not return a global bin directory.'
+    }
+    Test-WmtPnpmRepairShims -Groups $verifyGroups -Id $packageId -GlobalBinDir $globalBinDir
+    Write-Host 'WMT pnpm repair: verified the package and its global shims.'
+    exit 0
+}
+catch {
+    Write-Host "WMT pnpm repair failed: $($_.Exception.Message)"
+    exit 1
+}
+'@
+
+        $escapedPackageId = ([string]$PackageId).Replace("'", "''")
+        $repairScript = $repairScript.Replace('__WMT_PNPM_PACKAGE_ID__', $escapedPackageId)
+        $encodedCommand = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($repairScript))
+        return "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encodedCommand"
     }
 
     function Add-WmtPackageTranscriptLine {
@@ -47140,14 +52607,34 @@ exit /b %WMT_EXIT%
         Write-Output "LOG:[Store] Microsoft Store updates will be invoked and monitored through the Store GUI."
     }
 
-    $total = @($items).Count
+    $groupTotal = @($items).Count
+    $total = [int]$ArgsDict.TotalItems
+    if ($total -le 0) { $total = $groupTotal }
     $index = 0
+    $groupIndex = 0
     foreach ($item in $items) {
-        $index++
-        $id = $item.Id
-        $name = $item.Name
-        $src = $item.Source
-        $srcKey = ([string]$src).ToLowerInvariant()
+        $groupIndex++
+        $index = $groupIndex
+        $id = ""
+        $name = ""
+        $src = ""
+        $selfUpdateExePath = ""
+        $selfUpdateBackupPath = ""
+        try {
+            # Resolve the global action index before reading any package
+            # properties. A property getter failure must still report the
+            # item's global index rather than a provider-local fallback.
+            try {
+                if ($item.PSObject.Properties["WmtActionIndex"]) {
+                    $globalActionIndex = [int]$item.WmtActionIndex
+                    if ($globalActionIndex -gt 0) { $index = $globalActionIndex }
+                }
+            }
+            catch {}
+            $id = [string]$item.Id
+            $name = [string]$item.Name
+            $src = [string]$item.Source
+            $srcKey = ([string]$src).ToLowerInvariant()
         $providerLogFilesEnabled = $true
         if ($item.PSObject.Properties["ProviderLogFilesEnabled"]) {
             $providerLogFilesEnabled = [bool]$item.ProviderLogFilesEnabled
@@ -47695,8 +53182,17 @@ exit /b %WMT_EXIT%
                 if ($act -eq "Install") { $cmd = "pnpm add -g `"$id`"" }
                 if ($act -eq "Update") { $cmd = "pnpm update -g `"$id`"" }
                 if ($act -eq "Uninstall") { $cmd = "pnpm remove -g `"$id`"" }
-                if ($act -eq "Repair") { $cmd = "pnpm rebuild `"$id`"" }
-                $userCmd = $cmd
+                # pnpm rebuild is project-scoped, while a global update skips
+                # an unchanged lockfile and can report success without
+                # reinstalling anything. Repair with a forced reinstall of
+                # the complete isolated group at the installed versions, then
+                # verify the package files and every expected global shim.
+                if ($act -eq "Repair") {
+                    $cmd = New-WmtPnpmGlobalRepairCommand -PackageId $id
+                    $displayCmd = "Repair pnpm global group for $id (preserve exact installed group)"
+                    $userCmd = $displayCmd
+                }
+                else { $userCmd = $cmd }
             }
             # --- CHOCOLATEY ---
             elseif ($src -eq "chocolatey" -or $src -eq "choco") {
@@ -47742,6 +53238,31 @@ exit /b %WMT_EXIT%
 
             if ($wingetArgs) { $wingetAttemptStartedAt = Get-Date }
 
+            # A WinGet portable upgrade deletes the target EXE before installing
+            # the new one. If this row is WMT's own package and the running image
+            # is the installed package EXE, move it aside so the upgrade can
+            # proceed without exiting WMT or interrupting the rest of the batch.
+            if ($srcKey -eq "winget" -and $act -eq "Update" -and
+                -not $isCustomUpdateCommand -and
+                [string]::IsNullOrWhiteSpace([string]$tmpl) -and
+                [string]::Equals($id, $wmtWingetPackageId, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $selfUpdateExePath = Get-WmtSelfUpdateExePath `
+                    -PackageId $wmtWingetPackageId `
+                    -ProcessPath $wmtProcessPath `
+                    -IsCompiledExe $wmtIsCompiledExe `
+                    -PackageExeName $wmtWingetExeName `
+                    -CommandExeName $wmtWingetCommandExeName
+                if (-not [string]::IsNullOrWhiteSpace($selfUpdateExePath)) {
+                    $selfUpdateBackupPath = Move-WmtSelfUpdateExeAside -ExePath $selfUpdateExePath
+                    if (-not [string]::IsNullOrWhiteSpace($selfUpdateBackupPath)) {
+                        Write-Output "LOG:[Update] WMT is updating its own WinGet package. The running EXE was moved aside to: $selfUpdateBackupPath"
+                    }
+                    else {
+                        Write-Output "LOG:[Update] WMT could not move its running EXE aside; the WinGet self-upgrade may fail because Windows locks the running image."
+                    }
+                }
+            }
+
             if ($useVisibleWindow) {
                 $windowTag = switch -Regex ($src) {
                     "^(winget)$" { "Winget"; break }
@@ -47764,6 +53285,8 @@ exit /b %WMT_EXIT%
                 elseif ($isChocoUpdate) { $windowTag = "Chocolatey" }
                 elseif ($isPythonUpdate) { $windowTag = "Python" }
                 Write-Output "LOG:[$act] Launching visible $windowTag window for: $name"
+                $previousProviderActionPath = $null
+                $providerActionPathChanged = $false
                 try {
                     $holdSeconds = if ($src -eq "msstore") { 5 } else { 0 }
                     # Custom overrides use a native stdout/stderr reader that mirrors
@@ -47777,6 +53300,11 @@ exit /b %WMT_EXIT%
                         $customCaptureRunnerPath = [string]$nativeCapture.RunnerPath
                     }
                     $visibleTranscriptPath = if ($isCustomUpdateCommand -or $srcKey -eq "legendary") { "" } elseif ($srcKey -eq "winget") { $wingetConsoleTranscriptPath } else { $providerTranscriptPath }
+                    if ($providerLogKey -in @("npm", "pnpm")) {
+                        $previousProviderActionPath = [string]$env:PATH
+                        $env:PATH = Get-WmtProviderActionPath -Command $visibleCommand -Path $previousProviderActionPath
+                        $providerActionPathChanged = $true
+                    }
                     $p = Invoke-VisibleCmd $visibleCommand "WMT $windowTag $act - $name" -HoldSeconds $holdSeconds -TranscriptPath $visibleTranscriptPath
 
                     # Preserve TimedOut and TerminationFailed on failed installers.
@@ -47796,6 +53324,7 @@ exit /b %WMT_EXIT%
                     }
                 }
                 finally {
+                    if ($providerActionPathChanged) { $env:PATH = $previousProviderActionPath }
                     # The generated runner carries the encoded custom command.
                     # Never leave it behind in the user's TEMP folder.
                     if (-not [string]::IsNullOrWhiteSpace($customCaptureRunnerPath)) {
@@ -47854,7 +53383,19 @@ exit /b %WMT_EXIT%
                 }
                 $p = $null
                 $headlessTranscriptPath = if ($commandOwnsProviderTranscript) { "" } else { $providerTranscriptPath }
-                Invoke-WingetCmd -Command $cmd -TimeoutSeconds $commandTimeoutSeconds -IdleTimeoutSeconds $commandIdleTimeoutSeconds -ActivityProcessNamePattern $activityProcessNamePattern -CommandLabel $commandLabel -TranscriptPath $headlessTranscriptPath -SuppressActiveTranscriptMirror:$commandOwnsProviderTranscript -Result ([ref]$p)
+                $previousProviderActionPath = $null
+                $providerActionPathChanged = $false
+                try {
+                    if ($providerLogKey -in @("npm", "pnpm")) {
+                        $previousProviderActionPath = [string]$env:PATH
+                        $env:PATH = Get-WmtProviderActionPath -Command $cmd -Path $previousProviderActionPath
+                        $providerActionPathChanged = $true
+                    }
+                    Invoke-WingetCmd -Command $cmd -TimeoutSeconds $commandTimeoutSeconds -IdleTimeoutSeconds $commandIdleTimeoutSeconds -ActivityProcessNamePattern $activityProcessNamePattern -CommandLabel $commandLabel -TranscriptPath $headlessTranscriptPath -SuppressActiveTranscriptMirror:$commandOwnsProviderTranscript -Result ([ref]$p)
+                }
+                finally {
+                    if ($providerActionPathChanged) { $env:PATH = $previousProviderActionPath }
+                }
             }
             if (-not $wingetArgs) { Write-Output "LOG:[$act][$index/$total] Process completed with exit code: $($p.ExitCode)" }
             if (-not [string]::IsNullOrWhiteSpace($providerTranscriptPath) -and (Test-Path -LiteralPath $providerTranscriptPath -PathType Leaf)) {
@@ -47922,6 +53463,10 @@ exit /b %WMT_EXIT%
                 # --- FAILURE HANDLING ---
                 $dec = "$($p.ExitCode)"
                 $errDesc = "Unknown Error"
+                # WinGet rejects user-scoped packages before starting their installer
+                # when invoked from WMT's elevated context. This exact error is
+                # recoverable through the existing non-elevated interactive retry.
+                $isWingetUserScopeError = ($srcKey -eq "winget" -and $hex -eq "0x8a15007d")
 
                 if ($ErrorCodes.ContainsKey($hex)) { $errDesc = $ErrorCodes[$hex] }
                 elseif ($ErrorCodes.ContainsKey($dec)) { $errDesc = $ErrorCodes[$dec] }
@@ -47965,12 +53510,19 @@ exit /b %WMT_EXIT%
                     if ($terminationFailed) {
                         Write-Output "LOG:[$act][$index/$total] FAILED: $name ($timeoutReason; Winget could not be confirmed terminated)"
                         Write-Output "RESULT:${index}:FAILED:$name"
-                        Write-Output "LOG:[$act] Aborting the remaining batch so another package action cannot overlap the surviving Winget process."
-                        for ($remainingIndex = $index + 1; $remainingIndex -le $total; $remainingIndex++) {
-                            $remainingItem = @($items)[$remainingIndex - 1]
-                            $remainingName = if ($remainingItem -and $remainingItem.Name) { [string]$remainingItem.Name } else { "Unstarted item $remainingIndex" }
-                            Write-Output "LOG:[$act][$remainingIndex/$total] FAILED: $remainingName (not started because the previous Winget process may still be running)"
-                            Write-Output "RESULT:${remainingIndex}:FAILED:$remainingName"
+                        Write-Output "LOG:[$act] Aborting the remaining Winget batch so another package action cannot overlap the surviving Winget process."
+                        for ($remainingGroupIndex = $groupIndex + 1; $remainingGroupIndex -le $groupTotal; $remainingGroupIndex++) {
+                            $remainingItem = @($items)[$remainingGroupIndex - 1]
+                            $remainingActionIndex = $remainingGroupIndex
+                            try {
+                                if ($remainingItem -and $remainingItem.PSObject.Properties["WmtActionIndex"] -and [int]$remainingItem.WmtActionIndex -gt 0) {
+                                    $remainingActionIndex = [int]$remainingItem.WmtActionIndex
+                                }
+                            }
+                            catch {}
+                            $remainingName = if ($remainingItem -and $remainingItem.Name) { [string]$remainingItem.Name } else { "Unstarted item $remainingGroupIndex" }
+                            Write-Output "LOG:[$act][$remainingActionIndex/$total] FAILED: $remainingName (not started because the previous Winget process may still be running)"
+                            Write-Output "RESULT:${remainingActionIndex}:FAILED:$remainingName"
                         }
                         break
                     }
@@ -47979,7 +53531,7 @@ exit /b %WMT_EXIT%
                     continue
                 }
 
-                if ($useVisibleWindow) {
+                if ($useVisibleWindow -and -not $isWingetUserScopeError) {
                     Write-Output "LOG:[$act][$index/$total] FAILED [$hex] ${errDesc} - $name (see visible window output)"
                     Write-Output "RESULT:${index}:FAILED:$name"
                     continue
@@ -48023,7 +53575,10 @@ exit /b %WMT_EXIT%
                     continue
                 }
 
-                if ($dec -eq "1603") {
+                if ($isWingetUserScopeError) {
+                    Write-Output "LOG:[$act][$index/$total] FAILED [$hex] ${errDesc} - $name (retrying in non-elevated user context)"
+                }
+                elseif ($dec -eq "1603") {
                     Write-Output "LOG:[$act] Initial attempt failed (1603) for $name. Retrying in interactive user mode..."
                 }
                 else {
@@ -48073,20 +53628,96 @@ exit /b %WMT_EXIT%
             Write-Output "LOG:[$act][$index/$total] SKIPPED: No command generated for source '$src' ($name)"
             Write-Output "RESULT:${index}:SKIPPED:$name"
         }
+        }
+        catch {
+            $itemError = $_.Exception.Message
+            $failedItemName = if ([string]::IsNullOrWhiteSpace($name)) { "item $index" } else { $name }
+            Write-Output "LOG:[$act][$index/$total] FAILED: $failedItemName ($itemError)"
+            Write-Output "RESULT:${index}:FAILED:$failedItemName"
+        }
+        finally {
+            # If WinGet did not install the new EXE, put the running image back
+            # so the original launch path keeps working. A successful install
+            # leaves the .bak for the next launch to remove.
+            if (-not [string]::IsNullOrWhiteSpace($selfUpdateBackupPath)) {
+                Restore-WmtSelfUpdateExe -ExePath $selfUpdateExePath
+            }
+        }
     }
 }
 
-$script:WingetOutputQueue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
-$script:WingetJob = New-WmtPooledPowerShell
-[void]$script:WingetJob.AddScript($wingetWorkerScript.ToString()).AddArgument($jobArgs).AddArgument($script:WingetOutputQueue)
-$script:WingetAsyncResult = $script:WingetJob.BeginInvoke()
+$script:WingetJob = $null
+$script:WingetAsyncResult = $null
+$script:WingetOutputQueue = $null
+
+# Each provider gets an independent worker. A startup failure or runtime fault
+# is confined to that provider group; sibling providers continue concurrently.
+foreach ($providerGroup in @($providerActionGroups)) {
+    $providerGroupItems = @($providerGroup.Items)
+    if ($providerGroupItems.Count -eq 0) { continue }
+    $groupQueue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+    $groupArgs = $jobArgs.Clone()
+    $groupArgs["Items"] = $providerGroupItems
+    $groupArgs["ProviderKey"] = [string]$providerGroup.ProviderKey
+    $groupJob = $null
+    $groupInvocation = $null
+    try {
+        $groupJob = New-WmtPooledPowerShell
+        [void]$groupJob.AddScript($wingetWorkerScript.ToString()).AddArgument($groupArgs).AddArgument($groupQueue)
+        $groupInvocation = $groupJob.BeginInvoke()
+        $timeoutSeconds = Get-WmtUpdateActionTimeoutSeconds -ProviderKey ([string]$providerGroup.ProviderKey)
+        [void]$script:WingetActionJobs.Add([PSCustomObject]@{
+            ProviderKey = [string]$providerGroup.ProviderKey
+            Items = $providerGroupItems
+            Job = $groupJob
+            Invocation = $groupInvocation
+            Queue = $groupQueue
+            SubmittedAt = [DateTime]::UtcNow
+            Started = $false
+            StartedAt = $null
+            DeadlineUtc = [DateTime]::MaxValue
+            TimeoutSeconds = $timeoutSeconds
+            CurrentItemName = ""
+            CurrentItemSource = ""
+            CurrentIndex = 0
+            Completed = $false
+            TimedOut = $false
+        })
+    }
+    catch {
+        $startupError = $_.Exception.Message
+        try { if ($groupJob) { $groupJob.Dispose() } } catch {}
+        Write-GuiLog "[$($script:WingetActiveAction)][$($providerGroup.ProviderKey)] Provider action worker could not start: $startupError"
+        [void](Complete-WmtUpdateActionProviderFailure `
+                -ProviderKey ([string]$providerGroup.ProviderKey) `
+                -Items $providerGroupItems `
+                -Message $startupError)
+    }
+}
 
 # 3. Shared UI monitor for live update output and completion
 try { Unregister-WmtUiPollOperation -Name "WingetAction" } catch {}
 $script:WingetTimer = $null
 $script:ProcessWingetLines = {
-    param($lines)
+    param($lines, $ActionJob = $null)
     foreach ($line in $lines) {
+        if ($line -match "^ACTION_PROVIDER_STARTED:(.+)$") {
+            if ($ActionJob) {
+                $providerStarted = $false
+                try { if ($ActionJob.PSObject.Properties["Started"]) { $providerStarted = [bool]$ActionJob.Started } } catch {}
+                if (-not $providerStarted) {
+                    try {
+                        $timeoutSeconds = 7200
+                        if ($ActionJob.PSObject.Properties["TimeoutSeconds"]) { $timeoutSeconds = [int]$ActionJob.TimeoutSeconds }
+                        $ActionJob.Started = $true
+                        $ActionJob.StartedAt = [DateTime]::UtcNow
+                        $ActionJob.DeadlineUtc = [DateTime]::UtcNow.AddSeconds($timeoutSeconds)
+                    }
+                    catch {}
+                }
+            }
+            continue
+        }
         if ($line -match "^STEAM_OPEN:(.+)$") {
             $payload = $null
             try {
@@ -48099,7 +53730,7 @@ $script:ProcessWingetLines = {
 
             $steamUri = "steam://open/downloads"
             $steamRunUri = ""
-            $packageName = $script:WingetCurrentItemName
+            $packageName = if ($ActionJob -and -not [string]::IsNullOrWhiteSpace([string]$ActionJob.CurrentItemName)) { [string]$ActionJob.CurrentItemName } else { $script:WingetCurrentItemName }
             $appId = ""
             if ($payload) {
                 if (-not [string]::IsNullOrWhiteSpace([string]$payload.Uri)) { $steamUri = [string]$payload.Uri }
@@ -48232,7 +53863,7 @@ $script:ProcessWingetLines = {
             $fallbackId = ""
             $reason = ""
             $reasonText = ""
-            $packageName = $script:WingetCurrentItemName
+            $packageName = if ($ActionJob -and -not [string]::IsNullOrWhiteSpace([string]$ActionJob.CurrentItemName)) { [string]$ActionJob.CurrentItemName } else { $script:WingetCurrentItemName }
             if ($payload) {
                 $storeUri = ([string]$payload.StoreUri).Trim()
                 $webUri = ([string]$payload.WebUri).Trim()
@@ -48390,13 +54021,54 @@ $script:ProcessWingetLines = {
                     $script:WingetProgressFailed++
                 }
                 if ($doneIndex -eq $script:WingetCurrentIndex) { $script:WingetCurrentPercent = 0 }
-                & $script:SetWingetLastResultUi $result $resultName $doneIndex $script:WingetProgressTotal
+                $resultDetail = ""
+                if ($script:WingetActionItemLogMessages -is [System.Collections.IDictionary] -and
+                    $script:WingetActionItemLogMessages.ContainsKey($doneIndex)) {
+                    $resultDetail = [string]$script:WingetActionItemLogMessages[$doneIndex]
+                }
+                $actionItems = @($script:WingetActionItems)
+                $actionItem = if ($doneIndex -ge 1 -and $doneIndex -le $actionItems.Count) { $actionItems[$doneIndex - 1] } else { $null }
+                $attemptedWithRunningApps = $false
+                $runningSummary = ""
+                if ($actionItem) {
+                    try {
+                        if ($actionItem.PSObject.Properties["WmtAttemptedWithRunningApps"]) {
+                            $attemptedWithRunningApps = [bool]$actionItem.WmtAttemptedWithRunningApps
+                        }
+                    }
+                    catch {}
+                    if ($attemptedWithRunningApps) {
+                        try {
+                            if ($actionItem.PSObject.Properties["WmtRunningAppSummary"]) {
+                                $runningSummary = ([string]$actionItem.WmtRunningAppSummary).Trim()
+                            }
+                        }
+                        catch {}
+                        if (-not [string]::IsNullOrWhiteSpace($runningSummary)) {
+                            $attemptContext = if ($result -eq "SUCCESS") {
+                                "Succeeded while $($runningSummary) remained running."
+                            }
+                            else {
+                                "Attempted while $($runningSummary) remained running."
+                            }
+                            $resultDetail = if ([string]::IsNullOrWhiteSpace($resultDetail)) { $attemptContext } else { "$resultDetail $attemptContext" }
+                        }
+                    }
+                }
+                & $script:SetWingetLastResultUi `
+                    $result `
+                    $resultName `
+                    $doneIndex `
+                    $script:WingetProgressTotal `
+                    $resultDetail `
+                    -Attempted:$attemptedWithRunningApps
                 & $script:RefreshWingetProgressUi
             }
             continue
         }
         if ($line -match "^ITEM_SOURCE:(.*)$") {
             $script:WingetCurrentItemSource = ([string]$matches[1]).Trim().ToLowerInvariant()
+            if ($ActionJob) { $ActionJob.CurrentItemSource = $script:WingetCurrentItemSource }
             $script:WingetCurrentItemStartedAt = Get-Date
             continue
         }
@@ -48404,6 +54076,10 @@ $script:ProcessWingetLines = {
             $i = [int]$matches[1]
             $t = [int]$matches[2]
             $n = $matches[3]
+            if ($ActionJob) {
+                $ActionJob.CurrentIndex = $i
+                $ActionJob.CurrentItemName = $n
+            }
             $script:WingetCurrentIndex = $i
             $script:WingetCurrentPercent = 0
             $script:WingetCurrentItemName = $n
@@ -48413,6 +54089,43 @@ $script:ProcessWingetLines = {
         }
         if ($line -match "^LOG:(.*)") {
             $logMsg = $matches[1].Trim()
+            $logItemIndex = 0
+            # Provider workers run concurrently. Prefer this worker's current
+            # global action index so an unnumbered installer error cannot be
+            # attributed to a sibling provider's active item.
+            if ($ActionJob) {
+                try {
+                    if ($ActionJob.PSObject.Properties["CurrentIndex"]) {
+                        $logItemIndex = [int]$ActionJob.CurrentIndex
+                    }
+                }
+                catch {}
+            }
+            if ($logItemIndex -le 0) {
+                try { $logItemIndex = [int]$script:WingetCurrentIndex } catch {}
+            }
+            if ($logMsg -match '\[(\d+)/\d+\]') {
+                try { $logItemIndex = [int]$matches[1] } catch {}
+            }
+            if ($logItemIndex -gt 0 -and
+                $script:WingetActionItemLogMessages -is [System.Collections.IDictionary] -and
+                $logMsg -match '(?i)(FAILED|SKIPPED|CANCELLED|error|resources.+in use|exited with code|timed out|access is denied|cannot |could not )') {
+                $resultLogDetail = [regex]::Replace($logMsg, '^\s*\[[^\]]+\]\s*\[\d+/\d+\]\s*', '')
+                $existingResultDetail = [string]$script:WingetActionItemLogMessages[$logItemIndex]
+                if (-not [string]::IsNullOrWhiteSpace($existingResultDetail) -and
+                    $existingResultDetail -ne $resultLogDetail) {
+                    if ($existingResultDetail.IndexOf($resultLogDetail, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $resultLogDetail = $existingResultDetail
+                    }
+                    elseif ($resultLogDetail.IndexOf($existingResultDetail, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                        # Put the final provider status first, but retain a
+                        # distinct installer/MSI diagnostic explaining it.
+                        $resultLogDetail = "$resultLogDetail | $existingResultDetail"
+                    }
+                }
+                if ($resultLogDetail.Length -gt 900) { $resultLogDetail = $resultLogDetail.Substring(0, 900) }
+                $script:WingetActionItemLogMessages[$logItemIndex] = $resultLogDetail
+            }
             if ($logMsg -match "^\[Store CLI\]\s+Error 0x80073d02:") {
                 $script:WingetStoreResourcesInUseSeen = $true
                 if ($script:WingetStoreErrorLogSeen.ContainsKey($logMsg)) { continue }
@@ -48433,96 +54146,54 @@ $script:ProcessWingetLines = {
 }
 
 $script:DrainWingetOutputQueue = {
-    $batch = [System.Collections.Generic.List[object]]::new()
-    if ($script:WingetOutputQueue) {
-        $queuedItem = $null
-        while ($script:WingetOutputQueue.TryDequeue([ref]$queuedItem)) {
-            [void]$batch.Add($queuedItem)
-            $queuedItem = $null
-        }
+    foreach ($actionJob in @($script:WingetActionJobs)) {
+        if (-not $actionJob -or -not $actionJob.Queue) { continue }
+        [void](Receive-WmtUpdateActionProviderOutput -ActionJob $actionJob -ProcessLines $script:ProcessWingetLines)
     }
-    if ($batch.Count -gt 0) { & $script:ProcessWingetLines $batch.ToArray() }
 }
 
 Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTick {
         try {
-            if (-not $script:WingetJob) {
+            if (-not $script:WingetActiveAction) {
                 Unregister-WmtUiPollOperation -Name "WingetAction"
                 return
             }
             & $script:DrainWingetOutputQueue
-            if ($script:WingetAsyncResult -and -not $script:WingetAsyncResult.IsCompleted -and $script:WingetActionStartedAt -and $script:WingetCurrentItemName) {
+            $runningActionJob = @($script:WingetActionJobs | Where-Object { $_ -and -not $_.Completed -and -not $_.TimedOut } | Select-Object -First 1)[0]
+            if ($runningActionJob -and $runningActionJob.StartedAt -and $runningActionJob.CurrentItemName) {
                 try {
-                    $elapsed = (Get-Date) - $script:WingetActionStartedAt
+                    $elapsed = (Get-Date) - [DateTime]$runningActionJob.StartedAt
                     $elapsedText = $elapsed.ToString("mm\:ss", [System.Globalization.CultureInfo]::InvariantCulture)
-                    $curIdx = [Math]::Max(1, $script:WingetCurrentIndex)
-                    $lblWingetStatus.Text = "$($script:WingetActiveAction) ${curIdx}/$($script:WingetProgressTotal): $($script:WingetCurrentItemName)  (${elapsedText})"
+                    $curIdx = [Math]::Max(1, [int]$runningActionJob.CurrentIndex)
+                    $lblWingetStatus.Text = "$($script:WingetActiveAction) [$($runningActionJob.ProviderKey)] ${curIdx}/$($script:WingetProgressTotal): $($runningActionJob.CurrentItemName)  (${elapsedText})"
                 }
                 catch {}
             }
-            if ($script:WingetAsyncResult -and $script:WingetAsyncResult.IsCompleted) {
-                try {
-                    $finalOutput = @($script:WingetJob.EndInvoke($script:WingetAsyncResult))
-                    if ($finalOutput.Count -gt 0) { & $script:ProcessWingetLines $finalOutput }
+            # Settle each provider independently. A completed, failed, or
+            # timed-out provider is removed from the active list while sibling
+            # providers continue running.
+            for ($actionJobIndex = $script:WingetActionJobs.Count - 1; $actionJobIndex -ge 0; $actionJobIndex--) {
+                $actionJob = $script:WingetActionJobs[$actionJobIndex]
+                if (-not $actionJob) {
+                    $script:WingetActionJobs.RemoveAt($actionJobIndex)
+                    continue
                 }
-                catch {
-                    if (-not $script:WingetActionForcedTimeout) { throw }
+                $actionOutcome = Receive-WmtUpdateActionProviderWorker `
+                    -ActionJob $actionJob `
+                    -ProcessLines $script:ProcessWingetLines
+                if ([string]$actionOutcome -ne "Running") {
+                    $script:WingetActionJobs.RemoveAt($actionJobIndex)
                 }
-                & $script:DrainWingetOutputQueue
-                try { $script:WingetJob.Dispose() } catch {}
-                $script:WingetJob = $null
-                $script:WingetAsyncResult = $null
-                $script:WingetOutputQueue = $null
+            }
+
+            if ($script:WingetActionJobs.Count -eq 0) {
+                $finalizedNow = [bool](Complete-WmtUpdateActionFinalization)
+                if (-not $finalizedNow) {
+                    Unregister-WmtUiPollOperation -Name "WingetAction"
+                    return
+                }
                 Unregister-WmtUiPollOperation -Name "WingetAction"
                 if ($script:WingetActiveAction) {
-                    if ($script:WingetProgressDone -lt $script:WingetProgressTotal) {
-                        $missing = $script:WingetProgressTotal - $script:WingetProgressDone
-                        $script:WingetProgressDone = $script:WingetProgressTotal
-                        if ($script:WingetActionForcedTimeout) {
-                            $script:WingetProgressFailed += $missing
-                            $missingName = if ([string]::IsNullOrWhiteSpace($script:WingetCurrentItemName)) { "Pip item" } else { $script:WingetCurrentItemName }
-                            & $script:SetWingetLastResultUi "FAILED" $missingName $script:WingetProgressTotal $script:WingetProgressTotal
-                            Write-GuiLog "[$($script:WingetActiveAction)] FAILED: $missing item(s) stopped after the pip action timeout."
-                        }
-                        elseif ($script:WingetActionHasStoreCli) {
-                            $script:WingetProgressFailed += $missing
-                            $missingName = if ([string]::IsNullOrWhiteSpace($script:WingetCurrentItemName)) { "Microsoft Store item" } else { $script:WingetCurrentItemName }
-                            & $script:SetWingetLastResultUi "FAILED" $missingName $script:WingetProgressTotal $script:WingetProgressTotal
-                            if (-not $script:WingetStoreResourcesInUseSeen) {
-                                try {
-                                    $cutoff = if ($script:WingetActionStartedAt) { $script:WingetActionStartedAt.AddSeconds(-5) } else { (Get-Date).AddMinutes(-10) }
-                                    $storeTempFiles = @(
-                                        Get-ChildItem -Path $env:TEMP -Filter "WMT_StoreCLI_*.resources" -File -ErrorAction SilentlyContinue
-                                        Get-ChildItem -Path $env:TEMP -Filter "WMT_StoreCLI_*.screen" -File -ErrorAction SilentlyContinue
-                                        Get-ChildItem -Path $env:TEMP -Filter "WMT_StoreCLI_*.transcript" -File -ErrorAction SilentlyContinue
-                                    ) | Where-Object { $_.LastWriteTime -ge $cutoff }
-                                    foreach ($storeTempFile in $storeTempFiles) {
-                                        $storeTempText = Get-Content -Path $storeTempFile.FullName -Raw -ErrorAction SilentlyContinue
-                                        if ($storeTempText -match '(?is)(0x80073d02|resources\s+(?:it\s+)?modifies\s+are\s+currently\s+in\s+use|resources[\s\S]{0,240}currently\s+in\s+use)') {
-                                            $script:WingetStoreResourcesInUseSeen = $true
-                                            $resourcesInUseLog = "[Store CLI] Error 0x80073d02: The package could not be installed because resources it modifies are currently in use. Close the app and related Store/Xbox windows, then try again."
-                                            if (-not $script:WingetStoreErrorLogSeen.ContainsKey($resourcesInUseLog)) {
-                                                $script:WingetStoreErrorLogSeen[$resourcesInUseLog] = $true
-                                                Write-GuiLog $resourcesInUseLog
-                                            }
-                                            break
-                                        }
-                                    }
-                                }
-                                catch {}
-                            }
-                            if ($script:WingetStoreResourcesInUseSeen) {
-                                Write-GuiLog "[$($script:WingetActiveAction)] FAILED: $missing Store CLI item(s) ended after Microsoft Store reported 0x80073d02 resources currently in use."
-                            }
-                            else {
-                                Write-GuiLog "[$($script:WingetActiveAction)] FAILED: $missing Store CLI item(s) ended without a result. This usually means Store CLI was stopped after a stalled or cancelled update."
-                            }
-                        }
-                        else {
-                            # Some non-Store installers close their consoles without a reliable exit event.
-                            Write-GuiLog "[$($script:WingetActiveAction)] Notice: $missing item(s) completed silently without a standard success flag."
-                        }
-                    }
                     if ($script:WingetProgressFailed -gt 0) {
                         $lblWingetStatus.Text = "$($script:WingetActiveAction) completed with failures. $($script:WingetProgressDone)/$($script:WingetProgressTotal) done."
                         Write-GuiLog "[$($script:WingetActiveAction)] Completed with $($script:WingetProgressFailed) failure(s)."
@@ -48532,6 +54203,21 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                         Write-GuiLog "[$($script:WingetActiveAction)] Completed."
                     }
                 }
+                $completionIssues = @()
+                if ($script:WingetActionCompletionIssues) { $completionIssues = @($script:WingetActionCompletionIssues.ToArray()) }
+                $completionFailureIssues = @()
+                if ($script:WingetActionFailureIssues) { $completionFailureIssues = @($script:WingetActionFailureIssues.ToArray()) }
+                $completionAttemptedFailureIssues = @()
+                if ($script:WingetActionAttemptedFailureIssues) { $completionAttemptedFailureIssues = @($script:WingetActionAttemptedFailureIssues.ToArray()) }
+                Set-WmtUpdateCompletionSummaryUi `
+                    -TotalCount ([int]$script:WingetProgressTotal) `
+                    -SuccessCount ([int]$script:WingetProgressSuccess) `
+                    -SkippedCount ([int]$script:WingetProgressSkipped) `
+                    -FailedCount ([int]$script:WingetProgressFailed) `
+                    -PreflightSkippedCount ([int]$script:WingetPreflightSkippedCount) `
+                    -Issues $completionIssues `
+                    -FailureIssues $completionFailureIssues `
+                    -AttemptedFailureIssues $completionAttemptedFailureIssues
 
                 $script:WingetCurrentIndex = 0
                 $script:WingetCurrentPercent = 0
@@ -48591,6 +54277,10 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                 $script:WmtAutoInstallActive = $false
                 $script:WingetActiveAction = $null
                 $script:WingetActionItems = @()
+                $script:WingetActionProviderGroups = @()
+                if ($script:WingetActionJobs) { $script:WingetActionJobs.Clear() }
+                $script:WingetActionProviderKey = ""
+                $script:WingetActionFinalized = $true
                 $script:WingetActionStoreUpdateOnly = $false
                 $script:WingetActionForcedTimeout = $false
 
@@ -48601,6 +54291,14 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
                     if (Test-WmtAnyProviderAutoUpdateEnabled -Settings (Get-WmtSettings)) {
                         $script:WmtAutoInstallSuppressNextScan = $true
                     }
+                    # The verification scan normally clears the top result line.
+                    # Preserve a completed failure summary so an attempted
+                    # update's real error remains visible after later successes.
+                    $script:WmtPreserveUpdateResultOnNextScan = (
+                        [int]$script:WingetProgressFailed -gt 0 -and
+                        $lblWingetLastResult -and
+                        -not [string]::IsNullOrWhiteSpace([string]$lblWingetLastResult.Text)
+                    )
                     $btnWingetScan.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
                 }
             }
@@ -48609,6 +54307,11 @@ Register-WmtUiPollOperation -Name "WingetAction" -TestComplete { $false } -OnTic
             Reset-WmtUpdateUiAfterMonitorError -Context "Update completion monitor failed" -Exception $_.Exception -ErrorRecord $_
         }
     } | Out-Null
+    return $true
+}
+finally {
+    $script:WmtUpdateActionReserved = $false
+}
 }
 
 # 3. EVENT HANDLERS
@@ -48644,12 +54347,52 @@ function Get-WmtProviderToggleDefaults {
 param([string]$ProviderKey)
 
 $caps = Get-WmtProviderCapabilities
-$key = ([string]$ProviderKey).Trim().ToLowerInvariant()
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
 $cap = if ($caps.Contains($key)) { $caps[$key] } else { @{ Search = $false; Library = $false } }
 return [ordered]@{
-    Search = [bool]$cap.Search
-    Scan   = $true
-    Logs   = $true
+    Search                    = [bool]$cap.Search
+    Scan                      = $true
+    Logs                      = $true
+    IgnoreRunningAppWarning   = $false
+    AttemptWithRunningApps    = $false
+    # Unattended auto/headless updates always attempt running-app blockers by
+    # default. The manual-only toggles above remain opt-in.
+    AutoUpdateBypassRunningApps = ($key -eq "winget")
+}
+}
+
+function Get-WmtProviderRunningAppBypassToggleState {
+param(
+    [string]$ProviderKey,
+    $IgnoreRunningAppWarningControl = $null,
+    $AttemptWithRunningAppsControl = $null,
+    $AutoUpdateBypassRunningAppsControl = $null
+)
+
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
+if ($key -ne 'winget') {
+    return [PSCustomObject]@{
+        IgnoreRunningAppWarning     = $false
+        AttemptWithRunningApps      = $false
+        AutoUpdateBypassRunningApps = $false
+    }
+}
+$ignoreValue = $false
+$attemptValue = $false
+$autoBypassValue = $false
+if ($IgnoreRunningAppWarningControl) {
+    try { $ignoreValue = [bool]$IgnoreRunningAppWarningControl.IsChecked } catch {}
+}
+if ($AttemptWithRunningAppsControl) {
+    try { $attemptValue = [bool]$AttemptWithRunningAppsControl.IsChecked } catch {}
+}
+if ($AutoUpdateBypassRunningAppsControl) {
+    try { $autoBypassValue = [bool]$AutoUpdateBypassRunningAppsControl.IsChecked } catch {}
+}
+return [PSCustomObject]@{
+    IgnoreRunningAppWarning     = $ignoreValue
+    AttemptWithRunningApps      = $attemptValue
+    AutoUpdateBypassRunningApps = $autoBypassValue
 }
 }
 
@@ -48708,13 +54451,16 @@ try {
 
     if ($raw) {
         foreach ($entry_item in (Get-WmtToggleEntries $raw)) {
-            $k = ([string]$entry_item.Name).Trim().ToLowerInvariant()
+            $k = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$entry_item.Name)
             if ([string]::IsNullOrWhiteSpace($k)) { continue }
             $defaults = Get-WmtProviderToggleDefaults -ProviderKey $k
             $t = [ordered]@{
-                Search = [bool]$defaults.Search
-                Scan   = [bool]$defaults.Scan
-                Logs   = [bool]$defaults.Logs
+                Search                      = [bool]$defaults.Search
+                Scan                        = [bool]$defaults.Scan
+                Logs                        = [bool]$defaults.Logs
+                IgnoreRunningAppWarning     = [bool]$defaults.IgnoreRunningAppWarning
+                AttemptWithRunningApps      = [bool]$defaults.AttemptWithRunningApps
+                AutoUpdateBypassRunningApps = [bool]$defaults.AutoUpdateBypassRunningApps
             }
             $val = $entry_item.Value
             $s = Get-WmtToggleValue $val "Search"
@@ -48723,6 +54469,17 @@ try {
             if ($null -ne $sc) { $t["Scan"] = [bool]$sc }
             $lg = Get-WmtToggleValue $val "Logs"
             if ($null -ne $lg) { $t["Logs"] = [bool]$lg }
+            $ignoreWarning = Get-WmtToggleValue $val "IgnoreRunningAppWarning"
+            if ($null -ne $ignoreWarning) { $t["IgnoreRunningAppWarning"] = [bool]$ignoreWarning }
+            $attemptWithApps = Get-WmtToggleValue $val "AttemptWithRunningApps"
+            if ($null -ne $attemptWithApps) { $t["AttemptWithRunningApps"] = [bool]$attemptWithApps }
+            $autoUpdateBypass = Get-WmtToggleValue $val "AutoUpdateBypassRunningApps"
+            if ($null -ne $autoUpdateBypass) { $t["AutoUpdateBypassRunningApps"] = [bool]$autoUpdateBypass }
+            if ($k -ne "winget") {
+                $t["IgnoreRunningAppWarning"] = $false
+                $t["AttemptWithRunningApps"] = $false
+                $t["AutoUpdateBypassRunningApps"] = $false
+            }
             $toggles[$k] = $t
         }
     }
@@ -48791,14 +54548,17 @@ if ($Toggles) {
     }
 
     foreach ($toggleEntry in $toggleEntries) {
-        $k = ([string]$toggleEntry.Name).Trim().ToLowerInvariant()
+        $k = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$toggleEntry.Name)
         if ([string]::IsNullOrWhiteSpace($k)) { continue }
         $val = $toggleEntry.Value
         $defaults = Get-WmtProviderToggleDefaults -ProviderKey $k
         $entry = [ordered]@{
-            Search = if ($defaults.Search) { Get-WmtProviderToggleInputValue -Value $val -Name "Search" -Default ([bool]$defaults.Search) } else { $false }
-            Scan   = Get-WmtProviderToggleInputValue -Value $val -Name "Scan" -Default ([bool]$defaults.Scan)
-            Logs   = Get-WmtProviderToggleInputValue -Value $val -Name "Logs" -Default ([bool]$defaults.Logs)
+            Search                      = if ($defaults.Search) { Get-WmtProviderToggleInputValue -Value $val -Name "Search" -Default ([bool]$defaults.Search) } else { $false }
+            Scan                        = Get-WmtProviderToggleInputValue -Value $val -Name "Scan" -Default ([bool]$defaults.Scan)
+            Logs                        = Get-WmtProviderToggleInputValue -Value $val -Name "Logs" -Default ([bool]$defaults.Logs)
+            IgnoreRunningAppWarning     = if ($k -eq "winget") { Get-WmtProviderToggleInputValue -Value $val -Name "IgnoreRunningAppWarning" -Default ([bool]$defaults.IgnoreRunningAppWarning) } else { $false }
+            AttemptWithRunningApps      = if ($k -eq "winget") { Get-WmtProviderToggleInputValue -Value $val -Name "AttemptWithRunningApps" -Default ([bool]$defaults.AttemptWithRunningApps) } else { $false }
+            AutoUpdateBypassRunningApps = if ($k -eq "winget") { Get-WmtProviderToggleInputValue -Value $val -Name "AutoUpdateBypassRunningApps" -Default ([bool]$defaults.AutoUpdateBypassRunningApps) } else { $false }
         }
         $clean[$k] = $entry
     }
@@ -48821,8 +54581,9 @@ param($Settings, [string]$ProviderKey, [string]$ToggleName)
 
 if (-not $Settings) { $Settings = Get-WmtSettings }
 $toggles = Get-WmtProviderToggles -Settings $Settings
-$key = ([string]$ProviderKey).Trim().ToLowerInvariant()
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
 $name = ([string]$ToggleName).Trim()
+if ($name -in @("IgnoreRunningAppWarning", "AttemptWithRunningApps", "AutoUpdateBypassRunningApps") -and $key -ne "winget") { return $false }
 if (-not $toggles.Contains($key)) { return $false }
 $entry = $toggles[$key]
 if ($entry -is [System.Collections.IDictionary]) {
@@ -48841,7 +54602,7 @@ param(
 )
 
 if (-not $Settings) { $Settings = Get-WmtSettings }
-$key = ([string]$ProviderKey).Trim().ToLowerInvariant()
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
 $name = ([string]$ToggleName).Trim()
 $result = [PSCustomObject]@{ IsSet = $false; Value = $false }
 if ([string]::IsNullOrWhiteSpace($key) -or [string]::IsNullOrWhiteSpace($name)) { return $result }
@@ -48850,12 +54611,20 @@ $raw = Get-WmtSettingsMember -Settings $Settings -Name "ProviderExecutionOverrid
 if (-not $raw) { return $result }
 
 $entry = $null
+$requestedKey = ([string]$ProviderKey).Trim().ToLowerInvariant()
+$candidateKeys = @($key, $requestedKey) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique
 if ($raw -is [System.Collections.IDictionary]) {
-    if ($raw.Contains($key)) { $entry = $raw[$key] }
-    else {
-        foreach ($candidateKey in @($raw.Keys)) {
-            if ([string]::Equals([string]$candidateKey, $key, [System.StringComparison]::OrdinalIgnoreCase)) {
-                $entry = $raw[$candidateKey]
+    foreach ($candidateKey in @($candidateKeys)) {
+        if ($raw.Contains($candidateKey)) {
+            $entry = $raw[$candidateKey]
+            break
+        }
+    }
+    if (-not $entry) {
+        foreach ($rawKey in @($raw.Keys)) {
+            $canonicalRawKey = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$rawKey)
+            if ($candidateKeys -contains $canonicalRawKey) {
+                $entry = $raw[$rawKey]
                 break
             }
         }
@@ -48863,8 +54632,13 @@ if ($raw -is [System.Collections.IDictionary]) {
 }
 else {
     try {
-        $property = @($raw.PSObject.Properties | Where-Object { [string]::Equals($_.Name, $key, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
-        if ($property.Count -gt 0) { $entry = $property[0].Value }
+        foreach ($rawProperty in @($raw.PSObject.Properties)) {
+            $canonicalRawKey = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$rawProperty.Name)
+            if ($candidateKeys -contains $canonicalRawKey) {
+                $entry = $rawProperty.Value
+                break
+            }
+        }
     }
     catch {}
 }
@@ -48893,7 +54667,7 @@ function Get-WmtEffectiveProviderHeadless {
 param($Settings, [string]$ProviderKey)
 
 if (-not $Settings) { $Settings = Get-WmtSettings }
-$key = ([string]$ProviderKey).Trim().ToLowerInvariant()
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
 
 # Headless is a scan/update execution preference. A provider excluded from scans
 # is effectively not headless, even if it has a saved override.
@@ -48914,7 +54688,7 @@ function Get-WmtEffectiveProviderAutoUpdate {
 param($Settings, [string]$ProviderKey)
 
 if (-not $Settings) { $Settings = Get-WmtSettings }
-$key = ([string]$ProviderKey).Trim().ToLowerInvariant()
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
 if (-not (Get-WmtProviderToggle -Settings $Settings -ProviderKey $key -ToggleName "Scan")) { return $false }
 
 $fallback = [bool](Get-WmtUpdateAutoInstallEnabled -Settings $Settings)
@@ -48931,24 +54705,15 @@ $providerKeys = @(Get-WmtSettingsMember -Settings $Settings -Name "EnabledProvid
 if ($providerKeys.Count -eq 0) { $providerKeys = @((Get-WmtProviderCapabilities).Keys) }
 
 foreach ($providerKey in @($providerKeys | Select-Object -Unique)) {
-    if (Get-WmtEffectiveProviderAutoUpdate -Settings $Settings -ProviderKey ([string]$providerKey)) { return $true }
+    $canonicalProviderKey = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$providerKey)
+    if (Get-WmtEffectiveProviderAutoUpdate -Settings $Settings -ProviderKey $canonicalProviderKey) { return $true }
 }
 return $false
 }
 
 function Get-WmtProviderKeyForPackageSource {
 param([string]$Source)
-
-$sourceKey = ([string]$Source).Trim().ToLowerInvariant()
-switch ($sourceKey) {
-    "pip3" { return "pip" }
-    "npm (global)" { return "npm" }
-    "pnpm (global)" { return "pnpm" }
-    "choco" { return "chocolatey" }
-    "ruby" { return "gem" }
-    "rust" { return "cargo" }
-    default { return $sourceKey }
-}
+return (Get-WmtCanonicalProviderKey -ProviderOrSource $Source)
 }
 
 # ==========================================
@@ -49030,32 +54795,13 @@ try {
                     $installedRecord = if ([string]::IsNullOrWhiteSpace($gameId)) { $null } else { $installedByApp[$gameId.ToLowerInvariant()] }
                     $isInstalled = ($null -ne $installedRecord)
                     $installedVer = if ($installedRecord) { [string]$installedRecord.Version } else { "" }
-                    $latestVer = [string]$game.app_version
+                    $latestVer = Get-WmtLegendaryGameVersion -Game $game
                     if ($isInstalled -and [string]::IsNullOrWhiteSpace($installedVer)) { $installedVer = $latestVer }
                     # Tag UE/Fab assets (namespace 'ue', legendary's own skip
                     # marker). 'namespace' is not a top-level JSON key (it is a
                     # Python property there); it lives in asset_infos (per
                     # platform) and in the EGS metadata blob.
-                    $legIsUe = [bool]$game.is_ue
-                    try {
-                        if ($game.PSObject.Properties["asset_infos"] -and $game.asset_infos) {
-                            foreach ($aiProp in @($game.asset_infos.PSObject.Properties)) {
-                                # Object form: read .namespace directly. String form:
-                                # legendary serializes GameAsset objects via str() (json
-                                # default=str), so the value arrives as a Python repr - match
-                                # the namespace field inside that text instead.
-                                if ($aiProp.Value -is [string]) {
-                                    if ($aiProp.Value -match "(?i)namespace\s*=\s*'ue'") { $legIsUe = $true; break }
-                                }
-                                elseif (([string]$aiProp.Value.namespace) -eq 'ue') { $legIsUe = $true; break }
-                            }
-                        }
-                    } catch {}
-                    if (-not $legIsUe) {
-                        try {
-                            if ($game.PSObject.Properties["metadata"] -and $game.metadata -and $game.metadata.PSObject.Properties["namespace"] -and ([string]$game.metadata.namespace) -eq 'ue') { $legIsUe = $true }
-                        } catch {}
-                    }
+                    $legIsUe = Test-WmtLegendaryGameIsUe -Game $game -BuildVersion $latestVer
                     $result.Add([PSCustomObject]@{
                             Provider         = "legendary"
                             Title            = $title
@@ -49108,7 +54854,7 @@ try {
                         $uePlatformAssets = @($platformProp.Value.PSObject.Properties | ForEach-Object { $_.Value })
                     }
                     foreach ($asset in @($uePlatformAssets)) {
-                        if (([string]$asset.namespace) -eq 'ue') {
+                        if (Test-WmtLegendaryUeAsset -Namespace ([string]$asset.namespace) -BuildVersion ([string]$asset.build_version)) {
                             $ueKey = ([string]$asset.app_name).Trim().ToLowerInvariant()
                             if ($ueKey) { $ueAppNames[$ueKey] = $true }
                         }
@@ -49129,14 +54875,14 @@ try {
             $app = $match.Groups["app"].Value.Trim()
             $ver = if ($match.Groups["version"].Success) { $match.Groups["version"].Value.Trim() } else { "" }
             if ([string]::IsNullOrWhiteSpace($title)) { continue }
-            $legIsUe = ($ueAppNames.ContainsKey($app.ToLowerInvariant()) -or $app -match '^UE[_-]?\d' -or $title -match '^\s*(Unreal Engine|UE[_-]?\d)' -or $app -match '^[0-9a-fA-F]{32}$' -or $app -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or $app -match '(?i)(?:^|_)(?:5\.\d+)$' -or $title -match '(?i)\b(plugin|materials?|vfx|assets?|environment|\benv\b|sample|pack|props?|textures?|shaders?|animations?|sounds?|characters?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b')
+            $legIsUe = ($ueAppNames.ContainsKey($app.ToLowerInvariant()) -or $app -match '^UE[_-]?\d' -or $title -match '^\s*(Unreal Engine|UE[_-]?\d)' -or $app -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or $app -match '(?i)(?:^|_)(?:5\.\d+)$' -or $title -match '(?i)\b(plugin|materials?|vfx|environment|\benv\b|sample|textures?|shaders?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b')
             if (-not $legIsUe -and $ueMetaRoots.Count -gt 0) {
                 foreach ($ueMetaRoot in $ueMetaRoots) {
                     $ueMetaCandidate = Join-Path $ueMetaRoot "$app.json"
                     if (-not (Test-Path -LiteralPath $ueMetaCandidate -PathType Leaf)) { continue }
                     try {
                         $ueMetaJson = [System.IO.File]::ReadAllText($ueMetaCandidate) | ConvertFrom-Json -ErrorAction Stop
-                        if ($ueMetaJson -and $ueMetaJson.metadata -and $ueMetaJson.metadata.PSObject.Properties["namespace"] -and ([string]$ueMetaJson.metadata.namespace) -eq 'ue') { $legIsUe = $true }
+                        if ($ueMetaJson -and $ueMetaJson.metadata -and (Test-WmtLegendaryUeAsset -Namespace ([string]$ueMetaJson.metadata.namespace))) { $legIsUe = $true }
                     }
                     catch {}
                     break
@@ -49357,44 +55103,16 @@ try {
     }
 
     # Step 4: Combine owned + installed into result.
+    # Installed manifests are always merged in, even when localconfig.vdf
+    # lists other apps: a game can be installed without appearing in the
+    # "apps" list (redistributables, apps registered by another client, or
+    # an entry only present in libraryfolders.vdf). Dropping those would hide
+    # a real installation from Your Library.
     $seenIds = @{}
-    if ($ownedAppIds.Count -gt 0) {
-        foreach ($aid in $ownedAppIds) {
-            if ($seenIds.ContainsKey($aid)) { continue }
-            $seenIds[$aid] = $true
-            if ($installedApps.ContainsKey($aid)) {
-                $info = $installedApps[$aid]
-                $result.Add([PSCustomObject]@{
-                        Provider         = "steam"
-                        Title            = [string]$info.Name
-                        Id               = $aid
-                        Version          = [string]$info.BuildId
-                        Source           = "steam"
-                        Kind             = "Library"
-                        IsInstalled      = $true
-                        InstalledVersion = if (-not [string]::IsNullOrWhiteSpace([string]$info.BuildId) -and [string]$info.BuildId -ne "0") { "Build " + [string]$info.BuildId } else { "Installed" }
-                    })
-            }
-            else {
-                $name = if ($appNames.ContainsKey($aid)) { $appNames[$aid] } else { "Steam App $aid" }
-                $result.Add([PSCustomObject]@{
-                        Provider         = "steam"
-                        Title            = $name
-                        Id               = $aid
-                        Version          = ""
-                        Source           = "steam"
-                        Kind             = "Library"
-                        IsInstalled      = $false
-                        InstalledVersion = "Not installed"
-                    })
-            }
-        }
-    }
-    else {
-        # No localconfig.vdf found � fall back to installed games only.
-        foreach ($aid in @($installedApps.Keys)) {
-            if ($seenIds.ContainsKey($aid)) { continue }
-            $seenIds[$aid] = $true
+    foreach ($aid in $ownedAppIds) {
+        if ($seenIds.ContainsKey($aid)) { continue }
+        $seenIds[$aid] = $true
+        if ($installedApps.ContainsKey($aid)) {
             $info = $installedApps[$aid]
             $result.Add([PSCustomObject]@{
                     Provider         = "steam"
@@ -49407,6 +55125,34 @@ try {
                     InstalledVersion = if (-not [string]::IsNullOrWhiteSpace([string]$info.BuildId) -and [string]$info.BuildId -ne "0") { "Build " + [string]$info.BuildId } else { "Installed" }
                 })
         }
+        else {
+            $name = if ($appNames.ContainsKey($aid)) { $appNames[$aid] } else { "Steam App $aid" }
+            $result.Add([PSCustomObject]@{
+                    Provider         = "steam"
+                    Title            = $name
+                    Id               = $aid
+                    Version          = ""
+                    Source           = "steam"
+                    Kind             = "Library"
+                    IsInstalled      = $false
+                    InstalledVersion = "Not installed"
+                })
+        }
+    }
+    foreach ($aid in @($installedApps.Keys)) {
+        if ($seenIds.ContainsKey($aid)) { continue }
+        $seenIds[$aid] = $true
+        $info = $installedApps[$aid]
+        $result.Add([PSCustomObject]@{
+                Provider         = "steam"
+                Title            = [string]$info.Name
+                Id               = $aid
+                Version          = [string]$info.BuildId
+                Source           = "steam"
+                Kind             = "Library"
+                IsInstalled      = $true
+                InstalledVersion = if (-not [string]::IsNullOrWhiteSpace([string]$info.BuildId) -and [string]$info.BuildId -ne "0") { "Build " + [string]$info.BuildId } else { "Installed" }
+            })
     }
 }
 catch {
@@ -49635,7 +55381,7 @@ return $result.ToArray()
 function Get-WmtProviderCatalogSearch {
 param([string]$ProviderKey, [string]$Query, [int]$TimeoutSeconds = 15)
 
-$key = ([string]$ProviderKey).Trim().ToLowerInvariant()
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
 $query = ([string]$Query).Trim()
 if ([string]::IsNullOrWhiteSpace($query)) { return @() }
 
@@ -49715,19 +55461,268 @@ function Update-WmtProviderPathEnvironment {
     catch {}
 }
 
-function Show-ProviderManager {
-# 1. Load Current Settings
-$settings = Get-WmtSettings
-if (-not $settings.EnabledProviders) {
-    $settings | Add-Member -MemberType NoteProperty -Name "EnabledProviders" -Value @("winget", "msstore", "windowsupdate", "pip", "npm", "pnpm", "dotnet", "psmodule", "composer", "chocolatey", "scoop", "gem", "cargo", "steam", "legendary", "gogdl") -Force
-}
-$enabled = $settings.EnabledProviders
-$providerToggles = Get-WmtProviderToggles -Settings $settings
-$providerCapabilities = Get-WmtProviderCapabilities
+function New-WmtProviderSettingsUiState {
+param(
+    [Parameter(Mandatory = $true)]$Dialog,
+    $SaveButton,
+    [Parameter(Mandatory = $true)][string]$StateId
+)
 
-# 2. Provider definitions are needed BEFORE building the XAML so we can
-# generate per-provider rows that include the Search/Scan/Headless/AutoUpdate toggles.
-$providerDefinitions = @(
+# Use a PSCustomObject so asynchronous callbacks retain the same mutable
+# state object after the modal ShowDialog scope starts unwinding. Hashtable
+# dot-property assignment in a nested GetNewClosure can otherwise fail after
+# Window.Close() resumes the outer modal scope.
+return [PSCustomObject]@{
+    StateId           = $StateId
+    Dialog            = $Dialog
+    SaveButton        = $SaveButton
+    SavePending       = $false
+    SettingsPersisted = $false
+    CloseRequested    = $false
+    DialogClosed      = $false
+    CloseError        = ""
+    CloseAttemptCount = 0
+    Generation        = [long]0
+    OperationId       = ""
+}
+}
+
+function Get-WmtProviderSettingsRegisteredState {
+param(
+    [Parameter(Mandatory = $true)]$Registry,
+    [Parameter(Mandatory = $true)][string]$StateId
+)
+
+if ($Registry -is [System.Collections.IDictionary]) {
+    if (-not $Registry.Contains($StateId)) { return $null }
+    return $Registry[$StateId]
+}
+try {
+    $property = $Registry.PSObject.Properties[$StateId]
+    if ($property) { return $property.Value }
+}
+catch {}
+return $null
+}
+
+function Test-WmtProviderSettingsOperationCurrent {
+param(
+    [Parameter(Mandatory = $true)]$State,
+    [Parameter(Mandatory = $true)][long]$Generation,
+    [Parameter(Mandatory = $true)][string]$StateId,
+    [Parameter(Mandatory = $true)]$Registry
+)
+
+if ($null -eq $State) { return $false }
+$stateGeneration = $null
+if ($State -is [System.Collections.IDictionary]) {
+    if ($State.Contains("Generation")) { $stateGeneration = $State["Generation"] }
+}
+else {
+    try {
+        if ($State.PSObject.Properties["Generation"]) { $stateGeneration = $State.Generation }
+    }
+    catch {}
+}
+if ($null -eq $stateGeneration) { return $false }
+try {
+    if ([long]$stateGeneration -ne $Generation) { return $false }
+}
+catch { return $false }
+
+$registeredState = Get-WmtProviderSettingsRegisteredState -Registry $Registry -StateId $StateId
+if ($null -eq $registeredState) { return $false }
+return [object]::ReferenceEquals($registeredState, $State)
+}
+
+function Register-WmtProviderSettingsDialogLifecycle {
+param(
+    [Parameter(Mandatory = $true)]$Dialog,
+    [Parameter(Mandatory = $true)][string]$StateId,
+    [Parameter(Mandatory = $true)]$Registry
+)
+
+$state = Get-WmtProviderSettingsRegisteredState -Registry $Registry -StateId $StateId
+if ($null -eq $state) { throw "Provider settings dialog state is not registered." }
+if (-not [object]::ReferenceEquals($state.Dialog, $Dialog)) {
+    throw "Provider settings dialog reference does not match the registered dialog."
+}
+
+# Record the Closed lifecycle signal on the exact registered state object.
+# The callback resolves the state through the registry instead of relying on
+# a mutable outer-scope variable.
+$Dialog.Add_Closed({
+    $closedState = Get-WmtProviderSettingsRegisteredState -Registry $Registry -StateId $StateId
+    if ($null -ne $closedState) { $closedState.DialogClosed = $true }
+}.GetNewClosure())
+
+# Do not let a user close the modal while persistence is still in flight.
+# Otherwise a later persistence failure would lose the only window on which
+# the user can retry. A close explicitly requested by the verified save path
+# is allowed through by CloseRequested.
+$Dialog.Add_Closing({
+    param($s, $e)
+    $closingState = Get-WmtProviderSettingsRegisteredState -Registry $Registry -StateId $StateId
+    if ($null -ne $closingState -and
+        [bool]$closingState.SavePending -and
+        -not [bool]$closingState.CloseRequested) {
+        $e.Cancel = $true
+        try {
+            Write-GuiLog "[$StateId] Provider Settings cannot close while its settings are still saving."
+        }
+        catch {}
+    }
+}.GetNewClosure())
+}
+
+function Close-WmtProviderSettingsDialog {
+param(
+    [Parameter(Mandatory = $true)]$Dialog,
+    [Parameter(Mandatory = $true)]$State
+)
+
+if ($null -eq $Dialog) {
+    throw "Captured provider settings dialog reference is null."
+}
+
+$hasClosedState = $false
+$hasDialogState = $false
+$alreadyClosed = $false
+$stateDialog = $null
+$stateId = ""
+if ($State -is [System.Collections.IDictionary]) {
+    $hasClosedState = $State.Contains("DialogClosed")
+    if ($hasClosedState) { $alreadyClosed = [bool]$State["DialogClosed"] }
+    $hasDialogState = $State.Contains("Dialog")
+    if ($hasDialogState) { $stateDialog = $State["Dialog"] }
+    if ($State.Contains("StateId")) { $stateId = [string]$State["StateId"] }
+}
+else {
+    $hasClosedState = [bool]$State.PSObject.Properties["DialogClosed"]
+    if ($hasClosedState) { $alreadyClosed = [bool]$State.DialogClosed }
+    $hasDialogState = [bool]$State.PSObject.Properties["Dialog"]
+    if ($hasDialogState) { $stateDialog = $State.Dialog }
+    if ($State.PSObject.Properties["StateId"]) { $stateId = [string]$State.StateId }
+}
+
+if (-not $hasClosedState) {
+    throw "Provider settings dialog state is missing its Closed lifecycle signal."
+}
+if (-not $hasDialogState -or $null -eq $stateDialog) {
+    throw "Provider settings dialog state is missing its registered dialog reference."
+}
+if (-not [object]::ReferenceEquals($stateDialog, $Dialog)) {
+    throw "Provider settings dialog reference does not match the registered dialog."
+}
+
+# Mark the close as intentional before calling Close(). The lifecycle
+# handler uses this flag to distinguish a verified Save & Close request from
+# an attempt to close the modal while persistence is still pending.
+if ($State -is [System.Collections.IDictionary]) {
+    $State["CloseRequested"] = $true
+    if ($State.Contains("CloseAttemptCount")) {
+        $State["CloseAttemptCount"] = [long]$State["CloseAttemptCount"] + 1
+    }
+}
+else {
+    if ($State.PSObject.Properties["CloseRequested"]) { $State.CloseRequested = $true }
+    if ($State.PSObject.Properties["CloseAttemptCount"]) {
+        $State.CloseAttemptCount = [long]$State.CloseAttemptCount + 1
+    }
+}
+
+$closeCallIssued = $false
+try {
+    if (-not $alreadyClosed) {
+        # Close the exact captured window even if a transient Hide made
+        # IsVisible false. Hiding a modal WPF window does not end ShowDialog().
+        $Dialog.Close()
+        $closeCallIssued = $true
+    }
+}
+catch {
+    $closeError = $_.Exception.Message
+    throw "Provider settings dialog close failed: $closeError"
+}
+
+$stillVisible = $false
+try { $stillVisible = [bool]$Dialog.IsVisible } catch {}
+if ($stillVisible) {
+    throw "Provider settings dialog remained visible after Close() was called."
+}
+
+$closedEventObserved = $false
+if ($State -is [System.Collections.IDictionary]) {
+    $closedEventObserved = [bool]$State["DialogClosed"]
+}
+else {
+    $closedEventObserved = [bool]$State.DialogClosed
+}
+if (-not $closedEventObserved) {
+    throw "Provider settings dialog did not report its Closed event."
+}
+
+return [PSCustomObject]@{
+    StateId            = $stateId
+    AlreadyClosed      = $alreadyClosed
+    CloseRequested     = $closeCallIssued
+    ClosedEventObserved = $closedEventObserved
+    IsVisible          = $stillVisible
+    VerifiedClosed     = $true
+}
+}
+
+function Get-WmtProviderEnabledIntent {
+param(
+    [object[]]$ProviderDefinitions,
+    $ProviderControls
+)
+
+$enabled = [System.Collections.Generic.List[string]]::new()
+$seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+# Winget is locked on in the Provider dialog and must remain in the persisted
+# enabled-provider intent even though its checkbox cannot be changed.
+[void]$enabled.Add("winget")
+[void]$seen.Add("winget")
+
+foreach ($provider in @($ProviderDefinitions)) {
+    if (-not $provider) { continue }
+    $key = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$provider.Key)
+    if ([string]::IsNullOrWhiteSpace($key)) { continue }
+    if ($provider.PSObject.Properties["LockedOn"] -and [bool]$provider.LockedOn) { continue }
+    $controls = $null
+    if ($ProviderControls -is [System.Collections.IDictionary] -and $ProviderControls.Contains($key)) {
+        $controls = $ProviderControls[$key]
+    }
+    elseif ($ProviderControls -and $ProviderControls.PSObject.Properties[$key]) {
+        $controls = $ProviderControls.PSObject.Properties[$key].Value
+    }
+    $mainControl = $null
+    if ($controls) {
+        if ($controls -is [System.Collections.IDictionary] -and $controls.Contains("Main")) {
+            $mainControl = $controls["Main"]
+        }
+        elseif ($controls.PSObject.Properties["Main"]) {
+            $mainControl = $controls.PSObject.Properties["Main"].Value
+        }
+    }
+    if (-not $mainControl) { continue }
+    try {
+        if ([bool]$mainControl.IsChecked -and $seen.Add($key)) {
+            [void]$enabled.Add($key)
+        }
+    }
+    catch {}
+}
+
+return $enabled.ToArray()
+}
+
+# Single provider definition table shared by Provider Settings and the update
+# scanner. The scanner must not depend on $providerDefinitions from the
+# Provider Settings dialog scope; that variable does not exist during a scan.
+function Get-WmtProviderDefinitions {
+return @(
     [PSCustomObject]@{ Key = "winget"; DisplayName = "Winget"; Commands = [string[]]@("winget"); Label = "lblProviderWingetStatus"; Button = "btnProviderWingetAction"; LockedOn = $true; ToolTip = "Windows Package Manager" },
     [PSCustomObject]@{ Key = "msstore"; DisplayName = "Store CLI"; Commands = [string[]]@("store"); Label = "lblProviderMsStoreStatus"; Button = "btnProviderMsStoreAction"; LockedOn = $false; ToolTip = "Microsoft Store Apps via store.exe" },
     [PSCustomObject]@{ Key = "windowsupdate"; DisplayName = "Windows Update"; Commands = [string[]]@("powershell"); Label = "lblWindowsUpdateStatus"; Button = "btnProviderWindowsUpdateAction"; LockedOn = $false; ToolTip = "Windows Update Agent. Scans both regular and optional Windows updates, including drivers when offered." },
@@ -49745,6 +55740,28 @@ $providerDefinitions = @(
     [PSCustomObject]@{ Key = "legendary"; DisplayName = "Legendary"; Commands = [string[]]@("legendary", "legendary.exe"); LocalPaths = [string[]]@(Get-WmtLegendaryExePath); Label = "lblLegendaryStatus"; Button = "btnProviderLegendaryAction"; LockedOn = $false; ToolTip = "Legendary CLI for Epic Games Store game updates." },
     [PSCustomObject]@{ Key = "gogdl"; DisplayName = "GOGDL"; Commands = [string[]]@("gogdl", "gogdl.exe", "gogdl_windows_x86_64.exe"); LocalPaths = [string[]]@(Get-WmtGogdlExePath); Label = "lblGogdlStatus"; Button = "btnProviderGogdlAction"; LockedOn = $false; ToolTip = "GOGDL updates installed GOG games through Heroic's gogdl downloader." }
 )
+}
+
+function Show-ProviderManager {
+# 1. Load Current Settings
+$settings = Get-WmtSettings
+if (-not $settings.EnabledProviders) {
+    $settings | Add-Member -MemberType NoteProperty -Name "EnabledProviders" -Value @("winget", "msstore", "windowsupdate", "pip", "npm", "pnpm", "dotnet", "psmodule", "composer", "chocolatey", "scoop", "gem", "cargo", "steam", "legendary", "gogdl") -Force
+}
+$enabled = @($settings.EnabledProviders | ForEach-Object {
+        Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$_)
+    } | Select-Object -Unique)
+$providerToggles = Get-WmtProviderToggles -Settings $settings
+$providerCapabilities = Get-WmtProviderCapabilities
+
+# 2. Provider definitions are needed BEFORE building the XAML so we can
+# generate per-provider rows that include the Search/Scan/Headless/AutoUpdate toggles.
+$providerDefinitions = @(Get-WmtProviderDefinitions)
+# GetNewClosure() creates a module scope that cannot reliably resolve
+# $script: variables on Windows PowerShell 5.1. Capture the shared probe and
+# alias list as locals so every closure below uses the exact same detector.
+$sharedProviderProbeScript = $script:WmtProviderProbeScript
+$sharedProviderAliasProbeCommands = $script:WmtProviderAliasProbeCommands
 
 function Format-WmtProviderRowXaml {
     param($Provider)
@@ -49762,11 +55779,17 @@ function Format-WmtProviderRowXaml {
     $searchVal = if ($t -is [System.Collections.IDictionary]) { $t["Search"] } else { $t.Search }
     $scanVal = if ($t -is [System.Collections.IDictionary]) { $t["Scan"] } else { $t.Scan }
     $logsVal = if ($t -is [System.Collections.IDictionary]) { $t["Logs"] } else { $t.Logs }
+    $ignoreRunningWarningVal = if ($t -is [System.Collections.IDictionary]) { $t["IgnoreRunningAppWarning"] } else { $t.IgnoreRunningAppWarning }
+    $attemptWithRunningAppsVal = if ($t -is [System.Collections.IDictionary]) { $t["AttemptWithRunningApps"] } else { $t.AttemptWithRunningApps }
+    $autoUpdateBypassRunningAppsVal = if ($t -is [System.Collections.IDictionary]) { $t["AutoUpdateBypassRunningApps"] } else { $t.AutoUpdateBypassRunningApps }
     $headVal = Get-WmtEffectiveProviderHeadless -Settings $settings -ProviderKey $key
     $autoVal = Get-WmtEffectiveProviderAutoUpdate -Settings $settings -ProviderKey $key
     $searchIsChecked = if ($searchSupported -and [bool]$searchVal) { 'True' } else { 'False' }
     $scanIsChecked = if ([bool]$scanVal) { 'True' } else { 'False' }
     $logsIsChecked = if ([bool]$logsVal) { 'True' } else { 'False' }
+    $ignoreRunningWarningIsChecked = if ([bool]$ignoreRunningWarningVal) { 'True' } else { 'False' }
+    $attemptWithRunningAppsIsChecked = if ([bool]$attemptWithRunningAppsVal) { 'True' } else { 'False' }
+    $autoUpdateBypassRunningAppsIsChecked = if ([bool]$autoUpdateBypassRunningAppsVal) { 'True' } else { 'False' }
     $headlessIsChecked = if ([bool]$headVal) { 'True' } else { 'False' }
     $autoIsChecked = if ([bool]$autoVal) { 'True' } else { 'False' }
 
@@ -49777,10 +55800,19 @@ function Format-WmtProviderRowXaml {
         "This provider does not expose a search capability."
     }
 
-    # Winget gets a 5th toggle: "Include unknown" (--include-unknown flag).
-    $includeUnknownToggle = ""
+    # WinGet also owns the running-application preflight bypasses. These are
+    # intentionally shown only on the WinGet row because other providers do not
+    # use WMT's exact installed-path process mapping.
+    $wingetBypassToggles = ""
     if ($key -eq "winget") {
-        $includeUnknownToggle = '<StackPanel Orientation="Horizontal" Margin="30,6,0,0"><ToggleButton Name="chkIncludeUnknown" Content="Include unknown" Margin="0,0,8,0" Padding="10,3" MinWidth="80" ToolTip="Adds --include-unknown to winget scans. Only applies when Winget is enabled."/></StackPanel>'
+        $wingetBypassToggles = @"
+                <StackPanel Orientation="Horizontal" Margin="30,6,0,0">
+                    <ToggleButton Name="chkIncludeUnknown" Content="Include unknown" Margin="0,0,8,0" Padding="10,3" MinWidth="80" ToolTip="Adds --include-unknown to winget scans. Only applies when Winget is enabled."/>
+                    <ToggleButton Name="chk${key}IgnoreRunningAppWarning" Content="Ignore running apps warning" Margin="0,0,8,0" Padding="10,3" MinWidth="170" IsChecked="$ignoreRunningWarningIsChecked" ToolTip="During manual updates, suppress the running-application warning. Affected updates are still skipped unless Attempt install is also enabled. Unattended auto-updates use the Auto/headless always-bypass toggle."/>
+                    <ToggleButton Name="chk${key}AttemptWithRunningApps" Content="Attempt install" Margin="0,0,8,0" Padding="10,3" MinWidth="110" IsChecked="$attemptWithRunningAppsIsChecked" ToolTip="During manual updates, run the affected WinGet installer without closing the running application. The update may fail if files are in use; the error is reported at the top of the Update panel. Unattended auto-updates use the Auto/headless always-bypass toggle."/>
+                    <ToggleButton Name="chk${key}AutoUpdateBypassRunningApps" Content="Auto/headless: always bypass" Margin="0,0,8,0" Padding="10,3" MinWidth="180" IsChecked="$autoUpdateBypassRunningAppsIsChecked" ToolTip="During unattended auto-updates, always attempt affected WinGet installers without closing running applications. The update may fail if files are in use; the error is reported at the top of the Update panel."/>
+                </StackPanel>
+"@
     }
 
     # Windows Update gets an extra row of category toggle buttons.
@@ -49815,7 +55847,7 @@ function Format-WmtProviderRowXaml {
                     <ToggleButton Name="chk${key}Headless"   Content="Headless: inherit"   Margin="0,0,8,0" Padding="10,3" MinWidth="112" IsThreeState="True" IsChecked="$headlessIsChecked"   ToolTip="Three-state setting: On = force headless, Off = force interactive, inherit = use the global Headless setting. Requires Scan."/>
                     <ToggleButton Name="chk${key}AutoUpdate" Content="Auto-update: inherit" Margin="0,0,8,0" Padding="10,3" MinWidth="126" IsThreeState="True" IsChecked="$autoIsChecked"       ToolTip="Three-state setting: On = force auto-update, Off = disable it, inherit = use the global Auto-install setting. Requires Scan."/>
                 </StackPanel>
-                $includeUnknownToggle
+                $wingetBypassToggles
                 $wuCategorySection
             </StackPanel>
         </Border>
@@ -49870,7 +55902,7 @@ foreach ($p in $providerDefinitions) {
 
     <StackPanel Grid.Row="0">
         <TextBlock Text="Manage Package Providers" FontSize="18" FontWeight="Bold" Margin="0,0,0,4"/>
-        <TextBlock Text="Select which package managers to scan, and configure per-provider Search / Scan / Log files / Headless / Auto-update options. The Log files setting controls persistent provider diagnostics; on-screen Activity Log messages remain available." Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,0" TextWrapping="Wrap"/>
+        <TextBlock Text="Select which package managers to scan, and configure per-provider Search / Scan / Log files / Headless / Auto-update options. WinGet also exposes manual running-application bypasses and an unattended auto/headless bypass. The Log files setting controls persistent provider diagnostics; on-screen Activity Log messages remain available." Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,0" TextWrapping="Wrap"/>
     </StackPanel>
 
     <ScrollViewer Grid.Row="1" Margin="0,12,0,0" VerticalScrollBarVisibility="Auto">
@@ -49923,6 +55955,29 @@ foreach ($p in $providerDefinitions) {
 "@
 $win = New-WmtWindowFromFullXaml -Xaml $pXaml
 
+# Keep exact dialog/control references in a script-level registry. Async save
+# completion must never resolve a different Provider window through mutable
+# outer-scope variables.
+if (-not $script:WmtProviderSettingsUiStates) { $script:WmtProviderSettingsUiStates = @{} }
+$providerSettingsUiStates = $script:WmtProviderSettingsUiStates
+foreach ($staleStateId in @($providerSettingsUiStates.Keys)) {
+    $staleState = $providerSettingsUiStates[$staleStateId]
+    if ($staleState -and $staleState.Dialog) {
+        try { [void](Close-WmtProviderSettingsDialog -Dialog $staleState.Dialog -State $staleState) } catch { try { Write-GuiLog "[Providers] Stale provider settings dialog cleanup failed: $($_.Exception.Message)" } catch {} }
+    }
+    [void]$providerSettingsUiStates.Remove($staleStateId)
+}
+$providerSettingsStateId = [guid]::NewGuid().ToString("N")
+$providerSettingsState = New-WmtProviderSettingsUiState `
+    -Dialog $win `
+    -SaveButton ($win.FindName("btnSave")) `
+    -StateId $providerSettingsStateId
+$providerSettingsUiStates[$providerSettingsStateId] = $providerSettingsState
+Register-WmtProviderSettingsDialogLifecycle `
+    -Dialog $win `
+    -StateId $providerSettingsStateId `
+    -Registry $providerSettingsUiStates
+
 function Get-WinCtrl($name) { $win.FindName($name) }
 
 $cmbAutoScanInterval = Get-WinCtrl "cmbAutoScanInterval"
@@ -49947,6 +56002,41 @@ if (-not $script:WmtProviderActionMonitors) { $script:WmtProviderActionMonitors 
 $providerActionMonitors = $script:WmtProviderActionMonitors
 if (-not $script:WmtProviderActionLastStatus) { $script:WmtProviderActionLastStatus = @{} }
 $providerActionStatusCache = $script:WmtProviderActionLastStatus
+
+# Render the persisted installed-state snapshot immediately. A fresh snapshot
+# avoids a redundant detection pass when the window opens; a stale or missing
+# one is refreshed by the single background detector below.
+$providerStatusCacheSnapshot = $null
+$providerStatusCacheFresh = $false
+try {
+    $providerStatusCacheSnapshot = Get-WmtProviderAvailability `
+        -ProviderDefinitions $providerDefinitions `
+        -CacheOnly `
+        -MaxAgeMinutes 60
+    if ($providerStatusCacheSnapshot) {
+        $providerStatusCacheFresh = [bool]$providerStatusCacheSnapshot.IsFresh
+        # A partial cache (for example, one written by an older WMT that knew
+        # fewer providers) cannot leave any row stuck on "Checking...".
+        foreach ($providerDefinition in @($providerDefinitions)) {
+            if (-not $providerStatusCacheSnapshot.Providers.ContainsKey([string]$providerDefinition.Key)) {
+                $providerStatusCacheFresh = $false
+                break
+            }
+        }
+        foreach ($cacheKey in @($providerStatusCacheSnapshot.Providers.Keys)) {
+            $isRunning = @($providerActionMonitors.Values | Where-Object { $_.ProviderKey -eq $cacheKey }).Count -gt 0
+            if (-not $isRunning -and
+                ($providerStatusCacheFresh -or -not $providerActionStatusCache.ContainsKey($cacheKey))) {
+                $providerActionStatusCache[$cacheKey] = [PSCustomObject]@{
+                    Installed  = [bool]$providerStatusCacheSnapshot.Providers[$cacheKey]
+                    CheckedUtc = $providerStatusCacheSnapshot.CheckedUtc
+                    ExitCode   = $null
+                }
+            }
+        }
+    }
+}
+catch {}
 
 
 function Get-WmtProviderActionScript {
@@ -50810,30 +56900,25 @@ exit `$exitCode
 }
 
 $getWinCtrl = { param($name) $win.FindName($name) }.GetNewClosure()
-$updateProviderPathEnvironment = ${function:Update-WmtProviderPathEnvironment}.GetNewClosure()
 $getProviderActionScript = ${function:Get-WmtProviderActionScript}.GetNewClosure()
 $testProviderInstalled = {
     param($Provider)
 
     if (-not $Provider) { return $false }
-    & $updateProviderPathEnvironment
-    foreach ($cmd in @($Provider.Commands)) {
-        if ([string]::IsNullOrWhiteSpace($cmd)) { continue }
-        if (Get-Command $cmd -ErrorAction SilentlyContinue) { return $true }
+    try {
+        $probeResult = @(& $sharedProviderProbeScript `
+                -Providers @($Provider) `
+                -AliasProbeCommands $sharedProviderAliasProbeCommands `
+                -PathText (Get-WmtProviderPathText)) |
+            Select-Object -Last 1
+        if (-not $probeResult) { return $false }
+        return [bool]$probeResult.Installed
     }
-    if ($Provider.PSObject.Properties["RegistryPaths"]) {
-        foreach ($registryPath in @($Provider.RegistryPaths)) {
-            if ([string]::IsNullOrWhiteSpace($registryPath)) { continue }
-            if (Test-Path -LiteralPath $registryPath) { return $true }
-        }
+    catch {
+        # A probe failure is not proof of presence. Choose the Install action,
+        # which is safe for a missing provider.
+        return $false
     }
-    if ($Provider.PSObject.Properties["LocalPaths"]) {
-        foreach ($localPath in @($Provider.LocalPaths)) {
-            if ([string]::IsNullOrWhiteSpace($localPath)) { continue }
-            if (Test-Path -LiteralPath $localPath -PathType Leaf) { return $true }
-        }
-    }
-    return $false
 }.GetNewClosure()
 $updateProviderStatuses = {
     param([switch]$UseCache)
@@ -50891,7 +56976,7 @@ $updateProviderStatuses = {
         }
         else {
             if ($labelCtrl) {
-                $labelCtrl.Text = "Not Found"
+                $labelCtrl.Text = "Not detected"
                 Set-WmtThemedBrush -Object $labelCtrl -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ColorOrKey "Warning"
             }
             if ($buttonCtrl) {
@@ -50977,6 +57062,8 @@ $startProviderAction = {
         UpdateStatuses = $updateProviderStatuses
         ProviderInfo   = $provider
         TestInstalled  = $testProviderInstalled
+        ProbeScript    = $sharedProviderProbeScript
+        ProbeAliasCommands = $sharedProviderAliasProbeCommands
         StatusCache    = $providerActionStatusCache
         ExitObserved   = $false
         ExitCode       = 1
@@ -51025,30 +57112,13 @@ $startProviderAction = {
                 # The status cache is independent of the old dialog's WPF controls.
                 if (-not $state.DetectionPs) {
                     # Background runspace keeps Get-Command, registry and disk checks off WPF.
+                    # This is the same shared probe the panel and the scan use.
                     $detector = [PowerShell]::Create()
-                    $detectScript = @'
-param($providerInfo)
-$env:Path = (@([Environment]::GetEnvironmentVariable('Path','Machine'),
-               [Environment]::GetEnvironmentVariable('Path','User'),
-               [Environment]::GetEnvironmentVariable('Path','Process')) -join ';')
-foreach ($commandName in @($providerInfo.Commands)) {
-    if (-not [string]::IsNullOrWhiteSpace($commandName) -and
-        (Get-Command $commandName -ErrorAction SilentlyContinue)) { return $true }
-}
-foreach ($propertyName in @('RegistryPaths','LocalPaths')) {
-    if (-not $providerInfo.PSObject.Properties[$propertyName]) { continue }
-    foreach ($itemPath in @($providerInfo.$propertyName)) {
-        if ([string]::IsNullOrWhiteSpace($itemPath)) { continue }
-        if ($propertyName -eq 'LocalPaths') {
-            if (Test-Path -LiteralPath $itemPath -PathType Leaf) { return $true }
-        }
-        elseif (Test-Path -LiteralPath $itemPath) { return $true }
-    }
-}
-return $false
-'@
                     try {
-                        [void]$detector.AddScript($detectScript).AddArgument($state.ProviderInfo)
+                        $detectionCommand = $detector.AddScript($state.ProbeScript.ToString())
+                        [void]$detectionCommand.AddArgument(@($state.ProviderInfo))
+                        [void]$detectionCommand.AddArgument([string[]]@($state.ProbeAliasCommands))
+                        [void]$detectionCommand.AddArgument([string](Get-WmtProviderPathText))
                         $state.DetectionInvocation = $detector.BeginInvoke()
                         $state.DetectionPs = $detector
                         $state.DetectionStartedUtc = [DateTime]::UtcNow
@@ -51090,7 +57160,9 @@ return $false
                 $detectionFailed = $false
                 $installed = $false
                 try {
-                    $installed = [bool](@($state.DetectionPs.EndInvoke($state.DetectionInvocation)) | Select-Object -Last 1)
+                    $detectionResult = @($state.DetectionPs.EndInvoke($state.DetectionInvocation)) | Select-Object -Last 1
+                    if (-not $detectionResult) { throw "The installed-state probe returned no result." }
+                    $installed = [bool]$detectionResult.Installed
                 }
                 catch {
                     $detectionFailed = $true
@@ -51107,6 +57179,12 @@ return $false
                         CheckedUtc = [DateTime]::UtcNow
                         ExitCode = $state.ExitCode
                     }
+                    try {
+                        [void](Set-WmtProviderStatusCacheEntry `
+                            -ProviderKey $state.ProviderKey `
+                            -Installed $installed)
+                    }
+                    catch {}
                 }
                 # Failure is not proof of absence. Retain the existing cache/status
                 # and avoid writing a fresh "not installed" result on an exception.
@@ -51204,26 +57282,38 @@ foreach ($provider in $providerDefinitions) {
     $searchVal = if ($toggles -is [System.Collections.IDictionary]) { $toggles["Search"] } else { $toggles.Search }
     $scanVal = if ($toggles -is [System.Collections.IDictionary]) { $toggles["Scan"] } else { $toggles.Scan }
     $logsVal = if ($toggles -is [System.Collections.IDictionary]) { $toggles["Logs"] } else { $toggles.Logs }
+    $ignoreRunningWarningVal = if ($toggles -is [System.Collections.IDictionary]) { $toggles["IgnoreRunningAppWarning"] } else { $toggles.IgnoreRunningAppWarning }
+    $attemptWithRunningAppsVal = if ($toggles -is [System.Collections.IDictionary]) { $toggles["AttemptWithRunningApps"] } else { $toggles.AttemptWithRunningApps }
+    $autoUpdateBypassRunningAppsVal = if ($toggles -is [System.Collections.IDictionary]) { $toggles["AutoUpdateBypassRunningApps"] } else { $toggles.AutoUpdateBypassRunningApps }
     $headOverride = Get-WmtProviderToggleOverride -Settings $settings -ProviderKey $key -ToggleName "Headless"
     $autoOverride = Get-WmtProviderToggleOverride -Settings $settings -ProviderKey $key -ToggleName "AutoUpdate"
     $chkSearch = & $getWinCtrl "chk${key}Search"
     $chkScan = & $getWinCtrl "chk${key}Scan"
     $chkLogs = & $getWinCtrl "chk${key}Logs"
+    $chkIgnoreRunningWarning = & $getWinCtrl "chk${key}IgnoreRunningAppWarning"
+    $chkAttemptWithRunningApps = & $getWinCtrl "chk${key}AttemptWithRunningApps"
+    $chkAutoUpdateBypassRunningApps = & $getWinCtrl "chk${key}AutoUpdateBypassRunningApps"
     $chkHeadless = & $getWinCtrl "chk${key}Headless"
     $chkAuto = & $getWinCtrl "chk${key}AutoUpdate"
     if ($chkSearch) { $chkSearch.IsChecked = [bool]$searchVal }
     if ($chkScan) { $chkScan.IsChecked = [bool]$scanVal }
     if ($chkLogs) { $chkLogs.IsChecked = [bool]$logsVal }
+    if ($chkIgnoreRunningWarning) { $chkIgnoreRunningWarning.IsChecked = [bool]$ignoreRunningWarningVal }
+    if ($chkAttemptWithRunningApps) { $chkAttemptWithRunningApps.IsChecked = [bool]$attemptWithRunningAppsVal }
+    if ($chkAutoUpdateBypassRunningApps) { $chkAutoUpdateBypassRunningApps.IsChecked = [bool]$autoUpdateBypassRunningAppsVal }
     if ($chkHeadless) { $chkHeadless.IsChecked = if ($headOverride.IsSet) { [bool]$headOverride.Value } else { $null } }
     if ($chkAuto) { $chkAuto.IsChecked = if ($autoOverride.IsSet) { [bool]$autoOverride.Value } else { $null } }
     # Store controls for later event wiring.
     $providerControls[$key] = @{
-        Main       = $chkMain
-        Search     = $chkSearch
-        Scan       = $chkScan
-        Logs       = $chkLogs
-        Headless   = $chkHeadless
-        AutoUpdate = $chkAuto
+        Main                        = $chkMain
+        Search                      = $chkSearch
+        Scan                        = $chkScan
+        Logs                        = $chkLogs
+        IgnoreRunningAppWarning     = $chkIgnoreRunningWarning
+        AttemptWithRunningApps      = $chkAttemptWithRunningApps
+        AutoUpdateBypassRunningApps = $chkAutoUpdateBypassRunningApps
+        Headless                    = $chkHeadless
+        AutoUpdate                  = $chkAuto
     }
 }
 
@@ -51260,27 +57350,38 @@ $updateProviderToggleState = {
     $searchTip = "Allow searching this provider's catalog or owned library from the WMT search box."
     $scanTip = "Include this provider in update scans. Disabling also disables Headless and Auto-update."
     $logsTip = "Allow WMT to request and keep persistent diagnostic/install log files for this provider. On-screen Activity Log messages are unaffected; providers may still keep mandatory internal logs."
+    $ignoreRunningWarningTip = "During manual updates, suppress the running-application warning. Affected updates are still skipped unless Attempt install is also enabled. Unattended auto-updates use the Auto/headless always-bypass toggle."
+    $attemptWithRunningAppsTip = "During manual updates, run the affected WinGet installer without closing the running application. The update may fail if files are in use; the error is reported at the top of the Update panel. Unattended auto-updates use the Auto/headless always-bypass toggle."
+    $autoUpdateBypassRunningAppsTip = "During unattended auto-updates, always attempt affected WinGet installers without closing running applications. The update may fail if files are in use; the error is reported at the top of the Update panel."
     $headlessTip = "Three-state: On forces headless, Off forces interactive, mixed inherits global Headless (currently $globalHeadlessState). Requires Scan."
     $autoTip = "Three-state: On forces auto-update, Off disables it, mixed inherits global Auto-install (currently $globalAutoState). Requires Scan."
 
     if (-not $isInstalled) {
-        # Provider not installed: disable main + all toggles.
-        $notInstalledMsg = "$dispName is not installed. Click the Install button to set it up."
+        # Availability is separate from user intent. Keep an enabled provider
+        # checked when its command is temporarily unavailable; its scan will
+        # report an attributable failure instead of silently removing it from
+        # EnabledProviders. The main checkbox remains interactive so the user
+        # can explicitly disable the missing provider.
+        $notInstalledMsg = "$dispName is not installed. It will remain enabled and fail independently during scans until it is installed. Click Install to set it up, or uncheck it to disable it."
         if ($controls.Main) {
-            $controls.Main.IsEnabled = $false
+            $controls.Main.IsEnabled = $true
             $controls.Main.ToolTip = $notInstalledMsg
         }
         if ($controls.Search) { $controls.Search.IsEnabled = $false; $controls.Search.ToolTip = $notInstalledMsg }
         if ($controls.Scan) { $controls.Scan.IsEnabled = $false; $controls.Scan.ToolTip = $notInstalledMsg }
         if ($controls.Logs) { $controls.Logs.IsEnabled = $false; $controls.Logs.ToolTip = $notInstalledMsg }
+        if ($controls.IgnoreRunningAppWarning) { $controls.IgnoreRunningAppWarning.IsEnabled = $false; $controls.IgnoreRunningAppWarning.ToolTip = $notInstalledMsg }
+        if ($controls.AttemptWithRunningApps) { $controls.AttemptWithRunningApps.IsEnabled = $false; $controls.AttemptWithRunningApps.ToolTip = $notInstalledMsg }
+        if ($controls.AutoUpdateBypassRunningApps) { $controls.AutoUpdateBypassRunningApps.IsEnabled = $false; $controls.AutoUpdateBypassRunningApps.ToolTip = $notInstalledMsg }
         if ($controls.Headless) { $controls.Headless.IsEnabled = $false; $controls.Headless.ToolTip = $notInstalledMsg }
         if ($controls.AutoUpdate) { $controls.AutoUpdate.IsEnabled = $false; $controls.AutoUpdate.ToolTip = $notInstalledMsg }
 
-        # Slash out the name.
+        # Mark the unavailable provider visually without changing its enabled
+        # state. The tooltip explains the independent scan failure behavior.
         $nameCtrl = & $getWinCtrl "lbl${ProviderKey}Name"
         if ($nameCtrl) {
             $nameCtrl.TextDecorations = [System.Windows.TextDecorations]::Strikethrough
-            $nameCtrl.Opacity = 0.35
+            $nameCtrl.Opacity = 0.55
             $nameCtrl.ToolTip = $notInstalledMsg
         }
         return
@@ -51337,6 +57438,20 @@ $updateProviderToggleState = {
             $controls.Logs.IsEnabled = $true
             $controls.Logs.ToolTip = $logsTip
         }
+    }
+
+    # WinGet-only running-application preflight bypasses.
+    if ($controls.IgnoreRunningAppWarning) {
+        $controls.IgnoreRunningAppWarning.IsEnabled = $mainChecked
+        $controls.IgnoreRunningAppWarning.ToolTip = if ($mainChecked) { $ignoreRunningWarningTip } else { "Enable $dispName (check the box on the left) to configure running-application handling." }
+    }
+    if ($controls.AttemptWithRunningApps) {
+        $controls.AttemptWithRunningApps.IsEnabled = $mainChecked
+        $controls.AttemptWithRunningApps.ToolTip = if ($mainChecked) { $attemptWithRunningAppsTip } else { "Enable $dispName (check the box on the left) to configure running-application handling." }
+    }
+    if ($controls.AutoUpdateBypassRunningApps) {
+        $controls.AutoUpdateBypassRunningApps.IsEnabled = $mainChecked
+        $controls.AutoUpdateBypassRunningApps.ToolTip = if ($mainChecked) { $autoUpdateBypassRunningAppsTip } else { "Enable $dispName (check the box on the left) to configure running-application handling." }
     }
 
     # Headless toggle. Plain three-state ToggleButtons can make the inherited
@@ -51474,58 +57589,32 @@ if ($chkUpdateAutoInstall) {
 
 # Probe all providers in one worker so PATH is rebuilt once and slow command,
 # registry, or filesystem lookups never delay the modal window from appearing.
-$providerDetectionPs = [PowerShell]::Create()
+# A fresh persisted snapshot already rendered every row, so skip the probe.
+$providerDetectionPs = $null
+$providerDetectionPathText = $null
+if (-not $providerStatusCacheFresh) {
+    # Warm the compiled detector before the background probe. The child
+    # runspace shares this AppDomain, so compiling once here keeps a cold
+    # Provider Settings open from paying Get-Command costs for every row.
+    try { [void](Initialize-WmtProviderDetector) } catch {}
+    $providerDetectionPathText = Get-WmtProviderPathText
+    $providerDetectionPs = [PowerShell]::Create()
+}
 $providerDetectionInvocation = $null
 $providerDetectionStartedUtc = [DateTime]::UtcNow
-$providerDetectionScript = @'
-param($providers)
-$machinePath = [Environment]::GetEnvironmentVariable('Path','Machine')
-$userPath = [Environment]::GetEnvironmentVariable('Path','User')
-$processPath = [Environment]::GetEnvironmentVariable('Path','Process')
-$pathParts = New-Object System.Collections.Generic.List[string]
-$seenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($pathValue in @($machinePath, $userPath, $processPath)) {
-    foreach ($part in @(([string]$pathValue) -split ';')) {
-        $trimmed = $part.Trim()
-        if (-not [string]::IsNullOrWhiteSpace($trimmed) -and $seenPaths.Add($trimmed)) {
-            [void]$pathParts.Add($trimmed)
-        }
+if ($providerDetectionPs) {
+    try {
+        $providerDetectionCommand = $providerDetectionPs.AddScript($sharedProviderProbeScript.ToString())
+        [void]$providerDetectionCommand.AddArgument(@($providerDefinitions))
+        [void]$providerDetectionCommand.AddArgument([string[]]@($sharedProviderAliasProbeCommands))
+        [void]$providerDetectionCommand.AddArgument([string]$providerDetectionPathText)
+        $providerDetectionInvocation = $providerDetectionPs.BeginInvoke()
     }
-}
-$env:Path = $pathParts -join ';'
-foreach ($provider in $providers) {
-    $installed = $false
-    foreach ($commandName in @($provider.Commands)) {
-        if (-not [string]::IsNullOrWhiteSpace($commandName) -and
-            (Get-Command $commandName -ErrorAction SilentlyContinue)) {
-            $installed = $true
-            break
-        }
+    catch {
+        try { $providerDetectionPs.Dispose() } catch {}
+        $providerDetectionPs = $null
+        Write-GuiLog "[Providers] Could not start background installed-state detection: $($_.Exception.Message)"
     }
-    if (-not $installed) {
-        foreach ($propertyName in @('RegistryPaths','LocalPaths')) {
-            if (-not $provider.PSObject.Properties[$propertyName]) { continue }
-            foreach ($itemPath in @($provider.$propertyName)) {
-                if ([string]::IsNullOrWhiteSpace($itemPath)) { continue }
-                if ($propertyName -eq 'LocalPaths') {
-                    if (Test-Path -LiteralPath $itemPath -PathType Leaf) { $installed = $true; break }
-                }
-                elseif (Test-Path -LiteralPath $itemPath) { $installed = $true; break }
-            }
-            if ($installed) { break }
-        }
-    }
-    [PSCustomObject]@{ Key = [string]$provider.Key; Installed = [bool]$installed }
-}
-'@
-try {
-    [void]$providerDetectionPs.AddScript($providerDetectionScript).AddArgument(@($providerDefinitions))
-    $providerDetectionInvocation = $providerDetectionPs.BeginInvoke()
-}
-catch {
-    try { $providerDetectionPs.Dispose() } catch {}
-    $providerDetectionPs = $null
-    Write-GuiLog "[Providers] Could not start background installed-state detection: $($_.Exception.Message)"
 }
 
 $providerDetectionTimer = [System.Windows.Threading.DispatcherTimer]::new()
@@ -51578,6 +57667,21 @@ $providerDetectionTimer.Add_Tick({
             ExitCode = if ($oldStatus) { $oldStatus.ExitCode } else { $null }
         }
     }
+    try {
+        $detectedCache = @{}
+        foreach ($cacheProvider in @($providerDefinitions)) {
+            $cacheProviderKey = [string]$cacheProvider.Key
+            if ($providerActionStatusCache.ContainsKey($cacheProviderKey)) {
+                $detectedCache[$cacheProviderKey] = [bool]$providerActionStatusCache[$cacheProviderKey].Installed
+            }
+        }
+        if ($detectedCache.Count -gt 0) {
+            [void](Write-WmtProviderStatusCache `
+                -Providers $detectedCache `
+                -PathStamp (Get-WmtProviderPathStamp -PathText (Get-WmtProviderPathText)))
+        }
+    }
+    catch {}
     & $updateProviderStatuses -UseCache
     foreach ($provider in $providerDefinitions) {
         & $updateProviderToggleState -ProviderKey ([string]$provider.Key)
@@ -51623,14 +57727,78 @@ foreach ($provider in $providerDefinitions) {
 # thread would hang the window for up to 30+ seconds.
 
 # Save Event
-(Get-WinCtrl "btnSave").Add_Click({
-        $newEnabled = @("winget")
-        foreach ($provider in $providerDefinitions) {
-            $key = [string]$provider.Key
-            if ($provider.PSObject.Properties["LockedOn"] -and [bool]$provider.LockedOn) { continue }
-            $chkMain = & $getWinCtrl "chk$key"
-            if ($chkMain -and [bool]$chkMain.IsChecked) { $newEnabled += $key }
+$providerSettingsSaveButton = Get-WinCtrl "btnSave"
+$providerSettingsSaveButton.Add_Click({
+    # Explicitly materialize every object needed by the nested completion
+    # closures. GetNewClosure does not reliably carry a parent closure's
+    # read-only outer variables into a second nested closure under Windows
+    # PowerShell 5.1.
+    $providerSettingsRegistry = $providerSettingsUiStates
+    $providerSettingsStateKey = $providerSettingsStateId
+    $providerSettingsDialog = $win
+    $providerSettingsButton = $providerSettingsSaveButton
+    # Re-materialize the original names inside this closure as well. The
+    # nested completion closures can then capture these assigned values.
+    $providerSettingsUiStates = $providerSettingsRegistry
+    $providerSettingsStateId = $providerSettingsStateKey
+    $providerSettingsSaveButton = $providerSettingsButton
+    $win = $providerSettingsDialog
+    try {
+        $currentState = Get-WmtProviderSettingsRegisteredState -Registry $providerSettingsRegistry -StateId $providerSettingsStateKey
+        if ($null -eq $currentState -or -not [object]::ReferenceEquals($currentState, $providerSettingsState)) {
+            Write-GuiLog "[$providerSettingsStateKey] Ignored a stale Provider Settings save request."
+            return
         }
+        if ($currentState.SavePending) { return }
+        if ($currentState.SettingsPersisted) {
+            if ($currentState.CloseRequested) { return }
+            $currentState.CloseRequested = $true
+            try {
+                $closeResult = Close-WmtProviderSettingsDialog -Dialog $currentState.Dialog -State $currentState
+                $currentState.DialogClosed = $true
+                [void]$providerSettingsUiStates.Remove($providerSettingsStateId)
+                if ($closeResult.AlreadyClosed) {
+                    Write-GuiLog "[$providerSettingsStateId] Provider settings dialog was already closed before the retry completed."
+                }
+                else {
+                    Write-GuiLog "[$providerSettingsStateId] Provider settings dialog closed and verified."
+                }
+            }
+            catch {
+                $currentState.CloseRequested = $false
+                $currentState.CloseError = $_.Exception.Message
+                Write-GuiLog "[$providerSettingsStateId] Provider settings were saved, but the Provider Settings window could not be closed: $($currentState.CloseError)"
+                try {
+                    Show-WmtMessageBox `
+                        -Owner $win `
+                        -Message "Provider settings were saved, but the Provider Settings window could not be closed:`n$($currentState.CloseError)" `
+                        -Title "Provider Settings" `
+                        -Image Warning | Out-Null
+                }
+                catch {}
+            }
+            return
+        }
+
+        $currentState.Generation = [long]$currentState.Generation + 1
+        $providerSettingsGeneration = [long]$currentState.Generation
+        $providerSettingsOperationId = "ProviderSettings_" + [guid]::NewGuid().ToString("N")
+        $currentState.OperationId = $providerSettingsOperationId
+        $currentState.SavePending = $true
+        $currentState.SettingsPersisted = $false
+        $currentState.CloseRequested = $false
+        if ($providerSettingsSaveButton) {
+            $providerSettingsSaveButton.IsEnabled = $false
+            $providerSettingsSaveButton.Content = "Saving..."
+        }
+
+        # Preserve explicit user intent for enabled providers even when the
+        # provider executable is temporarily unavailable. Missing providers stay
+        # checked and fail independently during scans until the user disables
+        # them or installs them.
+        $newEnabled = @(Get-WmtProviderEnabledIntent `
+                -ProviderDefinitions $providerDefinitions `
+                -ProviderControls $providerControls)
 
         # Build a small patch from the live controls. Reading/merging the
         # settings file and writing it are disk I/O, so do that off-dispatcher.
@@ -51669,16 +57837,27 @@ foreach ($provider in $providerDefinitions) {
         $executionOverridesToSave = [ordered]@{}
         foreach ($provider in $providerDefinitions) {
             $key = [string]$provider.Key
-            $chkSearch = & $getWinCtrl "chk${key}Search"
-            $chkScan = & $getWinCtrl "chk${key}Scan"
-            $chkLogs = & $getWinCtrl "chk${key}Logs"
-            $chkHeadless = & $getWinCtrl "chk${key}Headless"
-            $chkAuto = & $getWinCtrl "chk${key}AutoUpdate"
+            $chkSearch = $win.FindName("chk${key}Search")
+            $chkScan = $win.FindName("chk${key}Scan")
+            $chkLogs = $win.FindName("chk${key}Logs")
+            $chkIgnoreRunningWarning = $win.FindName("chk${key}IgnoreRunningAppWarning")
+            $chkAttemptWithRunningApps = $win.FindName("chk${key}AttemptWithRunningApps")
+            $chkAutoUpdateBypassRunningApps = $win.FindName("chk${key}AutoUpdateBypassRunningApps")
+            $chkHeadless = $win.FindName("chk${key}Headless")
+            $chkAuto = $win.FindName("chk${key}AutoUpdate")
             $defaults = Get-WmtProviderToggleDefaults -ProviderKey $key
+            $runningAppBypassState = Get-WmtProviderRunningAppBypassToggleState `
+                -ProviderKey $key `
+                -IgnoreRunningAppWarningControl $chkIgnoreRunningWarning `
+                -AttemptWithRunningAppsControl $chkAttemptWithRunningApps `
+                -AutoUpdateBypassRunningAppsControl $chkAutoUpdateBypassRunningApps
             $togglesToSave[$key] = [ordered]@{
-                Search = if ($defaults.Search -and $chkSearch) { [bool]$chkSearch.IsChecked } else { $false }
-                Scan   = if ($chkScan) { [bool]$chkScan.IsChecked } else { $true }
-                Logs   = if ($chkLogs) { [bool]$chkLogs.IsChecked } else { $true }
+                Search                      = if ($defaults.Search -and $chkSearch) { [bool]$chkSearch.IsChecked } else { $false }
+                Scan                        = if ($chkScan) { [bool]$chkScan.IsChecked } else { $true }
+                Logs                        = if ($chkLogs) { [bool]$chkLogs.IsChecked } else { $true }
+                IgnoreRunningAppWarning     = [bool]$runningAppBypassState.IgnoreRunningAppWarning
+                AttemptWithRunningApps      = [bool]$runningAppBypassState.AttemptWithRunningApps
+                AutoUpdateBypassRunningApps = [bool]$runningAppBypassState.AutoUpdateBypassRunningApps
             }
 
             $executionEntry = [ordered]@{}
@@ -51771,9 +57950,7 @@ foreach ($provider in $providerDefinitions) {
         # shared WPF DispatcherTimer. Capture the exact window, dispatcher,
         # and controls used by the completion path; do not resolve them later
         # through mutable outer-scope variables.
-        $providerSettingsDialog = $win
         $providerSettingsDispatcher = $win.Dispatcher
-        $providerSettingsOperationId = "ProviderSettings_" + [guid]::NewGuid().ToString("N")
         $providerSettingsAutoScanEnabled = -not (Get-WmtUpdateScansDisabled -Settings $settingsPatch)
         $providerSettingsRunInTray = Get-WmtRunInTrayOnClose -Settings $settingsPatch
         $settingsSaved = {
@@ -51783,6 +57960,16 @@ foreach ($provider in $providerDefinitions) {
             try {
                 if ($providerSettingsDispatcher -and -not $providerSettingsDispatcher.CheckAccess()) {
                     throw "Provider settings completion was not delivered on the WPF dispatcher."
+                }
+
+                $completedState = Get-WmtProviderSettingsRegisteredState -Registry $providerSettingsUiStates -StateId $providerSettingsStateId
+                if (-not (Test-WmtProviderSettingsOperationCurrent `
+                        -State $completedState `
+                        -Generation $providerSettingsGeneration `
+                        -StateId $providerSettingsStateId `
+                        -Registry $providerSettingsUiStates)) {
+                    Write-GuiLog "[$providerSettingsOperationId] Ignored a stale Provider Settings completion."
+                    return
                 }
 
                 Write-GuiLog "[$providerSettingsOperationId] Provider completion stage: validating save result."
@@ -51804,20 +57991,40 @@ foreach ($provider in $providerDefinitions) {
                 # Closing and optional refreshes are independent post-save work.
                 $stage = 'CloseDialog'
                 try {
+                    $completedState.SettingsPersisted = $true
+                    $completedState.CloseRequested = $true
                     Write-GuiLog "[$providerSettingsOperationId] Provider completion stage: closing dialog."
-                    if ($null -eq $providerSettingsDialog) {
-                        throw "Captured provider settings dialog reference is null."
-                    }
-                    if ($providerSettingsDialog.IsVisible) { $providerSettingsDialog.Close() }
-                    if ($providerSettingsDialog.IsVisible) {
-                        Write-GuiLog "[$providerSettingsOperationId] Settings saved; dialog close returned but window remains visible."
+                    $closeResult = Close-WmtProviderSettingsDialog -Dialog $completedState.Dialog -State $completedState
+                    $completedState.DialogClosed = $true
+                    if ($closeResult.AlreadyClosed) {
+                        Write-GuiLog "[$providerSettingsOperationId] Provider settings dialog was already closed before completion."
                     }
                     else {
-                        Write-GuiLog "[$providerSettingsOperationId] Provider settings dialog closed."
+                        Write-GuiLog "[$providerSettingsOperationId] Provider settings dialog closed and verified."
                     }
                 }
                 catch {
-                    Write-GuiLog "[$providerSettingsOperationId] Settings saved successfully; dialog close failed: $($_.Exception.Message)"
+                    $completedState.CloseError = $_.Exception.Message
+                    $completedState.CloseRequested = $false
+                    if ($providerSettingsSaveButton) {
+                        $providerSettingsSaveButton.IsEnabled = $true
+                        $providerSettingsSaveButton.Content = "Retry Close"
+                    }
+                    Write-GuiLog "[$providerSettingsOperationId] Settings saved successfully; dialog close failed: $($completedState.CloseError)"
+                    try {
+                        Show-WmtMessageBox `
+                            -Owner $win `
+                            -Message "Provider settings were saved, but the Provider Settings window could not be closed:`n$($completedState.CloseError)" `
+                            -Title "Provider Settings" `
+                            -Image Warning | Out-Null
+                    }
+                    catch {}
+                }
+                finally {
+                    $completedState.SavePending = $false
+                    if ($completedState.DialogClosed) {
+                        [void]$providerSettingsUiStates.Remove($providerSettingsStateId)
+                    }
                 }
 
                 $stage = 'RefreshAutoScan'
@@ -51851,12 +58058,65 @@ foreach ($provider in $providerDefinitions) {
         }.GetNewClosure()
         Invoke-WmtSettingsPatchSave -Patch $settingsPatch -Name $providerSettingsOperationId -Message 'Saving provider settings...' -OnComplete $settingsSaved -OnError {
             param($errorRecord)
+            $failedState = Get-WmtProviderSettingsRegisteredState -Registry $providerSettingsUiStates -StateId $providerSettingsStateId
+            if (-not (Test-WmtProviderSettingsOperationCurrent `
+                    -State $failedState `
+                    -Generation $providerSettingsGeneration `
+                    -StateId $providerSettingsStateId `
+                    -Registry $providerSettingsUiStates)) {
+                Write-GuiLog "[$providerSettingsOperationId] Ignored a stale Provider Settings save failure."
+                return
+            }
+            $failedState.SavePending = $false
+            $failedState.SettingsPersisted = $false
+            $failedState.CloseRequested = $false
+            # A user close is cancelled while persistence is pending, so the
+            # exact dialog normally remains available for a retry. If another
+            # path closed it anyway, do not retain the closed window and its
+            # closures in the script-level registry.
+            if ($failedState.DialogClosed) {
+                [void]$providerSettingsUiStates.Remove($providerSettingsStateId)
+            }
+            if ($providerSettingsSaveButton) {
+                $providerSettingsSaveButton.IsEnabled = $true
+                $providerSettingsSaveButton.Content = "Save & Close"
+            }
             $message = if ($errorRecord -and $errorRecord.Exception) { $errorRecord.Exception.Message } else { [string]$errorRecord }
-            Show-WmtMessageBox -Owner $win -Message "Could not save provider settings:`n$message" -Title "Provider Settings" -Image Error | Out-Null
+            $messageOwner = if ($failedState.DialogClosed) { $null } else { $win }
+            Show-WmtMessageBox -Owner $messageOwner -Message "Could not save provider settings:`n$message" -Title "Provider Settings" -Image Error | Out-Null
         }.GetNewClosure()
-    })
+    }
+    catch {
+        # A synchronous failure while reading controls, building the patch, or
+        # queueing persistence must restore the exact dialog instead of
+        # leaving it permanently stuck on "Saving...".
+        $message = $_.Exception.Message
+        $failedState = Get-WmtProviderSettingsRegisteredState -Registry $providerSettingsUiStates -StateId $providerSettingsStateId
+        if ($null -ne $failedState) {
+            $failedState.SavePending = $false
+            $failedState.SettingsPersisted = $false
+            $failedState.CloseRequested = $false
+            if ($failedState.DialogClosed) {
+                [void]$providerSettingsUiStates.Remove($providerSettingsStateId)
+            }
+        }
+        if ($providerSettingsSaveButton) {
+            $providerSettingsSaveButton.IsEnabled = $true
+            $providerSettingsSaveButton.Content = "Save & Close"
+        }
+        Write-GuiLog "[$providerSettingsStateId] Provider settings save failed before completion: $message"
+        try {
+            Show-WmtMessageBox -Owner $win -Message "Could not save provider settings:`n$message" -Title "Provider Settings" -Image Error | Out-Null
+        }
+        catch {}
+    }
+}.GetNewClosure())
 
 $win.ShowDialog() | Out-Null
+$remainingProviderSettingsState = Get-WmtProviderSettingsRegisteredState -Registry $providerSettingsUiStates -StateId $providerSettingsStateId
+if ($null -eq $remainingProviderSettingsState -or -not $remainingProviderSettingsState.SavePending) {
+    [void]$providerSettingsUiStates.Remove($providerSettingsStateId)
+}
 if ($providerDetectionTimer) { $providerDetectionTimer.Stop() }
 if ($providerDetectionState.PowerShell -and $providerDetectionState.Invocation) {
     try { Stop-WmtPowerShellInvocationAsync -PowerShell $providerDetectionState.PowerShell -Invocation $providerDetectionState.Invocation -Name "Provider status detection after dialog close" } catch {}
@@ -52609,7 +58869,9 @@ function Start-WmtDeferredWingetScan {
         }
     }
     catch {
-        Write-GuiLog "Winget scan could not start after the source refresh: $($_.Exception.Message)"
+        $deferredError = $_.Exception.Message
+        Write-GuiLog "Winget scan could not start after the source refresh: $deferredError"
+        Set-WmtProviderScanFailure -ProviderKey "winget" -Message $deferredError
     }
     finally {
         $script:WmtDeferredWingetScanPending = $false
@@ -52770,6 +59032,25 @@ $script:ScanTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:ScanTimer.Interval = [TimeSpan]::FromMilliseconds(200)
 # We now use a LIST of active scanners instead of just one
 $script:ActiveScans = [System.Collections.ArrayList]::new()
+$script:WmtScanProviderFailures = @{}
+$script:WmtScanUnavailableProviders = @()
+
+function Set-WmtProviderScanFailure {
+param(
+    [Parameter(Mandatory = $true)][string]$ProviderKey,
+    [string]$Message = "Provider scan failed."
+)
+
+$key = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderKey
+if ([string]::IsNullOrWhiteSpace($key)) { return }
+$detail = ([string]$Message).Trim()
+if ([string]::IsNullOrWhiteSpace($detail)) { $detail = "Provider scan failed." }
+if (-not ($script:WmtScanProviderFailures -is [System.Collections.IDictionary])) {
+    $script:WmtScanProviderFailures = @{}
+}
+$script:WmtScanProviderFailures[$key] = $detail
+try { Write-GuiLog "[$key] Provider scan failed independently: $detail" } catch {}
+}
 
 function Start-WmtActiveScanWorker {
 param(
@@ -52793,6 +59074,180 @@ catch {
 }
 }
 
+function Start-WmtProviderScanWorker {
+param(
+    [Parameter(Mandatory = $true)][string]$ProviderName,
+    [Parameter(Mandatory = $true)][scriptblock]$WorkerFactory
+)
+
+$providerKey = Get-WmtCanonicalProviderKey -ProviderOrSource $ProviderName
+$workerPowerShell = $null
+try {
+    # Provider creation and invocation are one isolated operation. A failure in
+    # this provider is recorded and the next provider is still allowed to start.
+    $workerPowerShell = & $WorkerFactory
+    if ($workerPowerShell -isnot [System.Management.Automation.PowerShell]) {
+        throw "Provider worker factory did not return a PowerShell instance."
+    }
+    return (Start-WmtActiveScanWorker -PowerShell $workerPowerShell -Name $providerKey)
+}
+catch {
+    $failureMessage = $_.Exception.Message
+    if ($workerPowerShell) { try { $workerPowerShell.Dispose() } catch {} }
+    Set-WmtProviderScanFailure -ProviderKey $providerKey -Message $failureMessage
+    return $null
+}
+}
+
+function Receive-WmtProviderScanWorker {
+param(
+    [Parameter(Mandatory = $true)]$Task
+)
+
+$providerName = ""
+try { if ($Task.PSObject.Properties["Name"]) { $providerName = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$Task.Name) } } catch {}
+$results = @()
+try {
+    $results = @($Task.PowerShell.EndInvoke($Task.AsyncResult))
+}
+catch {
+    $scanErrorMessage = $_.Exception.Message
+    Write-GuiLog "Scan Error: $scanErrorMessage"
+    if (-not [string]::IsNullOrWhiteSpace($providerName) -and $providerName -ne "provider scan") {
+        Set-WmtProviderScanFailure -ProviderKey $providerName -Message $scanErrorMessage
+    }
+    return
+}
+finally {
+    try { $Task.PowerShell.Dispose() } catch {}
+}
+
+foreach ($item in $results) {
+    if ($null -eq $item) { continue }
+    try {
+        # Background PowerShell EndInvoke() returns PSObject wrappers.
+        # Use a typed state object for Steam ownership rather than relying
+        # on string type tests, which can miss wrapped string output.
+        if ($item.PSObject.Properties["WmtStateType"] -and ([string]$item.WmtStateType) -eq "ProviderOwnership") {
+            $provider = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$item.Provider)
+            $ownedName = ([string]$item.Name).Trim()
+            $ownedId = ([string]$item.Id).Trim()
+            $ownedPath = ([string]$item.InstallDir).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($ownedName)) {
+                $nameKey = ($ownedName.ToLowerInvariant() -replace '[^\p{L}\p{Nd}]', '')
+                if (-not [string]::IsNullOrWhiteSpace($nameKey)) {
+                    $script:WmtProviderOwnershipIndex.Name[$nameKey] = [PSCustomObject]@{ Provider = $provider; Id = $ownedId; Path = $ownedPath; Name = $ownedName }
+                    if ($provider -eq "steam") { $script:WmtSteamInstalledNameKeys[$nameKey] = $ownedId }
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($ownedId)) {
+                $script:WmtProviderOwnershipIndex.Id["$provider|$($ownedId.ToLowerInvariant())"] = $true
+            }
+            if (-not [string]::IsNullOrWhiteSpace($ownedPath)) {
+                try {
+                    $pathKey = [System.IO.Path]::GetFullPath($ownedPath).TrimEnd('\').ToLowerInvariant()
+                    if (-not [string]::IsNullOrWhiteSpace($pathKey)) {
+                        $script:WmtProviderOwnershipIndex.Path[$pathKey] = [PSCustomObject]@{ Provider = $provider; Id = $ownedId; Name = $ownedName }
+                    }
+                }
+                catch {}
+            }
+        }
+        elseif ($item.PSObject.Properties["WmtStateType"] -and
+            ([string]$item.WmtStateType) -eq "ProviderScanStatus") {
+            $statusProvider = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$item.Provider)
+            $providerSucceeded = $false
+            try { $providerSucceeded = [bool]$item.Success } catch {}
+            if (-not [string]::IsNullOrWhiteSpace($statusProvider) -and -not $providerSucceeded) {
+                $providerMessage = ([string]$item.Message).Trim()
+                if ([string]::IsNullOrWhiteSpace($providerMessage)) { $providerMessage = "Provider scan failed." }
+                Set-WmtProviderScanFailure -ProviderKey $statusProvider -Message $providerMessage
+            }
+        }
+        elseif ($item -is [string] -and $item -match "^STATE:WINDOWS_UPDATE_REBOOT_REQUIRED:(\d+)$") {
+            $script:WmtWindowsUpdateRebootPendingCount = [Math]::Max(
+                [int]$script:WmtWindowsUpdateRebootPendingCount,
+                [int]$matches[1]
+            )
+        }
+        elseif ($item -is [string] -and $item.StartsWith("LOG:")) {
+            Write-GuiLog ($item.Substring(4))
+        }
+        elseif ($item.PSObject.Properties["Name"]) {
+            # Keep Source unchanged because it can encode command semantics
+            # such as "npm (global)". Store the canonical provider identity
+            # separately for action grouping, policy lookup, and diagnostics.
+            if ($item.PSObject.Properties["Source"]) {
+                try {
+                    $canonicalSource = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$item.Source)
+                    if (-not [string]::IsNullOrWhiteSpace($canonicalSource)) {
+                        $item | Add-Member -MemberType NoteProperty -Name "WmtProviderKey" -Value $canonicalSource -Force
+                    }
+                }
+                catch {}
+            }
+
+            # --- STRICT GARBAGE FILTER ---
+            # Rejects headers, separators, and empty dashed lines
+            if ($item.Name -match "^-+$" -or $item.Id -match "^-+$") { continue }
+            if ($item.Name -eq "Name" -and $item.Id -eq "Id") { continue }
+            if ($item.Name -eq "Source" -and $item.Id -eq "Name") { continue }
+            if ($item.Version -eq "Version" -or $item.Available -eq "Available") { continue }
+
+            # Add to UI
+            [void](Set-WmtUpdateListItemCheckState -Item $item -DefaultChecked:$false)
+            [void]$lstWinget.Items.Add($item)
+        }
+    }
+    catch {
+        Write-GuiLog "Provider result could not be added for $providerName`: $($_.Exception.Message)"
+    }
+}
+}
+
+function Complete-WmtTimedOutProviderScanWorkers {
+param([int]$TimeoutSeconds = 120)
+
+# Collect providers that completed at the deadline, then attribute the
+# timeout only to providers that were still running. Rows from providers that
+# completed remain actionable.
+for ($i = $script:ActiveScans.Count - 1; $i -ge 0; $i--) {
+    $task = $script:ActiveScans[$i]
+    $providerName = "provider scan"
+    try {
+        if ($task -and $task.PSObject.Properties["Name"] -and $task.Name) {
+            $providerName = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$task.Name)
+        }
+    }
+    catch {}
+
+    $completed = $false
+    try { $completed = [bool]$task.AsyncResult.IsCompleted } catch {}
+    if ($completed) {
+        Receive-WmtProviderScanWorker -Task $task
+    }
+    else {
+        Set-WmtProviderScanFailure -ProviderKey $providerName -Message "Provider scan timed out after $TimeoutSeconds seconds."
+        try {
+            Stop-WmtPowerShellInvocationAsync -PowerShell $task.PowerShell -Invocation $task.AsyncResult -Name "$providerName scan timeout"
+        }
+        catch {
+            try {
+                Start-WmtPowerShellCleanupDetached -PowerShell $task.PowerShell -Invocation $task.AsyncResult -Name "$providerName scan timeout"
+            }
+            catch {}
+        }
+    }
+    $script:ActiveScans.RemoveAt($i)
+}
+
+if ($script:WmtDeferredWingetScanPending) {
+    Set-WmtProviderScanFailure -ProviderKey "winget" -Message "Provider scan timed out after $TimeoutSeconds seconds."
+}
+$script:WmtDeferredWingetScan = $null
+$script:WmtDeferredWingetScanPending = $false
+}
+
 $script:WmtAutoInstallSuppressNextScan = $false
 $script:WmtAutoInstallActive = $false
 $script:WmtCompletedWindowsUpdateIds = @{}
@@ -52803,174 +59258,160 @@ $script:WmtProviderOwnershipIndex = @{
     Id   = @{}
     Path = @{}
 }
+$script:WmtScanFinalized = $false
 
-$script:ScanTimer.Add_Tick({
-    if ($script:ActiveScans.Count -gt 0) {
+function Complete-WmtUpdateScan {
+if ($script:WmtScanFinalized) { return }
+$script:WmtScanFinalized = $true
 
-        # Iterate backwards so we can remove completed tasks safely
-        for ($i = $script:ActiveScans.Count - 1; $i -ge 0; $i--) {
-            $task = $script:ActiveScans[$i]
+try { if ($script:ScanTimer) { $script:ScanTimer.Stop() } } catch {}
+try { if ($script:GlobalScanTimer) { $script:GlobalScanTimer.Stop() } } catch {}
 
-            if ($task.AsyncResult.IsCompleted) {
-                try {
-                    $results = $task.PowerShell.EndInvoke($task.AsyncResult)
-                    $task.PowerShell.Dispose()
+$rebootPendingCount = [Math]::Max(0, [int]$script:WmtWindowsUpdateRebootPendingCount)
+if ($pbWingetProgress) { $pbWingetProgress.Visibility = "Collapsed"; $pbWingetProgress.Value = 0 }
+if ($lblWingetProgress) { $lblWingetProgress.Visibility = "Collapsed"; $lblWingetProgress.Text = "" }
+$btnWingetScan.IsEnabled = $true
+$txtWingetSearch.IsEnabled = $true
+$txtWingetSearch.ToolTip = ""
+if ($btnWingetUpdateAll) { $btnWingetUpdateAll.IsEnabled = $true }
+$btnWingetUpdateSel.IsEnabled = $true
 
-                    # Process Results
-                    foreach ($item in $results) {
-                        if ($null -eq $item) { continue }
+# --include-unknown can surface false updates for games owned by another
+# provider. Suppression is optional and applies only to unresolved versions.
+$hideCrossProviderDuplicates = $false
+try { $hideCrossProviderDuplicates = [bool](Get-WmtSettingsMember -Settings (Get-WmtSettings) -Name "HideCrossProviderDuplicates" -Default $false) } catch {}
+$providerOwnedWingetRowsSuppressed = 0
+if ($hideCrossProviderDuplicates -and $script:WmtProviderOwnershipIndex -and $script:WmtProviderOwnershipIndex.Name.Count -gt 0) {
+    for ($rowIndex = $lstWinget.Items.Count - 1; $rowIndex -ge 0; $rowIndex--) {
+        $candidate = $lstWinget.Items[$rowIndex]
+        if (-not $candidate) { continue }
+        if (([string]$candidate.Source).ToLowerInvariant() -ne "winget") { continue }
 
-                        # Background PowerShell EndInvoke() returns PSObject wrappers.
-                        # Use a typed state object for Steam ownership rather than relying
-                        # on string type tests, which can miss wrapped string output.
-                        if ($item.PSObject.Properties["WmtStateType"] -and ([string]$item.WmtStateType) -eq "ProviderOwnership") {
-                            $provider = ([string]$item.Provider).Trim().ToLowerInvariant()
-                            $ownedName = ([string]$item.Name).Trim()
-                            $ownedId = ([string]$item.Id).Trim()
-                            $ownedPath = ([string]$item.InstallDir).Trim()
-                            if (-not [string]::IsNullOrWhiteSpace($ownedName)) {
-                                $nameKey = ($ownedName.ToLowerInvariant() -replace '[^\p{L}\p{Nd}]', '')
-                                if (-not [string]::IsNullOrWhiteSpace($nameKey)) {
-                                    $script:WmtProviderOwnershipIndex.Name[$nameKey] = [PSCustomObject]@{ Provider = $provider; Id = $ownedId; Path = $ownedPath; Name = $ownedName }
-                                    if ($provider -eq "steam") { $script:WmtSteamInstalledNameKeys[$nameKey] = $ownedId }
-                                }
-                            }
-                            if (-not [string]::IsNullOrWhiteSpace($ownedId)) {
-                                $script:WmtProviderOwnershipIndex.Id["$provider|$($ownedId.ToLowerInvariant())"] = $true
-                            }
-                            if (-not [string]::IsNullOrWhiteSpace($ownedPath)) {
-                                try {
-                                    $pathKey = [System.IO.Path]::GetFullPath($ownedPath).TrimEnd('\').ToLowerInvariant()
-                                    if (-not [string]::IsNullOrWhiteSpace($pathKey)) {
-                                        $script:WmtProviderOwnershipIndex.Path[$pathKey] = [PSCustomObject]@{ Provider = $provider; Id = $ownedId; Name = $ownedName }
-                                    }
-                                }
-                                catch {}
-                            }
-                        }
-                        elseif ($item -is [string] -and $item -match "^STATE:WINDOWS_UPDATE_REBOOT_REQUIRED:(\d+)$") {
-                            $script:WmtWindowsUpdateRebootPendingCount = [Math]::Max(
-                                [int]$script:WmtWindowsUpdateRebootPendingCount,
-                                [int]$matches[1]
-                            )
-                        }
-                        elseif ($item -is [string] -and $item.StartsWith("LOG:")) {
-                            Write-GuiLog ($item.Substring(4))
-                        }
-                        elseif ($item.PSObject.Properties["Name"]) {
-                            # --- STRICT GARBAGE FILTER ---
-                            # Rejects headers, separators, and empty dashed lines
-                            if ($item.Name -match "^-+$" -or $item.Id -match "^-+$") { continue }
-                            if ($item.Name -eq "Name" -and $item.Id -eq "Id") { continue }
-                            if ($item.Name -eq "Source" -and $item.Id -eq "Name") { continue }
-                            if ($item.Version -eq "Version" -or $item.Available -eq "Available") { continue }
+        # Only suppress unresolved-version winget rows. Verified winget
+        # upgrades remain visible even when another provider owns an app
+        # with the same display name.
+        $candidateVersion = ([string]$candidate.Version).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($candidateVersion) -and $candidateVersion -notmatch '^(?i:\?|unknown|inconnu)$') { continue }
 
-                            # Add to UI
-                            [void](Set-WmtUpdateListItemCheckState -Item $item -DefaultChecked:$false)
-                            [void]$lstWinget.Items.Add($item)
-                        }
-                    }
-                }
-                catch {
-                    Write-GuiLog "Scan Error: $($_.Exception.Message)"
-                    try { $task.PowerShell.Dispose() } catch {}
-                }
+        $candidateName = ([string]$candidate.Name).Trim()
+        if ([string]::IsNullOrWhiteSpace($candidateName)) { continue }
+        $candidateKey = ($candidateName.ToLowerInvariant() -replace '[^\p{L}\p{Nd}]', '')
+        if ([string]::IsNullOrWhiteSpace($candidateKey)) { continue }
 
-                # Remove finished task
-                $script:ActiveScans.RemoveAt($i)
-            }
+        if ($script:WmtProviderOwnershipIndex.Name.ContainsKey($candidateKey)) {
+            $owner = $script:WmtProviderOwnershipIndex.Name[$candidateKey]
+            Write-GuiLog "[Winget] Suppressed unknown-version duplicate for $candidateName ($([string]$candidate.Id)); owned by $($owner.Provider) ($($owner.Id))."
+            $lstWinget.Items.RemoveAt($rowIndex)
+            $providerOwnedWingetRowsSuppressed++
         }
     }
+}
+if ($providerOwnedWingetRowsSuppressed -gt 0) {
+    Write-GuiLog "[Winget] Suppressed $providerOwnedWingetRowsSuppressed cross-provider unknown-version duplicate row(s)."
+}
+
+$lstWinget.Items.Refresh()
+$lstWinget.UpdateLayout()
+
+$scanCompletion = Get-WmtUpdateScanCompletion `
+    -UpdateCount $lstWinget.Items.Count `
+    -ProviderFailures $script:WmtScanProviderFailures `
+    -UnavailableProviders $script:WmtScanUnavailableProviders
+$hasProviderFailures = @($scanCompletion.FailedProviders).Count -gt 0
+$hasUnavailableProviders = @($scanCompletion.UnavailableProviders).Count -gt 0
+if (-not $scanCompletion.IsComplete) {
+    $lblWingetStatus.Text = $scanCompletion.StatusText
+    $lblWingetStatus.Visibility = "Visible"
+}
+elseif ($hasProviderFailures -or $hasUnavailableProviders) {
+    $lblWingetStatus.Text = $scanCompletion.StatusText
+    $lblWingetStatus.Visibility = "Visible"
+}
+elseif ($rebootPendingCount -gt 0) {
+    $lblWingetStatus.Text = "Restart required - $rebootPendingCount Windows update(s) waiting"
+    $lblWingetStatus.Visibility = "Visible"
+}
+else {
+    $lblWingetStatus.Visibility = "Hidden"
+}
+
+if ($hasProviderFailures -or $hasUnavailableProviders -or -not $scanCompletion.IsComplete) {
+    Write-GuiLog $scanCompletion.LogMessage
+    if ($rebootPendingCount -gt 0) {
+        Write-GuiLog "Restart required for $rebootPendingCount installed Windows update(s)."
+    }
+}
+elseif ($lstWinget.Items.Count -eq 0) {
+    if ($rebootPendingCount -gt 0) {
+        Write-GuiLog "No actionable updates found. Restart Windows to finish $rebootPendingCount installed Windows update(s)."
+    }
     else {
-        # All tasks finished (unless the winget scanner is still waiting for its source refresh)
-        if ($script:ScanTimer.IsEnabled -and -not $script:WmtDeferredWingetScanPending) {
-            $script:ScanTimer.Stop()
+        Write-GuiLog $scanCompletion.LogMessage
+    }
+}
+else {
+    Write-GuiLog $scanCompletion.LogMessage
+}
 
-            # Stop the 120s global timeout timer too � the scan finished
-            # before it fired, so leaving it running would falsely report
-            # the engine as busy (Test-WmtUpdateScanEngineBusy checks
-            # $script:GlobalScanTimer.IsEnabled).
-            if ($script:GlobalScanTimer) {
-                try { $script:GlobalScanTimer.Stop() } catch {}
-            }
-
-            $rebootPendingCount = [Math]::Max(0, [int]$script:WmtWindowsUpdateRebootPendingCount)
-            if ($rebootPendingCount -gt 0) {
-                $lblWingetStatus.Text = "Restart required - $rebootPendingCount Windows update(s) waiting"
-                $lblWingetStatus.Visibility = "Visible"
-            }
-            else {
-                $lblWingetStatus.Visibility = "Hidden"
-            }
-            if ($pbWingetProgress) { $pbWingetProgress.Visibility = "Collapsed"; $pbWingetProgress.Value = 0 }
-            if ($lblWingetProgress) { $lblWingetProgress.Visibility = "Collapsed"; $lblWingetProgress.Text = "" }
-            $btnWingetScan.IsEnabled = $true
-            $txtWingetSearch.IsEnabled = $true
-            $txtWingetSearch.ToolTip = ""
-            if ($btnWingetUpdateAll) { $btnWingetUpdateAll.IsEnabled = $true }
-            $btnWingetUpdateSel.IsEnabled = $true
-
-            # --include-unknown can surface false updates for games owned by another
-            # provider. Suppression is optional and applies only to unresolved versions.
-            $hideCrossProviderDuplicates = [bool](Get-WmtSettingsMember -Settings $settings -Name "HideCrossProviderDuplicates" -Default $false)
-            $providerOwnedWingetRowsSuppressed = 0
-            if ($hideCrossProviderDuplicates -and $script:WmtProviderOwnershipIndex -and $script:WmtProviderOwnershipIndex.Name.Count -gt 0) {
-                for ($rowIndex = $lstWinget.Items.Count - 1; $rowIndex -ge 0; $rowIndex--) {
-                    $candidate = $lstWinget.Items[$rowIndex]
-                    if (-not $candidate) { continue }
-                    if (([string]$candidate.Source).ToLowerInvariant() -ne "winget") { continue }
-
-                    # Only suppress unresolved-version winget rows. Verified winget
-                    # upgrades remain visible even when another provider owns an app
-                    # with the same display name.
-                    $candidateVersion = ([string]$candidate.Version).Trim()
-                    if (-not [string]::IsNullOrWhiteSpace($candidateVersion) -and $candidateVersion -notmatch '^(?i:\?|unknown|inconnu)$') { continue }
-
-                    $candidateName = ([string]$candidate.Name).Trim()
-                    if ([string]::IsNullOrWhiteSpace($candidateName)) { continue }
-                    $candidateKey = ($candidateName.ToLowerInvariant() -replace '[^\p{L}\p{Nd}]', '')
-                    if ([string]::IsNullOrWhiteSpace($candidateKey)) { continue }
-
-                    if ($script:WmtProviderOwnershipIndex.Name.ContainsKey($candidateKey)) {
-                        $owner = $script:WmtProviderOwnershipIndex.Name[$candidateKey]
-                        Write-GuiLog "[Winget] Suppressed unknown-version duplicate for $candidateName ($([string]$candidate.Id)); owned by $($owner.Provider) ($($owner.Id))."
-                        $lstWinget.Items.RemoveAt($rowIndex)
-                        $providerOwnedWingetRowsSuppressed++
-                    }
-                }
-            }
-            if ($providerOwnedWingetRowsSuppressed -gt 0) {
-                Write-GuiLog "[Winget] Suppressed $providerOwnedWingetRowsSuppressed cross-provider unknown-version duplicate row(s)."
-            }
-
-            $lstWinget.Items.Refresh()
-            $lstWinget.UpdateLayout()
-
-            if ($lstWinget.Items.Count -eq 0) {
-                if ($rebootPendingCount -gt 0) {
-                    Write-GuiLog "No actionable updates found. Restart Windows to finish $rebootPendingCount installed update(s)."
-                }
-                else {
-                    Write-GuiLog "System is up to date."
-                }
-            }
-            else {
-                Write-GuiLog "Scan Complete. Found $($lstWinget.Items.Count) updates."
-            }
-
-            if ($script:WmtAutoInstallSuppressNextScan) {
-                $script:WmtAutoInstallSuppressNextScan = $false
-                Write-GuiLog "Auto install skipped for this verification scan."
-            }
-            else {
-                Invoke-WmtAutoInstallAvailableUpdates
-            }
+# Report the aggregate wall time for this scan. Provider checks run in parallel,
+# so this is the critical path (the slowest provider or the global deadline), not
+# the sum of every provider command.
+try {
+    if ($script:ScanStartTime) {
+        $scanElapsedSeconds = ((Get-Date) - [datetime]$script:ScanStartTime).TotalSeconds
+        if ($scanElapsedSeconds -gt 0) {
+            Write-GuiLog ("Provider scan finished in {0:N1}s." -f $scanElapsedSeconds)
         }
+    }
+}
+catch {}
+
+# Provider failures are isolated. When auto install is enabled, eligible rows
+# from successful providers remain actionable; failed providers are filtered by
+# the dispatcher. Disabled auto install remains completely silent.
+$autoInstallEnabled = $false
+try { $autoInstallEnabled = [bool](Test-WmtAnyProviderAutoUpdateEnabled -Settings (Get-WmtSettings)) } catch {}
+$suppressNextAutoInstallScan = [bool]$script:WmtAutoInstallSuppressNextScan
+$script:WmtAutoInstallSuppressNextScan = $false
+$autoInstallDecision = Get-WmtUpdateScanAutoInstallDecision `
+    -ScanCompletion $scanCompletion `
+    -AutoInstallEnabled $autoInstallEnabled `
+    -SuppressNextScan $suppressNextAutoInstallScan
+if (-not [string]::IsNullOrWhiteSpace([string]$autoInstallDecision.LogMessage)) {
+    Write-GuiLog ([string]$autoInstallDecision.LogMessage)
+}
+if ([bool]$autoInstallDecision.ShouldInvoke) {
+    Invoke-WmtAutoInstallAvailableUpdates
+}
+}
+
+$script:ScanTimer.Add_Tick({
+    # Iterate backwards so completed workers can be removed safely. A worker
+    # failure is collected into its own provider diagnostic and never prevents
+    # sibling workers from settling.
+    for ($i = $script:ActiveScans.Count - 1; $i -ge 0; $i--) {
+        $task = $script:ActiveScans[$i]
+        if (-not $task.AsyncResult.IsCompleted) { continue }
+        Receive-WmtProviderScanWorker -Task $task
+        $script:ActiveScans.RemoveAt($i)
+    }
+
+    # All workers have settled (unless Winget is still waiting for its source
+    # refresh). Use the same finalization path for normal completion and the
+    # global deadline so successful providers always remain actionable.
+    if ($script:ActiveScans.Count -eq 0 -and
+        $script:ScanTimer.IsEnabled -and
+        -not $script:WmtDeferredWingetScanPending) {
+        Complete-WmtUpdateScan
     }
 })
 
 # 2. BUTTON CLICK (Launch Parallel Threads)
 $btnWingetScan.Add_Click({
+    # The update preflight may pump the dispatcher while WinGet returns exact
+    # package details. Ignore scan requests during that bounded preparation
+    # window so queued input cannot race the selected action.
+    if ($script:WmtUpdatePreflightActive) { return }
     if (-not $script:WmtWingetScanPreparedState) {
         if ($script:WmtWingetScanPreparationPending) { return }
 
@@ -52981,87 +59422,189 @@ $btnWingetScan.Add_Click({
         $scanSettings = $script:WmtSettingsCache
         if (-not $scanSettings) { $scanSettings = Get-WmtSettings }
         $scanSettingsJson = ConvertTo-Json -InputObject $scanSettings -Depth 8 -Compress
+        $hideCrossProviderDuplicates = $false
+        try { $hideCrossProviderDuplicates = [bool](Get-WmtSettingsMember -Settings $scanSettings -Name "HideCrossProviderDuplicates" -Default $false) } catch {}
         $steamCacheFile = Join-Path (Get-DataPath) "steam_library.json"
-        $hasSteamCache = [bool]$script:WmtSteamLibraryCache
-        if (Test-Path -LiteralPath $steamCacheFile -PathType Leaf) {
-            $hasSteamCache = $false
-            try {
-                $cacheInfo = Get-Item -LiteralPath $steamCacheFile -ErrorAction Stop
-                $cacheAgeHours = ((Get-Date) - $cacheInfo.LastWriteTime).TotalHours
-                if ($cacheAgeHours -lt 24) {
-                    $cachedSteamOwnership = @([System.IO.File]::ReadAllText($steamCacheFile) | ConvertFrom-Json -ErrorAction Stop)
-                    $hasSteamCache = ($cachedSteamOwnership.Count -gt 0)
+        # Steam ownership data is only used to hide cross-provider duplicates.
+        # Do not read, refresh, or report on it while that option is disabled.
+        if ($hideCrossProviderDuplicates) {
+            $hasSteamCache = [bool]$script:WmtSteamLibraryCache
+            if (Test-Path -LiteralPath $steamCacheFile -PathType Leaf) {
+                $hasSteamCache = $false
+                try {
+                    $cacheInfo = Get-Item -LiteralPath $steamCacheFile -ErrorAction Stop
+                    $cacheAgeHours = ((Get-Date) - $cacheInfo.LastWriteTime).TotalHours
+                    if ($cacheAgeHours -lt 24) {
+                        $cachedSteamOwnership = [System.IO.File]::ReadAllText($steamCacheFile) | ConvertFrom-Json -ErrorAction Stop
+                        $hasSteamCache = (@($cachedSteamOwnership).Count -gt 0)
+                    }
+                }
+                catch {
+                    Write-GuiLog "[Winget] Steam ownership cache is unreadable; requesting a refresh: $($_.Exception.Message)"
                 }
             }
-            catch {
-                Write-GuiLog "[Winget] Steam ownership cache is unreadable; requesting a refresh: $($_.Exception.Message)"
+            if ($hasSteamCache) { $script:WmtWingetScanSteamCacheAttempted = $false }
+            elseif (-not $script:WmtWingetScanSteamCacheAttempted) {
+                $previousLibraryBuild = $script:WmtLibraryCacheAsyncResult
+                try { Start-WmtLibraryCacheBuilder -SteamOnly }
+                catch { Write-GuiLog "Could not start Steam ownership cache build: $($_.Exception.Message)" }
+                # The cache is only a seed for cross-provider duplicate filtering, and the Steam scanner reports
+                # installed games itself, so nothing waits for the build: it finishes in the background and
+                # the next scan picks it up.
+                if ($script:WmtLibraryCacheAsyncResult -and $script:WmtLibraryCacheAsyncResult -ne $previousLibraryBuild) {
+                    $script:WmtWingetScanSteamCacheAttempted = $true
+                    Write-GuiLog "[Winget] Building the Steam ownership cache in the background; this scan does not wait for it."
+                }
             }
         }
-        if ($hasSteamCache) { $script:WmtWingetScanSteamCacheAttempted = $false }
-        elseif (-not $script:WmtWingetScanSteamCacheAttempted) {
-            $previousLibraryBuild = $script:WmtLibraryCacheAsyncResult
-            try { Start-WmtLibraryCacheBuilder -SteamOnly }
-            catch { Write-GuiLog "Could not start Steam ownership cache build: $($_.Exception.Message)" }
-            # The cache is only a seed for cross-provider duplicate filtering, and the Steam scanner reports
-            # installed games itself, so nothing waits for the build: it finishes in the background and
-            # the next scan picks it up.
-            if ($script:WmtLibraryCacheAsyncResult -and $script:WmtLibraryCacheAsyncResult -ne $previousLibraryBuild) {
-                $script:WmtWingetScanSteamCacheAttempted = $true
-                Write-GuiLog "[Winget] Building the Steam ownership cache in the background; this scan does not wait for it."
-            }
-        }
-        $steamOwnershipJson = if ($script:WmtSteamLibraryCache -and -not (Test-Path -LiteralPath $steamCacheFile -PathType Leaf)) {
+        $steamOwnershipJson = if ($hideCrossProviderDuplicates -and $script:WmtSteamLibraryCache -and -not (Test-Path -LiteralPath $steamCacheFile -PathType Leaf)) {
             ConvertTo-Json -InputObject @($script:WmtSteamLibraryCache) -Depth 4 -Compress
         } else { "" }
-        $preparationArguments = [object[]]::new(3)
+        # The installed-state probe belongs in this background preparation step.
+        # Running it from the click handler would compile the detector and walk
+        # PATH on the WPF dispatcher. A fresh persisted snapshot skips the probe.
+        $scanProviderDefinitions = @(Get-WmtProviderDefinitions)
+        $scanProviderPathText = Get-WmtProviderPathText
+        $scanProviderPathStamp = Get-WmtProviderPathStamp -PathText $scanProviderPathText
+        $scanProviderProbeScriptText = $script:WmtProviderProbeScript.ToString()
+        $scanProviderAliasProbeCommands = [string[]]@($script:WmtProviderAliasProbeCommands)
+        $scanProviderCacheFresh = $false
+        $scanProviderFallback = $null
+        try {
+            $scanProviderCacheSnapshot = Get-WmtProviderAvailability `
+                -ProviderDefinitions $scanProviderDefinitions `
+                -CacheOnly `
+                -MaxAgeMinutes 60
+            $scanProviderCacheFresh = [bool]($scanProviderCacheSnapshot -and $scanProviderCacheSnapshot.IsFresh)
+        }
+        catch {}
+        if (-not $scanProviderCacheFresh) {
+            # The probe still runs first. This snapshot is only a fallback when
+            # the probe cannot produce a result, so a failed probe does not turn
+            # into a scan of every enabled provider.
+            $scanProviderFallback = Select-WmtProviderAvailabilityFallback `
+                -Snapshot $scanProviderCacheSnapshot `
+                -PathStamp $scanProviderPathStamp
+        }
+        $preparationArguments = [object[]]::new(12)
         $preparationArguments[0] = $scanSettingsJson
         $preparationArguments[1] = $steamCacheFile
         $preparationArguments[2] = $steamOwnershipJson
+        $preparationArguments[3] = $hideCrossProviderDuplicates
+        $preparationArguments[4] = $scanProviderDefinitions
+        $preparationArguments[5] = $scanProviderProbeScriptText
+        $preparationArguments[6] = $scanProviderAliasProbeCommands
+        $preparationArguments[7] = $scanProviderPathText
+        $preparationArguments[8] = $scanProviderPathStamp
+        $preparationArguments[9] = $scanProviderCacheFresh
+        $preparationArguments[10] = [string]$script:WmtProviderDetectorSource
+        $preparationArguments[11] = $scanProviderFallback
         Invoke-WmtUiBackgroundCommand -Name "WingetScanPreparation" -Msg "Preparing update scan..." -ArgumentList $preparationArguments -Sb {
-            param([string]$SettingsJson, [string]$SteamCacheFile, [string]$SteamOwnershipJson)
+            param(
+                [string]$SettingsJson,
+                [string]$SteamCacheFile,
+                [string]$SteamOwnershipJson,
+                [bool]$HideCrossProviderDuplicates,
+                [object[]]$ProviderDefinitions,
+                [string]$ProviderProbeScript,
+                [string[]]$AliasProbeCommands,
+                [string]$ProviderPathText,
+                [string]$ProviderPathStamp,
+                [bool]$SkipProbe,
+                [string]$ProviderDetectorSource,
+                $ProviderFallback
+            )
             $settings = ConvertFrom-Json -InputObject $SettingsJson -ErrorAction Stop
-            $steamOwnership = @()
-            if (Test-Path -LiteralPath $SteamCacheFile -PathType Leaf) {
+            $steamSeed = New-WmtSteamOwnershipSeed `
+                -SteamCacheFile $SteamCacheFile `
+                -SteamOwnershipJson $SteamOwnershipJson `
+                -Enabled $HideCrossProviderDuplicates
+
+            $providerAvailability = $null
+            $providerAvailabilityMessage = ''
+            if (-not $SkipProbe) {
+                # Compile the detector here so the probe takes the fast compiled
+                # path even when no earlier provider action warmed the AppDomain.
+                # The type is AppDomain-wide, so later workers skip this block.
+                if (-not ('Wmt.Providers.Detector' -as [type]) -and
+                    -not [string]::IsNullOrWhiteSpace($ProviderDetectorSource)) {
+                    try {
+                        Add-Type -TypeDefinition $ProviderDetectorSource -Language CSharp -ErrorAction Stop
+                    }
+                    catch {
+                        # A concurrent runspace may have compiled it first, or
+                        # compilation is unavailable. The probe falls back to
+                        # Get-Command/Test-Path in either case.
+                    }
+                }
                 try {
-                    $cacheInfo = Get-Item -LiteralPath $SteamCacheFile -ErrorAction Stop
-                    if (((Get-Date) - $cacheInfo.LastWriteTime).TotalHours -lt 24) {
-                        $steamOwnership = @([System.IO.File]::ReadAllText($SteamCacheFile) | ConvertFrom-Json -ErrorAction Stop)
+                    $probeScript = [scriptblock]::Create([string]$ProviderProbeScript)
+                    $probeResults = @(& $probeScript `
+                            -Providers @($ProviderDefinitions) `
+                            -AliasProbeCommands @($AliasProbeCommands) `
+                            -PathText ([string]$ProviderPathText))
+                    $providers = @{}
+                    foreach ($probeResult in @($probeResults)) {
+                        if (-not $probeResult) { continue }
+                        $probeKey = ([string]$probeResult.Key).Trim().ToLowerInvariant()
+                        if ([string]::IsNullOrWhiteSpace($probeKey)) { continue }
+                        $providers[$probeKey] = [bool]$probeResult.Installed
+                    }
+                    if ($providers.Count -gt 0) {
+                        $providerAvailability = [PSCustomObject]@{
+                            Providers  = $providers
+                            CheckedUtc = [DateTime]::UtcNow
+                            PathStamp  = [string]$ProviderPathStamp
+                            FromCache  = $false
+                            IsFresh    = $true
+                        }
+                    }
+                    else {
+                        $providerAvailabilityMessage = '[Providers] Installed-state probe returned no results; this scan starts every enabled provider.'
+                    }
+                }
+                catch {
+                    $providerAvailabilityMessage = "[Providers] Installed-state probe failed; this scan starts every enabled provider: $($_.Exception.Message)"
+                }
+            }
+
+            if (-not $SkipProbe -and -not $providerAvailability -and $ProviderFallback) {
+                try {
+                    if ($ProviderFallback.Providers -and
+                        $ProviderFallback.Providers.Count -gt 0 -and
+                        [string]$ProviderFallback.PathStamp -eq [string]$ProviderPathStamp) {
+                        $fallbackCheckedText = ''
+                        try {
+                            $fallbackCheckedUtc = [DateTime]$ProviderFallback.CheckedUtc
+                            if ($fallbackCheckedUtc -ne [DateTime]::MinValue) {
+                                $fallbackCheckedText = $fallbackCheckedUtc.ToLocalTime().ToString('g')
+                            }
+                        }
+                        catch {}
+                        $fallbackWhenText = if ($fallbackCheckedText) { " from $fallbackCheckedText" } else { '' }
+                        $providerAvailability = [PSCustomObject]@{
+                            Providers       = $ProviderFallback.Providers
+                            CheckedUtc      = [DateTime]$ProviderFallback.CheckedUtc
+                            PathStamp       = [string]$ProviderFallback.PathStamp
+                            FromCache       = $true
+                            IsFresh         = $false
+                            IsStaleFallback = $true
+                        }
+                        $providerAvailabilityMessage = "[Providers] Installed-state probe was unavailable; reusing the previous provider snapshot$fallbackWhenText because PATH is unchanged."
                     }
                 }
                 catch {}
             }
-            if ($steamOwnership.Count -eq 0 -and
-                -not (Test-Path -LiteralPath $SteamCacheFile -PathType Leaf) -and
-                -not [string]::IsNullOrWhiteSpace($SteamOwnershipJson)) {
-                try { $steamOwnership = @(ConvertFrom-Json -InputObject $SteamOwnershipJson -ErrorAction Stop) } catch {}
-            }
-            if ($steamOwnership.Count -eq 0) {
-                $steamOwnership = @()
-            }
 
-            $nameOwners = @{}
-            $installedNameKeys = @{}
-            $ownerIds = @{}
-            $seededOwners = 0
-            foreach ($owned in @($steamOwnership)) {
-                if (-not $owned) { continue }
-                if ($owned.PSObject.Properties["IsInstalled"] -and -not [bool]$owned.IsInstalled) { continue }
-                $ownedName = if ($owned.PSObject.Properties["Title"]) { ([string]$owned.Title).Trim() } elseif ($owned.PSObject.Properties["Name"]) { ([string]$owned.Name).Trim() } else { "" }
-                if ([string]::IsNullOrWhiteSpace($ownedName)) { continue }
-                $ownedId = if ($owned.PSObject.Properties["Id"]) { ([string]$owned.Id).Trim() } else { "" }
-                $nameKey = ($ownedName.ToLowerInvariant() -replace '[^\p{L}\p{Nd}]', '')
-                if ([string]::IsNullOrWhiteSpace($nameKey)) { continue }
-                $nameOwners[$nameKey] = [PSCustomObject]@{ Provider="steam"; Id=$ownedId; Path=""; Name=$ownedName }
-                $installedNameKeys[$nameKey] = $ownedId
-                if (-not [string]::IsNullOrWhiteSpace($ownedId)) { $ownerIds["steam|$($ownedId.ToLowerInvariant())"] = $true }
-                $seededOwners++
-            }
             [pscustomobject]@{
                 Message = ''
                 ScanSettings = $settings
-                ProviderOwnershipIndex = @{ Name=$nameOwners; Id=$ownerIds; Path=@{} }
-                SteamInstalledNameKeys = $installedNameKeys
-                SeededSteamOwners = $seededOwners
+                ProviderOwnershipIndex = $steamSeed.ProviderOwnershipIndex
+                SteamInstalledNameKeys = $steamSeed.SteamInstalledNameKeys
+                SeededSteamOwners = $steamSeed.SeededSteamOwners
+                SteamOwnershipEnabled = [bool]$steamSeed.Enabled
+                ProviderAvailability = $providerAvailability
+                ProviderAvailabilityMessage = $providerAvailabilityMessage
             }
         } -OnComplete {
             # NOTE: this callback and -OnError below are deliberately plain scriptblocks, NOT .GetNewClosure().
@@ -53082,6 +59625,20 @@ $btnWingetScan.Add_Click({
                 return
             }
             $script:WmtWingetScanSteamCacheAttempted = $false
+            if ($prepared.ProviderAvailabilityMessage) {
+                Write-GuiLog ([string]$prepared.ProviderAvailabilityMessage)
+            }
+            if ($prepared.ProviderAvailability) {
+                # Persist the background probe so later scans (and Provider
+                # Settings) reuse it instead of probing again.
+                try {
+                    [void](Write-WmtProviderStatusCache `
+                        -Providers $prepared.ProviderAvailability.Providers `
+                        -PathStamp ([string]$prepared.ProviderAvailability.PathStamp) `
+                        -CheckedUtc ([DateTime]$prepared.ProviderAvailability.CheckedUtc))
+                }
+                catch {}
+            }
             $script:WmtWingetScanPreparedState = $prepared
             $script:WmtWingetScanPreparationPending = $false
             $btnWingetScan.IsEnabled = $true
@@ -53142,7 +59699,9 @@ $btnWingetScan.Add_Click({
     $lblWingetStatus.Visibility = "Visible"
     if ($pbWingetProgress) { $pbWingetProgress.Visibility = "Collapsed"; $pbWingetProgress.Value = 0 }
     if ($lblWingetProgress) { $lblWingetProgress.Visibility = "Collapsed"; $lblWingetProgress.Text = "" }
-    if ($lblWingetLastResult) { $lblWingetLastResult.Visibility = "Collapsed"; $lblWingetLastResult.Text = "" }
+    $preserveUpdateResult = [bool]$script:WmtPreserveUpdateResultOnNextScan
+    $script:WmtPreserveUpdateResultOnNextScan = $false
+    Clear-WmtUpdateLastResultUi -Preserve:$preserveUpdateResult
     $script:WmtWindowsUpdateRebootPendingCount = 0
 
     $lstWinget.Items.Clear()
@@ -53170,10 +59729,12 @@ $btnWingetScan.Add_Click({
 
     # --- Load Settings ---
     $settings = $scanPrepared.ScanSettings
-    $enabled = if ($settings.EnabledProviders -and $settings.EnabledProviders.Count -gt 0) { 
-        $settings.EnabledProviders 
+    $enabled = if ($settings.EnabledProviders -and $settings.EnabledProviders.Count -gt 0) {
+        @($settings.EnabledProviders | ForEach-Object {
+                Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$_)
+            } | Select-Object -Unique)
     }
-    else { 
+    else {
         @("winget", "msstore", "windowsupdate", "pip", "npm", "pnpm", "dotnet", "psmodule", "composer", "chocolatey", "scoop", "gem", "cargo", "steam", "legendary", "gogdl")
     }
     $ignoreList = if ($settings.WingetIgnore) { $settings.WingetIgnore } else { @() }
@@ -53204,6 +59765,84 @@ $btnWingetScan.Add_Click({
     }
     $enabled = $scanEnabled
 
+    # Installed-state filter. The probe ran in the scan-preparation worker, so
+    # the WPF dispatcher never compiles the detector or walks PATH. Fall back to
+    # a fresh persisted snapshot; if neither is available, start every enabled
+    # provider rather than blocking the click with a synchronous probe.
+    $script:WmtScanUnavailableProviders = @()
+    try {
+        # Build the provider definitions from the shared table. The Provider
+        # Settings dialog's local $providerDefinitions is not in scope here.
+        $scanProviderDefinitions = @(Get-WmtProviderDefinitions)
+        $providerAvailability = $null
+        try {
+            if ($scanPrepared.PSObject.Properties['ProviderAvailability']) {
+                $providerAvailability = $scanPrepared.ProviderAvailability
+            }
+        }
+        catch {}
+
+        if (-not $providerAvailability) {
+            try {
+                $cachedAvailability = Get-WmtProviderAvailability `
+                    -ProviderDefinitions $scanProviderDefinitions `
+                    -CacheOnly `
+                    -MaxAgeMinutes 60
+                if ($cachedAvailability -and $cachedAvailability.IsFresh) {
+                    $providerAvailability = $cachedAvailability
+                }
+            }
+            catch {}
+        }
+
+        if ($providerAvailability) {
+            $providerSelection = Select-WmtScannableProviderKeys `
+                -EnabledProviders $enabled `
+                -Availability $providerAvailability
+            $enabled = @($providerSelection.Runnable)
+            $script:WmtScanUnavailableProviders = @($providerSelection.Unavailable)
+
+            if ($providerAvailability.FromCache) {
+                $cacheKind = 'fresh'
+                try {
+                    if ($providerAvailability.PSObject.Properties['IsStaleFallback'] -and [bool]$providerAvailability.IsStaleFallback) {
+                        $cacheKind = 'stale fallback'
+                    }
+                }
+                catch {}
+                $cacheCheckedText = ''
+                try {
+                    $cacheCheckedUtc = [DateTime]$providerAvailability.CheckedUtc
+                    if ($cacheCheckedUtc -ne [DateTime]::MinValue) {
+                        $cacheCheckedText = $cacheCheckedUtc.ToLocalTime().ToString('g')
+                    }
+                }
+                catch {}
+                if ($cacheCheckedText) {
+                    Write-GuiLog "Provider installed-state cache used ($cacheKind, checked $cacheCheckedText)."
+                }
+                else {
+                    Write-GuiLog "Provider installed-state cache used ($cacheKind)."
+                }
+            }
+            else {
+                Write-GuiLog "Provider installed-state scan completed."
+            }
+            if ($script:WmtScanUnavailableProviders.Count -gt 0) {
+                $notDetectedNames = @($script:WmtScanUnavailableProviders | ForEach-Object {
+                        Get-WmtProviderDisplayName -ProviderKey $_
+                    })
+                Write-GuiLog "Not detected (skipped): $($notDetectedNames -join ', ')."
+            }
+        }
+        else {
+            Write-GuiLog "[Providers] Installed-state snapshot is stale or unavailable; scanning every enabled provider."
+        }
+    }
+    catch {
+        Write-GuiLog "[Providers] Installed-state scan failed; attempting every enabled provider: $($_.Exception.Message)"
+    }
+
     Write-GuiLog "Scan-enabled providers: $($enabled -join ', ')"
     Write-GuiLog "Winget include unknown: $includeUnknown"
 
@@ -53216,17 +59855,23 @@ $btnWingetScan.Add_Click({
 
     # --- Reset scan tracking ---
     $script:ActiveScans.Clear()
+    $script:WmtScanProviderFailures = @{}
+    $script:WmtScanFinalized = $false
     $script:ScanCancelled = $false
     $script:WmtDeferredWingetScan = $null
     $script:WmtDeferredWingetScanPending = $false
     $script:ScanStartTime = Get-Date
     $script:WmtSteamInstalledNameKeys = $scanPrepared.SteamInstalledNameKeys
     $script:WmtProviderOwnershipIndex = $scanPrepared.ProviderOwnershipIndex
-    if ([int]$scanPrepared.SeededSteamOwners -gt 0) {
-        Write-GuiLog "[Winget] Seeded $($scanPrepared.SeededSteamOwners) installed Steam ownership record(s) for cross-provider duplicate filtering."
-    }
-    else {
-        Write-GuiLog "[Winget] No installed Steam ownership records were discovered; cross-provider unknown-version suppression cannot match Steam games."
+    # Steam ownership seeding only runs for cross-provider duplicate hiding.
+    # Keep the scan log silent when that option is disabled.
+    if ([bool]$scanPrepared.SteamOwnershipEnabled) {
+        if ([int]$scanPrepared.SeededSteamOwners -gt 0) {
+            Write-GuiLog "[Winget] Seeded $($scanPrepared.SeededSteamOwners) installed Steam ownership record(s) for cross-provider duplicate filtering."
+        }
+        else {
+            Write-GuiLog "[Winget] No installed Steam ownership records were discovered; cross-provider unknown-version suppression cannot match Steam games."
+        }
     }
 
     # --- Global Timeout Timer (120 seconds) ---
@@ -53237,39 +59882,25 @@ $btnWingetScan.Add_Click({
     $script:GlobalScanTimer = New-Object System.Windows.Threading.DispatcherTimer
     $script:GlobalScanTimer.Interval = [TimeSpan]::FromSeconds(120)
     $script:GlobalScanTimer.Add_Tick({
-            if ($script:ActiveScans.Count -gt 0 -and -not $script:ScanCancelled) {
+            if (-not $script:WmtScanFinalized -and -not $script:ScanCancelled) {
                 $script:ScanCancelled = $true
-                Write-GuiLog "Global scan timeout reached (120s). Cancelling remaining provider scans."
-                # Stop all still-running workers without dropping their async handles.
-                foreach ($task in @($script:ActiveScans)) {
-                    try {
-                        Stop-WmtPowerShellInvocationAsync -PowerShell $task.PowerShell -Invocation $task.AsyncResult -Name "Provider scan timeout"
-                    }
-                    catch {
-                        try { Start-WmtPowerShellCleanupDetached -PowerShell $task.PowerShell -Invocation $task.AsyncResult -Name "Provider scan timeout" } catch {}
-                    }
-                }
-                $script:ActiveScans.Clear()
-                $script:WmtDeferredWingetScan = $null
-                $script:WmtDeferredWingetScanPending = $false
-                # Stop result collection timer
-                if ($script:ScanTimer.IsEnabled) { $script:ScanTimer.Stop() }
-                $lblWingetStatus.Text = "Scan timeout - some providers did not respond."
-                $lblWingetStatus.Visibility = "Visible"
-                $btnWingetScan.IsEnabled = $true
-                $txtWingetSearch.IsEnabled = $true
-                $txtWingetSearch.ToolTip = ""
-                if ($btnWingetUpdateAll) { $btnWingetUpdateAll.IsEnabled = $true }
-                $btnWingetUpdateSel.IsEnabled = $true
-                Show-WmtMessageBox -Message ("Scan timed out after 120 seconds.`n`nOne of the enabled package providers did not respond.`nTry disabling slow providers and scan again.") -Title ("Scan Timeout") -Button ("OK") -Image ("Warning") | Out-Null
+                Write-GuiLog "Global scan timeout reached (120s). Timing out only providers that are still running."
+
+                # Collect workers that completed at the deadline before stopping
+                # the remaining workers. Their successful rows stay actionable.
+                Complete-WmtTimedOutProviderScanWorkers -TimeoutSeconds 120
+
+                # Use the normal aggregate finalizer. It restores the UI and may
+                # auto-install eligible rows from providers that completed.
+                Complete-WmtUpdateScan
             }
             $script:GlobalScanTimer.Stop()
         })
     $script:GlobalScanTimer.Start()
 
     # --- Provider Workers ---
-    # Provider startup is atomic: if any worker cannot be created/started, cancel
-    # and finalize every worker already started for this scan and restore the UI.
+    # Each provider has its own startup boundary. A coordinator error must not
+    # roll back providers that are already running.
     try {
 
     # A. WINGET - kept in a scriptblock so it can start immediately or, on the first scan after launch,
@@ -53279,8 +59910,9 @@ $btnWingetScan.Add_Click({
     foreach ($wingetSource in @("winget")) {
         if ($wingetSource -notin $enabled) { continue }
 
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "winget" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($SourceName, $IgnoreList, $IncludeUnknown)
                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
@@ -53362,6 +59994,7 @@ $btnWingetScan.Add_Click({
 
                     if (-not $p.WaitForExit($timeoutMs)) {
                         Write-Output "LOG:$SourceName scan timed out after $((ConvertTo-Int ($timeoutMs / 1000) 0)) seconds."
+                        Write-Output (New-WmtProviderScanStatus -Provider "winget" -Success $false -Message "$SourceName scan timed out.")
                         try { $p.Kill() } catch { }
                         try { [void]$p.WaitForExit(2000) } catch { }
                         return
@@ -53393,6 +60026,7 @@ $btnWingetScan.Add_Click({
                         $outTask = $p.StandardOutput.ReadToEndAsync()
                         if (-not $p.WaitForExit($timeoutMs)) {
                             Write-Output "LOG:$SourceName retry scan timed out after $((ConvertTo-Int ($timeoutMs / 1000) 0)) seconds."
+                            Write-Output (New-WmtProviderScanStatus -Provider "winget" -Success $false -Message "$SourceName retry scan timed out.")
                             try { $p.Kill() } catch { }
                             try { [void]$p.WaitForExit(2000) } catch { }
                             return
@@ -53402,6 +60036,7 @@ $btnWingetScan.Add_Click({
 
                     if ($p.ExitCode -ne 0) {
                         Write-Output "LOG:$SourceName scan exited with code $($p.ExitCode)."
+                        Write-Output (New-WmtProviderScanStatus -Provider "winget" -Success $false -Message "$SourceName scan exited with code $($p.ExitCode).")
                     }
 
                     if (-not [string]::IsNullOrWhiteSpace($out)) {
@@ -53432,17 +60067,30 @@ $btnWingetScan.Add_Click({
                 }
                 catch {
                     Write-Output "LOG:$SourceName check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "winget" -Success $false -Message $_.Exception.Message)
                 }
             }).AddArgument($wingetSource).AddArgument($ignoreList).AddArgument([bool]$includeUnknown)
-
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
     }
     if (-not $deferWingetScan) { & $startWingetScan $enabled $ignoreList $includeUnknown }
 
+    # Register the deferred winget scan and start its source refresh before the
+    # other provider workers. The refresh uses one shared worker slot, but it
+    # lets winget join as soon as the refresh finishes instead of waiting behind
+    # every provider that was queued ahead of it.
+    if ($deferWingetScan) {
+        $script:WmtDeferredWingetScanPending = $true
+        $script:WmtDeferredWingetScan = @{ ScriptBlock = $startWingetScan; Enabled = $enabled; IgnoreList = $ignoreList; IncludeUnknown = $includeUnknown }
+        if ($script:WingetScanSourcePreflightInProgress) { Write-GuiLog "Winget scan will start when the source refresh finishes." }
+        else { Start-WingetScanSourcePreflight -Sources $wingetSourcesToPrep }
+    }
+
     if ("msstore" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "msstore" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
@@ -53495,7 +60143,7 @@ $btnWingetScan.Add_Click({
                     $items = New-Object System.Collections.Generic.List[object]
                     if ([string]::IsNullOrWhiteSpace($OutputText)) { return $items.ToArray() }
 
-                    $cleanText = [regex]::Replace($OutputText, "`e\[[0-?]*[ -/]*[@-~]", "")
+                    $cleanText = [regex]::Replace($OutputText, "\x1B\[[0-?]*[ -/]*[@-~]", "")
                     $headers = $null
                     $vertical = [string][char]0x2502
                     $lines = $cleanText -split "`r?`n"
@@ -53568,6 +60216,7 @@ $btnWingetScan.Add_Click({
                 try {
                     if (-not (Get-Command "store" -ErrorAction SilentlyContinue)) {
                         Write-Output "LOG:Store CLI was not found. Update Microsoft Store, then scan again."
+                        Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI was not found.")
                         return
                     }
 
@@ -53593,6 +60242,7 @@ $btnWingetScan.Add_Click({
 
                     if (-not $p.WaitForExit(60000)) {
                         Write-Output "LOG:Store CLI scan timed out after 60 seconds."
+                        Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI scan timed out.")
                         try { $p.Kill() } catch {}
                         try { [void]$p.WaitForExit(2000) } catch {}
                         return
@@ -53604,6 +60254,7 @@ $btnWingetScan.Add_Click({
 
                     if ($p.ExitCode -ne 0) {
                         Write-Output "LOG:Store CLI scan exited with code $($p.ExitCode)."
+                        Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message "Store CLI scan exited with code $($p.ExitCode).")
                         if (-not [string]::IsNullOrWhiteSpace($err)) {
                             foreach ($errLine in ($err -split "`r?`n")) {
                                 if (-not [string]::IsNullOrWhiteSpace($errLine)) { Write-Output "LOG:Store CLI: $errLine" }
@@ -53619,10 +60270,11 @@ $btnWingetScan.Add_Click({
                 }
                 catch {
                     Write-Output "LOG:Store CLI check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "msstore" -Success $false -Message $_.Exception.Message)
                 }
             }).AddArgument($ignoreList)
-
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # Resolve WU category toggles in main scope (can't call functions inside runspace).
@@ -53630,8 +60282,9 @@ $btnWingetScan.Add_Click({
 
     # WINDOWS UPDATE WORKER - includes optional updates.
     if ("windowsupdate" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "windowsupdate" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList, $CompletedUpdateIds, $WuCategoryToggles)
                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
@@ -53822,16 +60475,18 @@ $btnWingetScan.Add_Click({
                 }
                 catch {
                     Write-Output "LOG:Windows Update scan failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "windowsupdate" -Success $false -Message $_.Exception.Message)
                 }
             }).AddArgument($ignoreList).AddArgument($completedWindowsUpdateIds).AddArgument($wuCategoryTogglesForScan)
-
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # B. PIP WORKER
     if ("pip" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "pip" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 Write-Output "LOG:Scanning Pip..."
                 try {
@@ -53850,6 +60505,7 @@ $btnWingetScan.Add_Click({
                     $errTask = $pipProcess.StandardError.ReadToEndAsync()
                     if (-not $pipProcess.WaitForExit(60000)) {
                         Write-Output "LOG:Pip scan timed out after 60 seconds. Stopping its process tree."
+                        Write-Output (New-WmtProviderScanStatus -Provider "pip" -Success $false -Message "Pip scan timed out.")
                         try {
                             $killInfo = New-Object System.Diagnostics.ProcessStartInfo
                             $killInfo.FileName = "taskkill.exe"
@@ -53874,6 +60530,7 @@ $btnWingetScan.Add_Click({
                     if ($pipProcess.ExitCode -ne 0) {
                         $detail = if ([string]::IsNullOrWhiteSpace($pipError)) { "exit code $($pipProcess.ExitCode)" } else { $pipError.Trim() }
                         Write-Output "LOG:Pip scan failed: $detail"
+                        Write-Output (New-WmtProviderScanStatus -Provider "pip" -Success $false -Message $detail)
                         return
                     }
                     if ($json.Trim().StartsWith("[")) { 
@@ -53883,72 +60540,136 @@ $btnWingetScan.Add_Click({
                             [PSCustomObject]@{Source = "pip"; Name = $pkg.name; Id = $pkg.name; Version = $pkg.version; Available = $pkg.latest_version }
                         }
                     }
+                    else {
+                        Write-Output "LOG:Pip scan returned invalid JSON."
+                        Write-Output (New-WmtProviderScanStatus -Provider "pip" -Success $false -Message "Pip scan returned invalid JSON.")
+                    }
                 }
-                catch { Write-Output "LOG:Pip check failed: $($_.Exception.Message)" }
+                catch {
+                    Write-Output "LOG:Pip check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "pip" -Success $false -Message $_.Exception.Message)
+                }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # C. NPM WORKER
     if ("npm" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "npm" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 Write-Output "LOG:Scanning Npm..."
+                $localEntry = $null
+                $globalEntry = $null
                 try {
-                    # Local packages
-                    $pInfo = New-Object System.Diagnostics.ProcessStartInfo("cmd", "/c npm outdated --json 2>nul")
-                    $pInfo.RedirectStandardOutput = $true; $pInfo.UseShellExecute = $false; $pInfo.CreateNoWindow = $true
-                    $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
-                    $p = [System.Diagnostics.Process]::Start($pInfo)
-                    $outTask = $p.StandardOutput.ReadToEndAsync()
-                    if ($p.WaitForExit(30000)) { 
-                        $json = $outTask.GetAwaiter().GetResult().Trim()
-                        if ($json -and $json.StartsWith("{")) { 
-                            $pkgs = $json | ConvertFrom-Json
-                            foreach ($k in $pkgs.PSObject.Properties.Name) {
-                                if ($IgnoreList -contains $k) { continue }
-                                $o = $pkgs.$k
-                                [PSCustomObject]@{Source = "npm"; Name = $k; Id = $k; Version = $o.current; Available = $o.latest }
-                            }
-                        }
+                    # Local and global checks are independent read-only queries.
+                    # Start both before waiting so the global query cannot add its
+                    # timeout to the local query's budget.
+                    $localEntry = Start-WmtProviderCommand -Name "npm" -Arguments "outdated --json" -CaptureError
+                    $globalEntry = Start-WmtProviderCommand -Name "npm" -Arguments "outdated -g --json" -CaptureError
+
+                    $localResult = Complete-WmtProviderProcess -Entry $localEntry -TimeoutMs 30000 -KillTree
+                    if ($localResult.TimedOut) {
+                        Write-Output "LOG:Npm local scan timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message "Npm local scan timed out.")
                     }
                     else {
-                        try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }
-                        Write-Output "LOG:Npm local scan timed out."
+                        $json = ([string]$localResult.Out).Trim()
+                        # npm exits with code 1 when outdated packages are found.
+                        # Parse valid JSON first and treat that documented exit
+                        # code as a successful provider scan.
+                        if ($json -and $json.StartsWith("{")) {
+                            $pkgs = $json | ConvertFrom-Json
+                            if ($localResult.ExitCode -ne 0 -and $pkgs.PSObject.Properties["error"] -and
+                                $pkgs.error.PSObject.Properties["code"] -and $pkgs.error.PSObject.Properties["summary"]) {
+                                $detail = Get-WmtProviderProcessFailureDetail -Result $localResult
+                                Write-Output "LOG:Npm local scan failed: $detail"
+                                Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message "Npm local scan failed: $detail")
+                            }
+                            else {
+                                foreach ($k in $pkgs.PSObject.Properties.Name) {
+                                    if ($IgnoreList -contains $k) { continue }
+                                    $o = $pkgs.$k
+                                    [PSCustomObject]@{Source = "npm"; Name = $k; Id = $k; Version = $o.current; Available = $o.latest }
+                                }
+                                if ($localResult.ExitCode -notin @(0, 1)) {
+                                    Write-Output "LOG:Npm local scan exited with code $($localResult.ExitCode)."
+                                    Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message "Npm local scan exited with code $($localResult.ExitCode).")
+                                }
+                            }
+                        }
+                        else {
+                            $detail = Get-WmtProviderProcessFailureDetail -Result $localResult
+                            Write-Output "LOG:Npm local scan failed: $detail"
+                            Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message "Npm local scan failed: $detail")
+                        }
                     }
 
-                    # Global packages
-                    $pInfoG = New-Object System.Diagnostics.ProcessStartInfo("cmd", "/c npm outdated -g --json 2>nul")
-                    $pInfoG.RedirectStandardOutput = $true; $pInfoG.UseShellExecute = $false; $pInfoG.CreateNoWindow = $true
-                    $pInfoG.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
-                    $pg = [System.Diagnostics.Process]::Start($pInfoG)
-                    $outTaskG = $pg.StandardOutput.ReadToEndAsync()
-                    if ($pg.WaitForExit(30000)) { 
-                        $jsonG = $outTaskG.GetAwaiter().GetResult().Trim()
-                        if ($jsonG -and $jsonG.StartsWith("{")) { 
-                            $pkgsG = $jsonG | ConvertFrom-Json
-                            foreach ($k in $pkgsG.PSObject.Properties.Name) {
-                                if ($IgnoreList -contains $k) { continue }
-                                $o = $pkgsG.$k
-                                [PSCustomObject]@{Source = "npm (global)"; Name = $k; Id = $k; Version = $o.current; Available = $o.latest }
-                            }
-                        }
+                    $globalResult = Complete-WmtProviderProcess -Entry $globalEntry -TimeoutMs 30000 -KillTree
+                    if ($globalResult.TimedOut) {
+                        Write-Output "LOG:Npm global scan timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message "Npm global scan timed out.")
                     }
                     else {
-                        try { & "$env:SystemRoot\System32\taskkill.exe" /PID $pg.Id /T /F 2>$null | Out-Null } catch { try { $pg.Kill() } catch {} }
-                        Write-Output "LOG:Npm global scan timed out."
+                        $jsonG = ([string]$globalResult.Out).Trim()
+                        if ($jsonG -and $jsonG.StartsWith("{")) {
+                            $pkgsG = $jsonG | ConvertFrom-Json
+                            if ($globalResult.ExitCode -ne 0 -and $pkgsG.PSObject.Properties["error"] -and
+                                $pkgsG.error.PSObject.Properties["code"] -and $pkgsG.error.PSObject.Properties["summary"]) {
+                                $detail = Get-WmtProviderProcessFailureDetail -Result $globalResult
+                                Write-Output "LOG:Npm global scan failed: $detail"
+                                Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message "Npm global scan failed: $detail")
+                            }
+                            else {
+                                foreach ($k in $pkgsG.PSObject.Properties.Name) {
+                                    if ($IgnoreList -contains $k) { continue }
+                                    $o = $pkgsG.$k
+                                    [PSCustomObject]@{Source = "npm (global)"; Name = $k; Id = $k; Version = $o.current; Available = $o.latest }
+                                }
+                                if ($globalResult.ExitCode -notin @(0, 1)) {
+                                    Write-Output "LOG:Npm global scan exited with code $($globalResult.ExitCode)."
+                                    Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message "Npm global scan exited with code $($globalResult.ExitCode).")
+                                }
+                            }
+                        }
+                        else {
+                            $detail = Get-WmtProviderProcessFailureDetail -Result $globalResult
+                            Write-Output "LOG:Npm global scan failed: $detail"
+                            Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message "Npm global scan failed: $detail")
+                        }
                     }
                 }
-                catch { Write-Output "LOG:Npm check failed." }
+                catch {
+                    Write-Output "LOG:Npm check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "npm" -Success $false -Message $_.Exception.Message)
+                }
+                finally {
+                    # Disposing a Process does not stop it. If a failure skipped
+                    # one of the Complete calls, kill the still-running query
+                    # before releasing its handle.
+                    foreach ($pendingEntry in @($localEntry, $globalEntry)) {
+                        if (-not $pendingEntry -or -not $pendingEntry.Process) { continue }
+                        try {
+                            if (-not $pendingEntry.Process.HasExited) {
+                                [void](Complete-WmtProviderProcess -Entry $pendingEntry -TimeoutMs 0 -KillTree)
+                            }
+                        }
+                        catch {}
+                        try { $pendingEntry.Process.Dispose() } catch {}
+                    }
+                }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # D. CHOCOLATEY WORKER (unchanged)
     if ("chocolatey" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "chocolatey" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 Write-Output "LOG:Scanning Chocolatey..."
                 try {
@@ -53957,8 +60678,18 @@ $btnWingetScan.Add_Click({
                     $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
                     $p = [System.Diagnostics.Process]::Start($pInfo)
                     $outTask = $p.StandardOutput.ReadToEndAsync()
-                    if (-not $p.WaitForExit(60000)) { try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }; Write-Output "LOG:Chocolatey scan timed out."; return }
+                    if (-not $p.WaitForExit(60000)) {
+                        try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }
+                        Write-Output "LOG:Chocolatey scan timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "chocolatey" -Success $false -Message "Chocolatey scan timed out.")
+                        return
+                    }
                     $out = $outTask.GetAwaiter().GetResult()
+                    if ($p.ExitCode -ne 0) {
+                        Write-Output "LOG:Chocolatey scan exited with code $($p.ExitCode)."
+                        Write-Output (New-WmtProviderScanStatus -Provider "chocolatey" -Success $false -Message "Chocolatey scan exited with code $($p.ExitCode).")
+                        return
+                    }
                     $lines = $out -split "`r`n"
                     foreach ($l in $lines) { 
                         if (!$l) { continue }
@@ -53970,45 +60701,75 @@ $btnWingetScan.Add_Click({
                         }
                     }
                 }
-                catch { Write-Output "LOG:Choco check failed." }
+                catch {
+                    Write-Output "LOG:Choco check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "chocolatey" -Success $false -Message $_.Exception.Message)
+                }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
-    # E. SCOOP WORKER (unchanged)
+    # E. SCOOP WORKER
     if ("scoop" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
-                param($IgnoreList)
+        [void](Start-WmtProviderScanWorker -ProviderName "scoop" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
+                param($IgnoreList, [int]$TimeoutMs = 30000)
                 Write-Output "LOG:Scanning Scoop..."
+                $p = $null
                 try {
+                    if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
+                        Write-Output "LOG:Scoop was not found; this enabled provider scan failed independently."
+                        Write-Output (New-WmtProviderScanStatus -Provider "scoop" -Success $false -Message "Scoop was not found.")
+                        return
+                    }
                     $pInfo = New-Object System.Diagnostics.ProcessStartInfo("cmd", "/c scoop status")
-                    $pInfo.RedirectStandardOutput = $true; $pInfo.UseShellExecute = $false; $pInfo.CreateNoWindow = $true
+                    $pInfo.RedirectStandardOutput = $true
+                    $pInfo.RedirectStandardError = $true
+                    $pInfo.UseShellExecute = $false
+                    $pInfo.CreateNoWindow = $true
                     $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+                    $pInfo.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
                     $p = [System.Diagnostics.Process]::Start($pInfo)
                     $outTask = $p.StandardOutput.ReadToEndAsync()
-                    if (-not $p.WaitForExit(30000)) { try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }; Write-Output "LOG:Scoop scan timed out."; return }
-                    $out = $outTask.GetAwaiter().GetResult()
-                    $lines = $out -split "`r`n"
-                    foreach ($line in $lines) {
-                        $line = $line.Trim()
-                        if ([string]::IsNullOrWhiteSpace($line) -or $line -match "^Name\s+Version" -or $line -match "^----" -or $line -match "Scoop is up to date") { continue }
-                        if ($line -match '^(\S+)\s+(\S+)\s+(\S+)') {
-                            $n = $matches[1]; $v = $matches[2]; $l = $matches[3]
-                            if ($IgnoreList -contains $n) { continue }
-                            [PSCustomObject]@{Source = "scoop"; Name = $n; Id = $n; Version = $v; Available = $l }
-                        }
+                    $errTask = $p.StandardError.ReadToEndAsync()
+                    if (-not $p.WaitForExit($TimeoutMs)) {
+                        try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }
+                        Write-Output "LOG:Scoop scan timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "scoop" -Success $false -Message "Scoop scan timed out.")
+                        return
                     }
+                    $out = $outTask.GetAwaiter().GetResult()
+                    $err = ""
+                    try { $err = $errTask.GetAwaiter().GetResult() } catch {}
+                    $exitCode = 0
+                    try { $exitCode = [int]$p.ExitCode } catch {}
+                    if ($exitCode -ne 0) {
+                        $detail = if ([string]::IsNullOrWhiteSpace($err)) { "exit code $exitCode" } else { $err.Trim() }
+                        Write-Output "LOG:Scoop check failed: $detail"
+                        Write-Output (New-WmtProviderScanStatus -Provider "scoop" -Success $false -Message $detail)
+                        return
+                    }
+                    ConvertFrom-WmtScoopStatus -Output $out -IgnoreList $IgnoreList
                 }
-                catch { Write-Output "LOG:Scoop check failed." }
+                catch {
+                    $detail = $_.Exception.Message
+                    if ([string]::IsNullOrWhiteSpace($detail)) { $detail = "Scoop scan failed." }
+                    Write-Output "LOG:Scoop check failed: $detail"
+                    Write-Output (New-WmtProviderScanStatus -Provider "scoop" -Success $false -Message $detail)
+                }
+                finally { if ($p) { try { $p.Dispose() } catch {} } }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # F. RUBY GEMS WORKER (unchanged)
     if ("gem" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "gem" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 Write-Output "LOG:Scanning Ruby Gems..."
                 $p = $null
@@ -54018,8 +60779,18 @@ $btnWingetScan.Add_Click({
                     $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
                     $p = [System.Diagnostics.Process]::Start($pInfo)
                     $outTask = $p.StandardOutput.ReadToEndAsync()
-                    if (-not $p.WaitForExit(30000)) { try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }; Write-Output "LOG:Gem scan timed out."; return }
+                    if (-not $p.WaitForExit(30000)) {
+                        try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }
+                        Write-Output "LOG:Gem scan timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "gem" -Success $false -Message "Gem scan timed out.")
+                        return
+                    }
                     $out = $outTask.GetAwaiter().GetResult()
+                    if ($p.ExitCode -ne 0) {
+                        Write-Output "LOG:Gem scan exited with code $($p.ExitCode)."
+                        Write-Output (New-WmtProviderScanStatus -Provider "gem" -Success $false -Message "Gem scan exited with code $($p.ExitCode).")
+                        return
+                    }
                     $lines = $out -split "`r`n"
                     foreach ($line in $lines) {
                         if ($line -match '^(\S+)\s+\(([\d\.]+)\s+<\s+([\d\.]+)\)') {
@@ -54029,16 +60800,21 @@ $btnWingetScan.Add_Click({
                         }
                     }
                 }
-                catch { Write-Output "LOG:Gem check failed." }
+                catch {
+                    Write-Output "LOG:Gem check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "gem" -Success $false -Message $_.Exception.Message)
+                }
                 finally { if ($p) { try { $p.Dispose() } catch {} } }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # G. CARGO WORKER (unchanged)
     if ("cargo" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "cargo" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 Write-Output "LOG:Scanning Cargo..."
                 $p = $null
@@ -54048,27 +60824,43 @@ $btnWingetScan.Add_Click({
                     $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
                     $p = [System.Diagnostics.Process]::Start($pInfo)
                     $outTask = $p.StandardOutput.ReadToEndAsync()
-                    if (-not $p.WaitForExit(30000)) { try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }; Write-Output "LOG:Cargo scan timed out."; return }
+                    if (-not $p.WaitForExit(30000)) {
+                        try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }
+                        Write-Output "LOG:Cargo scan timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "cargo" -Success $false -Message "Cargo scan timed out.")
+                        return
+                    }
                     $out = $outTask.GetAwaiter().GetResult()
+                    if ($p.ExitCode -ne 0) {
+                        Write-Output "LOG:Cargo scan exited with code $($p.ExitCode)."
+                        Write-Output (New-WmtProviderScanStatus -Provider "cargo" -Success $false -Message "Cargo scan exited with code $($p.ExitCode).")
+                        return
+                    }
                     $lines = $out -split "`r`n"
                     foreach ($line in $lines) {
                         if ($line -match '^([a-zA-Z0-9_\-]+)\s+v([\d\.]+):') {
                             $n = $matches[1]; $v = $matches[2]
                             if ($IgnoreList -contains $n) { continue }
+
                             [PSCustomObject]@{Source = "cargo"; Name = $n; Id = $n; Version = $v; Available = "?" }
                         }
                     }
                 }
-                catch { Write-Output "LOG:Cargo check failed." }
+                catch {
+                    Write-Output "LOG:Cargo check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "cargo" -Success $false -Message $_.Exception.Message)
+                }
                 finally { if ($p) { try { $p.Dispose() } catch {} } }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # H. .NET GLOBAL TOOLS WORKER
     if ("dotnet" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "dotnet" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
                 Write-Output "LOG:Scanning .NET global tools..."
@@ -54112,11 +60904,21 @@ $btnWingetScan.Add_Click({
                 try {
                     if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
                         Write-Output "LOG:.NET SDK was not found."
+                        Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message ".NET SDK was not found.")
                         return
                     }
 
                     $listResult = Invoke-DotnetToolCommand -Arguments "tool list --global" -TimeoutMs 20000
-                    if ($listResult.TimedOut) { Write-Output "LOG:.NET tool list timed out."; return }
+                    if ($listResult.TimedOut) {
+                        Write-Output "LOG:.NET tool list timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message ".NET tool list timed out.")
+                        return
+                    }
+                    if ([int]$listResult.ExitCode -ne 0) {
+                        Write-Output "LOG:.NET tool list exited with code $($listResult.ExitCode)."
+                        Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message ".NET tool list exited with code $($listResult.ExitCode).")
+                        return
+                    }
                     $installed = @()
                     foreach ($line in ($listResult.Out -split "`r?`n")) {
                         $trimmed = ([string]$line).Trim()
@@ -54136,13 +60938,99 @@ $btnWingetScan.Add_Click({
                         return
                     }
 
+                    # Search every tool's latest version concurrently. A serial
+                    # per-tool 12s timeout can exceed the scan deadline on a
+                    # machine with many global tools; keep at most four searches
+                    # in flight and emit rows in installed-tool order.
+                    $searchLimit = 4
+                    $searchTimeoutMs = 12000
+                    $searchQueue = New-Object System.Collections.Queue
+                    foreach ($tool in $installed) { $searchQueue.Enqueue($tool) }
+                    $runningSearches = New-Object System.Collections.ArrayList
+                    $searchResults = @{}
+                    $searchErrors = @{}
+                    try {
+                        while ($searchQueue.Count -gt 0 -or $runningSearches.Count -gt 0) {
+                            while ($runningSearches.Count -lt $searchLimit -and $searchQueue.Count -gt 0) {
+                                $queuedTool = $searchQueue.Dequeue()
+                                $queuedToolId = [string]$queuedTool.Id
+                                try {
+                                    $entry = Start-WmtProviderProcess -FileName "dotnet" -Arguments "tool search `"$queuedToolId`" --take 5"
+                                    [void]$runningSearches.Add([pscustomobject]@{ Tool = $queuedTool; Entry = $entry })
+                                }
+                                catch {
+                                    # One tool that cannot start must not discard the results
+                                    # of searches that already completed.
+                                    $searchErrors[$queuedToolId] = $_.Exception.Message
+                                    Write-Output "LOG:.NET search could not start for $queuedToolId`: $($_.Exception.Message)"
+                                    Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message ".NET search could not start for $queuedToolId.")
+                                }
+                            }
+
+                            $completedSearch = $false
+                            for ($searchIndex = $runningSearches.Count - 1; $searchIndex -ge 0; $searchIndex--) {
+                                $searchItem = $runningSearches[$searchIndex]
+                                $searchEntry = $searchItem.Entry
+                                $searchItemId = [string]$searchItem.Tool.Id
+                                $searchElapsedMs = [int]$searchEntry.StartedAt.ElapsedMilliseconds
+                                $searchDone = $false
+                                try { $searchDone = [bool]$searchEntry.Process.HasExited } catch { $searchDone = $true }
+                                if (-not $searchDone -and $searchElapsedMs -lt $searchTimeoutMs) { continue }
+
+                                try {
+                                    $searchResults[$searchItemId] = Complete-WmtProviderProcess -Entry $searchEntry -TimeoutMs $searchTimeoutMs -KillTree
+                                }
+                                catch {
+                                    $searchErrors[$searchItemId] = $_.Exception.Message
+                                    Write-Output "LOG:.NET search failed for $searchItemId`: $($_.Exception.Message)"
+                                    Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message ".NET search failed for $searchItemId.")
+                                }
+                                finally {
+                                    try {
+                                        if (-not $searchEntry.Process.HasExited) {
+                                            [void](Complete-WmtProviderProcess -Entry $searchEntry -TimeoutMs 0 -KillTree)
+                                        }
+                                    }
+                                    catch {}
+                                    try { $searchEntry.Process.Dispose() } catch {}
+                                    $runningSearches.RemoveAt($searchIndex)
+                                    $completedSearch = $true
+                                }
+                            }
+
+                            if (-not $completedSearch) { Start-Sleep -Milliseconds 100 }
+                        }
+                    }
+                    finally {
+                        foreach ($searchItem in @($runningSearches)) {
+                            try { [void](Complete-WmtProviderProcess -Entry $searchItem.Entry -TimeoutMs 0 -KillTree) } catch {}
+                            try { $searchItem.Entry.Process.Dispose() } catch {}
+                        }
+                    }
+
                     foreach ($tool in $installed) {
                         $pkgId = [string]$tool.Id
                         $currentVersion = [string]$tool.Version
-                        $searchResult = Invoke-DotnetToolCommand -Arguments "tool search `"$pkgId`" --take 5" -TimeoutMs 12000
-                        if ($searchResult.TimedOut) { Write-Output "LOG:.NET search timed out for $pkgId."; continue }
+                        $searchResult = $searchResults[$pkgId]
+                        if (-not $searchResult) {
+                            if (-not $searchErrors.ContainsKey($pkgId)) {
+                                Write-Output "LOG:.NET search produced no result for $pkgId."
+                                Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message ".NET search produced no result for $pkgId.")
+                            }
+                            continue
+                        }
+                        if ($searchResult.TimedOut) {
+                            Write-Output "LOG:.NET search timed out for $pkgId."
+                            Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message ".NET search timed out for $pkgId.")
+                            continue
+                        }
+                        if ([int]$searchResult.ExitCode -ne 0) {
+                            Write-Output "LOG:.NET search exited with code $($searchResult.ExitCode) for $pkgId."
+                            Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message ".NET search exited with code $($searchResult.ExitCode) for $pkgId.")
+                            continue
+                        }
                         $latestVersion = ""
-                        foreach ($line in ($searchResult.Out -split "`r?`n")) {
+                        foreach ($line in ([string]$searchResult.Out -split "`r?`n")) {
                             $trimmed = ([string]$line).Trim()
                             if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
                             if ($trimmed -match "(?i)^Package\s+ID\s+Version") { continue }
@@ -54158,15 +61046,20 @@ $btnWingetScan.Add_Click({
                         }
                     }
                 }
-                catch { Write-Output "LOG:.NET tools check failed: $($_.Exception.Message)" }
+                catch {
+                    Write-Output "LOG:.NET tools check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "dotnet" -Success $false -Message $_.Exception.Message)
+                }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # I. POWERSHELL MODULES WORKER
     if ("psmodule" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "psmodule" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
                 Write-Output "LOG:Scanning PowerShell modules..."
@@ -54180,6 +61073,7 @@ $btnWingetScan.Add_Click({
                 try {
                     if (-not (Get-Command Get-InstalledModule -ErrorAction SilentlyContinue) -or -not (Get-Command Find-Module -ErrorAction SilentlyContinue)) {
                         Write-Output "LOG:PowerShellGet cmdlets were not found."
+                        Write-Output (New-WmtProviderScanStatus -Provider "psmodule" -Success $false -Message "PowerShellGet cmdlets were not found.")
                         return
                     }
 
@@ -54242,6 +61136,7 @@ $btnWingetScan.Add_Click({
                         }
                         catch {
                             Write-Output "LOG:PSGallery lookup failed: $($_.Exception.Message)"
+                            Write-Output (New-WmtProviderScanStatus -Provider "psmodule" -Success $false -Message $_.Exception.Message)
                         }
                     }
                     $lookupTimer.Stop()
@@ -54260,21 +61155,27 @@ $btnWingetScan.Add_Click({
                         }
                     }
                 }
-                catch { Write-Output "LOG:PowerShell module check failed: $($_.Exception.Message)" }
+                catch {
+                    Write-Output "LOG:PowerShell module check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "psmodule" -Success $false -Message $_.Exception.Message)
+                }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # J. COMPOSER WORKER
     if ("composer" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "composer" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
                 Write-Output "LOG:Scanning Composer global packages..."
                 try {
                     if (-not (Get-Command composer -ErrorAction SilentlyContinue)) {
                         Write-Output "LOG:Composer was not found."
+                        Write-Output (New-WmtProviderScanStatus -Provider "composer" -Success $false -Message "Composer was not found.")
                         return
                     }
                     $pInfo = New-Object System.Diagnostics.ProcessStartInfo("cmd", "/c composer global outdated --format=json --no-interaction 2>nul")
@@ -54284,10 +61185,21 @@ $btnWingetScan.Add_Click({
                     $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
                     $p = [System.Diagnostics.Process]::Start($pInfo)
                     $outTask = $p.StandardOutput.ReadToEndAsync()
-                    if (-not $p.WaitForExit(45000)) { try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }; Write-Output "LOG:Composer scan timed out."; return }
+                    if (-not $p.WaitForExit(45000)) {
+                        try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }
+                        Write-Output "LOG:Composer scan timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "composer" -Success $false -Message "Composer scan timed out.")
+                        return
+                    }
                     $json = $outTask.GetAwaiter().GetResult().Trim()
+                    if ($p.ExitCode -ne 0) {
+                        Write-Output "LOG:Composer scan exited with code $($p.ExitCode)."
+                        Write-Output (New-WmtProviderScanStatus -Provider "composer" -Success $false -Message "Composer scan exited with code $($p.ExitCode).")
+                        return
+                    }
                     if ([string]::IsNullOrWhiteSpace($json) -or -not $json.StartsWith("{")) {
-                        Write-Output "LOG:Composer reported no outdated global packages."
+                        Write-Output "LOG:Composer scan returned invalid JSON."
+                        Write-Output (New-WmtProviderScanStatus -Provider "composer" -Success $false -Message "Composer scan returned invalid JSON.")
                         return
                     }
                     $data = $json | ConvertFrom-Json
@@ -54303,68 +61215,131 @@ $btnWingetScan.Add_Click({
                         [PSCustomObject]@{ Source = "composer"; Name = $name; Id = $name; Version = $currentVersion; Available = $latestVersion }
                     }
                 }
-                catch { Write-Output "LOG:Composer check failed: $($_.Exception.Message)" }
+                catch {
+                    Write-Output "LOG:Composer check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "composer" -Success $false -Message $_.Exception.Message)
+                }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # H. PNPM WORKER (unchanged)
     if ("pnpm" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "pnpm" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 Write-Output "LOG:Scanning Pnpm..."
+                $localEntry = $null
+                $globalEntry = $null
                 try {
-                    # Local packages
-                    $pInfo = New-Object System.Diagnostics.ProcessStartInfo("cmd", "/c pnpm outdated --format json 2>nul")
-                    $pInfo.RedirectStandardOutput = $true; $pInfo.UseShellExecute = $false; $pInfo.CreateNoWindow = $true
-                    $pInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
-                    $p = [System.Diagnostics.Process]::Start($pInfo)
-                    $outTask = $p.StandardOutput.ReadToEndAsync()
-                    if ($p.WaitForExit(35000)) {
-                        $json = $outTask.GetAwaiter().GetResult().Trim()
-                        if ($json -and $json.StartsWith("[")) {
-                            $pkgs = $json | ConvertFrom-Json
-                            foreach ($pkg in $pkgs) {
-                                if ($IgnoreList -contains $pkg.name) { continue }
-                                [PSCustomObject]@{Source = "pnpm"; Name = $pkg.name; Id = $pkg.name; Version = $pkg.current; Available = $pkg.latest }
-                            }
-                        }
-                    }
-                    else {
-                        try { & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null } catch { try { $p.Kill() } catch {} }
+                    # Both checks are independent. Start them together while
+                    # keeping each command's own timeout budget.
+                    $localEntry = Start-WmtProviderCommand -Name "pnpm" -Arguments "outdated --format json" -CaptureError
+                    $globalEntry = Start-WmtProviderCommand -Name "pnpm" -Arguments "outdated -g --format json" -CaptureError
+
+                    $localResult = Complete-WmtProviderProcess -Entry $localEntry -TimeoutMs 35000 -KillTree
+                    if ($localResult.TimedOut) {
                         Write-Output "LOG:Pnpm local scan timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm local scan timed out.")
                     }
-                    # Global packages
-                    $pInfoG = New-Object System.Diagnostics.ProcessStartInfo("cmd", "/c pnpm outdated -g --format json 2>nul")
-                    $pInfoG.RedirectStandardOutput = $true; $pInfoG.UseShellExecute = $false; $pInfoG.CreateNoWindow = $true
-                    $pInfoG.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
-                    $pg = [System.Diagnostics.Process]::Start($pInfoG)
-                    $outTaskG = $pg.StandardOutput.ReadToEndAsync()
-                    if ($pg.WaitForExit(15000)) {
-                        $jsonG = $outTaskG.GetAwaiter().GetResult().Trim()
-                        if ($jsonG -and $jsonG.StartsWith("[")) {
-                            $pkgsG = $jsonG | ConvertFrom-Json
-                            foreach ($pkg in $pkgsG) {
-                                if ($IgnoreList -contains $pkg.name) { continue }
-                                [PSCustomObject]@{Source = "pnpm (global)"; Name = $pkg.name; Id = $pkg.name; Version = $pkg.current; Available = $pkg.latest }
+                    else {
+                        $json = ([string]$localResult.Out).Trim()
+                        # pnpm uses exit code 1 to report that outdated packages
+                        # exist. Current pnpm releases return an object keyed by
+                        # package name (and "{}" when there are no updates), while
+                        # older releases returned an array. Valid JSON is
+                        # authoritative in either shape.
+                        $parsed = ConvertFrom-WmtPnpmOutdatedJson -Output $json -IgnoreList $IgnoreList -Source "pnpm"
+                        # pnpm 10+ writes the missing-manifest error to stdout (older
+                        # builds used stderr), so check both streams. A missing local
+                        # package.json means there is no project to report updates for,
+                        # not that the provider failed.
+                        $localNoManifest = ($localResult.ExitCode -eq 1) -and
+                            (([string]$localResult.Out) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND' -or
+                             ([string]$localResult.Err) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND')
+                        if ($localNoManifest -and -not $parsed.Valid) {
+                            Write-Output "LOG:Pnpm local scan skipped: no package manifest was found."
+                        }
+                        elseif (-not $parsed.Valid) {
+                            $detail = Get-WmtProviderProcessFailureDetail -Result $localResult
+                            Write-Output "LOG:Pnpm local scan failed: $detail"
+                            Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm local scan failed: $detail")
+                        }
+                        else {
+                            foreach ($pkg in @($parsed.Rows)) {
+                                [PSCustomObject]@{Source = "pnpm"; Name = $pkg.Name; Id = $pkg.Id; Version = $pkg.Version; Available = $pkg.Available }
+                            }
+                            if ($localResult.ExitCode -notin @(0, 1)) {
+                                Write-Output "LOG:Pnpm local scan exited with code $($localResult.ExitCode)."
+                                Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm local scan exited with code $($localResult.ExitCode).")
                             }
                         }
                     }
-                    else {
-                        try { & "$env:SystemRoot\System32\taskkill.exe" /PID $pg.Id /T /F 2>$null | Out-Null } catch { try { $pg.Kill() } catch {} }
+
+                    $globalResult = Complete-WmtProviderProcess -Entry $globalEntry -TimeoutMs 15000 -KillTree
+                    if ($globalResult.TimedOut) {
                         Write-Output "LOG:Pnpm global scan timed out."
+                        Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm global scan timed out.")
+                    }
+                    else {
+                        $jsonG = ([string]$globalResult.Out).Trim()
+                        $parsedG = ConvertFrom-WmtPnpmOutdatedJson -Output $jsonG -IgnoreList $IgnoreList -Source "pnpm (global)"
+                        # Same pnpm 10 stdout behavior as the local scan: a missing
+                        # global manifest means no global packages are installed, so
+                        # there is nothing to update.
+                        $globalNoManifest = ($globalResult.ExitCode -eq 1) -and
+                            (([string]$globalResult.Out) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND' -or
+                             ([string]$globalResult.Err) -match 'ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND')
+                        if ($globalNoManifest -and -not $parsedG.Valid) {
+                            Write-Output "LOG:Pnpm global scan skipped: no global package manifest was found."
+                        }
+                        elseif (-not $parsedG.Valid) {
+                            $detail = Get-WmtProviderProcessFailureDetail -Result $globalResult
+                            Write-Output "LOG:Pnpm global scan failed: $detail"
+                            Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm global scan failed: $detail")
+                        }
+                        else {
+                            foreach ($pkg in @($parsedG.Rows)) {
+                                [PSCustomObject]@{Source = "pnpm (global)"; Name = $pkg.Name; Id = $pkg.Id; Version = $pkg.Version; Available = $pkg.Available }
+                            }
+                            if ($globalResult.ExitCode -notin @(0, 1)) {
+                                Write-Output "LOG:Pnpm global scan exited with code $($globalResult.ExitCode)."
+                                Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message "Pnpm global scan exited with code $($globalResult.ExitCode).")
+                            }
+                        }
                     }
                 }
-                catch { Write-Output "LOG:Pnpm check failed or pnpm not installed." }
+                catch {
+                    Write-Output "LOG:Pnpm check failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "pnpm" -Success $false -Message $_.Exception.Message)
+                }
+                finally {
+                    # Disposing a Process does not stop it. If a failure skipped
+                    # one of the Complete calls, kill the still-running query
+                    # before releasing its handle.
+                    foreach ($pendingEntry in @($localEntry, $globalEntry)) {
+                        if (-not $pendingEntry -or -not $pendingEntry.Process) { continue }
+                        try {
+                            if (-not $pendingEntry.Process.HasExited) {
+                                [void](Complete-WmtProviderProcess -Entry $pendingEntry -TimeoutMs 0 -KillTree)
+                            }
+                        }
+                        catch {}
+                        try { $pendingEntry.Process.Dispose() } catch {}
+                    }
+                }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # I. LEGENDARY / EPIC GAMES WORKER
     if ("legendary" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "legendary" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList, $LegendaryExePath)
                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
                 Write-Output "LOG:Scanning Legendary Epic Games updates..."
@@ -54410,7 +61385,8 @@ $btnWingetScan.Add_Click({
                             $legendaryCommand = [string]$cmd.Source
                         }
                         else {
-                            Write-Output "LOG:Legendary scan skipped: legendary.exe was not found in WMT data or PATH."
+                            Write-Output "LOG:Legendary scan failed independently: legendary.exe was not found in WMT data or PATH."
+                            Write-Output (New-WmtProviderScanStatus -Provider "legendary" -Success $false -Message "legendary.exe was not found.")
                             return
                         }
                     }
@@ -54434,22 +61410,30 @@ $btnWingetScan.Add_Click({
                     # 30s above). Retry once on network-class failures; if Epic stays
                     # unreachable, fall back to legendary's local database below so the
                     # installed Epic games still load.
+                    $pInfoArgsOriginal = $pInfo.Arguments
                     $out = ""
                     $err = ""
                     $exitCode = 0
-                    $maxAttempts = 2
-                    $attempt = 0
                     $networkFailure = $false
                     $timedOut = $false
-                    $apiTimeoutStripped = $false
                     $offlineMode = $false
-                    while ($true) {
+                    $eglRecoveryAttempted = $false
+                    $recoveryRetry = 0
+                    :scanLoop while ($true) {
+                        $maxAttempts = 2
+                        $attempt = 0
+                        $networkFailure = $false
+                        $timedOut = $false
+                        $apiTimeoutStripped = $false
+                        $pInfo.Arguments = $pInfoArgsOriginal
+                        while ($true) {
                         $attempt++
                         $p = [System.Diagnostics.Process]::Start($pInfo)
                         $outTask = $p.StandardOutput.ReadToEndAsync()
                         $errTask = $p.StandardError.ReadToEndAsync()
                         if (-not $p.WaitForExit(90000)) {
                             Write-Output "LOG:Legendary scan timed out after 90 seconds."
+                            Write-Output (New-WmtProviderScanStatus -Provider "legendary" -Success $false -Message "Legendary scan timed out.")
                             try { $p.Kill() } catch {}
                             try { [void]$p.WaitForExit(2000) } catch {}
                             $timedOut = $true
@@ -54481,8 +61465,56 @@ $btnWingetScan.Add_Click({
                         break
                     }
 
+                    # Legendary hardcodes %ProgramData%\Epic\EpicGamesLauncher\Data\Manifests on
+                    # Windows and crashes (exit code 1, empty stdout) when the Epic Games
+                    # Launcher is not installed. Create the expected manifest tree (falling
+                    # back to disabling egl_sync), then retry the scan once.
+                    if ($exitCode -ne 0 -and -not $eglRecoveryAttempted -and (([string]$err) -match '(?i)EGS ProgramData path does not exist')) {
+                        $eglRecoveryAttempted = $true
+                        $eglRecoverySucceeded = $false
+                        try {
+                            $manifestsDir = Join-Path $env:ProgramData "Epic\EpicGamesLauncher\Data\Manifests"
+                            if (-not (Test-Path -LiteralPath $manifestsDir -PathType Container)) {
+                                [void][System.IO.Directory]::CreateDirectory($manifestsDir)
+                            }
+                            $eglRecoverySucceeded = $true
+                            Write-Output "LOG:Legendary EGS ProgramData path was missing; created '$manifestsDir'. Retrying scan..."
+                        }
+                        catch {
+                            Write-Output "LOG:Could not create Legendary EGS ProgramData directory ($($_.Exception.Message)); disabling Legendary EGL sync instead."
+                        }
+                        # Only disable EGL sync if the directory could not be created;
+                        # creating it fixes the crash without changing the user's sync
+                        # preference.
+                        if (-not $eglRecoverySucceeded) {
+                            try {
+                                $configRoot = if (-not [string]::IsNullOrWhiteSpace($env:LEGENDARY_CONFIG_PATH)) { $env:LEGENDARY_CONFIG_PATH }
+                                elseif (-not [string]::IsNullOrWhiteSpace($env:XDG_CONFIG_HOME)) { Join-Path $env:XDG_CONFIG_HOME "legendary" }
+                                else { Join-Path ([string]$env:USERPROFILE) ".config\legendary" }
+                                $configIni = Join-Path $configRoot "config.ini"
+                                if (Test-Path -LiteralPath $configIni -PathType Leaf) {
+                                    $iniContent = [System.IO.File]::ReadAllText($configIni)
+                                    $iniContent = ($iniContent -replace '(?m)^egl_sync\s*=\s*.*$', 'egl_sync = False')
+                                    [System.IO.File]::WriteAllText($configIni, $iniContent)
+                                    $eglRecoverySucceeded = $true
+                                    Write-Output "LOG:Disabled Legendary EGL sync to avoid the missing EGS ProgramData path crash."
+                                }
+                            }
+                            catch {
+                                Write-Output "LOG:Could not disable Legendary EGL sync: $($_.Exception.Message)"
+                            }
+                        }
+                        if ($eglRecoverySucceeded -and $recoveryRetry -lt 1) {
+                            $recoveryRetry++
+                            continue :scanLoop
+                        }
+                    }
+                    break
+                    }
+
                     if ($exitCode -ne 0) {
                         Write-Output "LOG:Legendary scan exited with code $exitCode."
+                        Write-Output (New-WmtProviderScanStatus -Provider "legendary" -Success $false -Message "Legendary scan exited with code $exitCode.")
                         if (-not [string]::IsNullOrWhiteSpace($err)) {
                             # Python tracebacks are dozens of stack frames; keep the GUI
                             # log readable by showing the first few and the last lines.
@@ -54531,14 +61563,17 @@ $btnWingetScan.Add_Click({
                     }
 
                     if ([string]::IsNullOrWhiteSpace($out)) {
+                        $failureDetail = "Legendary returned no CSV output."
                         if (-not [string]::IsNullOrWhiteSpace($err)) {
                             if (([string]$err) -match '(?i)ReadTimeout|Read timed out|socket\.timeout|ConnectTimeout|ConnectionError|Connection reset|Connection aborted|NewConnectionError|MaxRetryError|HTTPSConnectionPool|getaddrinfo failed|Temporary failure in name resolution|timed out') {
                                 Write-Output "LOG:Legendary could not reach Epic servers (network timeout). Check the connection and run the scan again."
+                                $failureDetail = "Legendary could not reach Epic servers."
                             }
                             else {
                                 Write-Output "LOG:Legendary returned no CSV output. Run 'legendary auth' if Epic login is not configured."
                             }
                         }
+                        Write-Output (New-WmtProviderScanStatus -Provider "legendary" -Success $false -Message $failureDetail)
                         return
                     }
 
@@ -54603,15 +61638,18 @@ $btnWingetScan.Add_Click({
                 }
                 catch {
                     Write-Output "LOG:Legendary scan failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "legendary" -Success $false -Message $_.Exception.Message)
                 }
             }).AddArgument($ignoreList).AddArgument((Get-WmtLegendaryExePath))
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # J. GOGDL / GOG GAMES WORKER
     if ("gogdl" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "gogdl" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList, $GogdlExePath)
                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
                 Write-Output "LOG:Scanning installed GOG games with GOGDL metadata..."
@@ -54770,7 +61808,8 @@ $btnWingetScan.Add_Click({
                 try {
                     $gogdlCommand = Get-WmtGogdlCommand -LocalPath $GogdlExePath
                     if ([string]::IsNullOrWhiteSpace($gogdlCommand)) {
-                        Write-Output "LOG:GOGDL scan skipped: gogdl was not found in WMT data or PATH."
+                        Write-Output "LOG:GOGDL scan failed independently: gogdl was not found in WMT data or PATH."
+                        Write-Output (New-WmtProviderScanStatus -Provider "gogdl" -Success $false -Message "gogdl was not found.")
                         return
                     }
 
@@ -54808,6 +61847,7 @@ $btnWingetScan.Add_Click({
                         }
                         catch {
                             Write-Output "LOG:GOGDL could not query latest build for $title ($gameId): $($_.Exception.Message)"
+                            Write-Output (New-WmtProviderScanStatus -Provider "gogdl" -Success $false -Message $_.Exception.Message)
                             continue
                         }
 
@@ -54856,9 +61896,11 @@ $btnWingetScan.Add_Click({
                 }
                 catch {
                     Write-Output "LOG:GOGDL scan failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "gogdl" -Success $false -Message $_.Exception.Message)
                 }
             }).AddArgument($ignoreList).AddArgument((Get-WmtGogdlExePath))
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            $ps
+        })
     }
 
     # K. PORTABLE PROVIDER SELF-UPDATE WORKER
@@ -54892,8 +61934,10 @@ $btnWingetScan.Add_Click({
     }
 
     if ($portableProviderChecks.Count -gt 0) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+      foreach ($providerCheck in $portableProviderChecks) {
+        [void](Start-WmtProviderScanWorker -ProviderName ([string]$providerCheck.Source) -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($ProviderChecks, $IgnoreList)
                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
@@ -54953,7 +61997,8 @@ $btnWingetScan.Add_Click({
                     try {
                         $installedVersion = Get-PortableProviderVersion -ExePath $exePath
                         if ([string]::IsNullOrWhiteSpace($installedVersion)) {
-                            Write-Output "LOG:$name version check skipped: --version did not return a parseable version."
+                            Write-Output "LOG:$name version check failed: --version did not return a parseable version."
+                            Write-Output (New-WmtProviderScanStatus -Provider $source -Success $false -Message "$name --version did not return a parseable version.")
                             continue
                         }
 
@@ -54962,7 +62007,8 @@ $btnWingetScan.Add_Click({
                         $installedComparable = ConvertTo-ComparableProviderVersion -VersionText $installedVersion
                         $latestComparable = ConvertTo-ComparableProviderVersion -VersionText $latestVersion
                         if ($null -eq $installedComparable -or $null -eq $latestComparable) {
-                            Write-Output "LOG:$name version check skipped: installed '$installedVersion', latest '$latestVersion' could not be compared safely."
+                            Write-Output "LOG:$name version check failed: installed '$installedVersion', latest '$latestVersion' could not be compared safely."
+                            Write-Output (New-WmtProviderScanStatus -Provider $source -Success $false -Message "$name versions could not be compared safely.")
                             continue
                         }
 
@@ -54985,16 +62031,20 @@ $btnWingetScan.Add_Click({
                     }
                     catch {
                         Write-Output "LOG:$name update check failed: $($_.Exception.Message)"
+                        Write-Output (New-WmtProviderScanStatus -Provider $source -Success $false -Message $_.Exception.Message)
                     }
                 }
-            }).AddArgument($portableProviderChecks).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
+            }).AddArgument(@($providerCheck)).AddArgument($ignoreList)
+            $ps
+        })
+      }
     }
 
     # L. STEAM WORKER
     if ("steam" -in $enabled) {
-        $ps = New-WmtPooledPowerShell
-        [void]$ps.AddScript({
+        [void](Start-WmtProviderScanWorker -ProviderName "steam" -WorkerFactory {
+            $ps = New-WmtPooledPowerShell
+            [void]$ps.AddScript({
                 param($IgnoreList)
                 Write-Output "LOG:Scanning Steam game manifests..."
 
@@ -55075,17 +62125,11 @@ $btnWingetScan.Add_Click({
                 }
                 catch {
                     Write-Output "LOG:Steam scan failed: $($_.Exception.Message)"
+                    Write-Output (New-WmtProviderScanStatus -Provider "steam" -Success $false -Message $_.Exception.Message)
                 }
             }).AddArgument($ignoreList)
-        [void](Start-WmtActiveScanWorker -PowerShell $ps)
-    }
-
-    # --- Winget joins the running scan once its source refresh has finished ---
-    if ($deferWingetScan) {
-        $script:WmtDeferredWingetScanPending = $true
-        $script:WmtDeferredWingetScan = @{ ScriptBlock = $startWingetScan; Enabled = $enabled; IgnoreList = $ignoreList; IncludeUnknown = $includeUnknown }
-        if ($script:WingetScanSourcePreflightInProgress) { Write-GuiLog "Winget scan will start when the source refresh finishes." }
-        else { Start-WingetScanSourcePreflight -Sources $wingetSourcesToPrep }
+            $ps
+        })
     }
 
     # --- Start the result collection timer (already defined earlier in script) ---
@@ -55093,32 +62137,23 @@ $btnWingetScan.Add_Click({
     }
     catch {
         $scanSetupError = $_.Exception.Message
-        Write-GuiLog "Scan setup failed: $scanSetupError"
+        Write-GuiLog "Scan setup warning: $scanSetupError. Already-started provider scans will continue independently."
+
+        # A coordinator/setup error must not roll back providers that are
+        # already running. Provider factories have their own local boundary;
+        # this catch only decides whether there is still work to collect.
+        if ($script:WmtDeferredWingetScanPending) {
+            Set-WmtProviderScanFailure -ProviderKey "winget" -Message "Provider scan setup failed before Winget could start: $scanSetupError"
+        }
         $script:WmtDeferredWingetScan = $null
         $script:WmtDeferredWingetScanPending = $false
-
-        try { if ($script:GlobalScanTimer) { $script:GlobalScanTimer.Stop() } } catch {}
-        try { if ($script:ScanTimer -and $script:ScanTimer.IsEnabled) { $script:ScanTimer.Stop() } } catch {}
-
-        foreach ($task in @($script:ActiveScans)) {
-            try {
-                $taskName = if ($task.PSObject.Properties["Name"] -and $task.Name) { [string]$task.Name } else { "Provider scan" }
-                Stop-WmtPowerShellInvocationAsync -PowerShell $task.PowerShell -Invocation $task.AsyncResult -Name "$taskName setup rollback"
-            }
-            catch {
-                try { Start-WmtPowerShellCleanupDetached -PowerShell $task.PowerShell -Invocation $task.AsyncResult -Name "$taskName setup rollback" } catch {}
-            }
+        if ($script:ActiveScans.Count -gt 0) {
+            try { if (-not $script:ScanTimer.IsEnabled) { $script:ScanTimer.Start() } } catch {}
         }
-        $script:ActiveScans.Clear()
-
-        $lblWingetStatus.Text = "Scan failed to start"
-        $lblWingetStatus.Visibility = "Visible"
-        $btnWingetScan.IsEnabled = $true
-        $txtWingetSearch.IsEnabled = $true
-        $txtWingetSearch.ToolTip = ""
-        if ($btnWingetUpdateAll) { $btnWingetUpdateAll.IsEnabled = $true }
-        $btnWingetUpdateSel.IsEnabled = $true
-        return
+        else {
+            try { if ($script:GlobalScanTimer) { $script:GlobalScanTimer.Stop() } } catch {}
+            Complete-WmtUpdateScan
+        }
     }
 })
 
@@ -55140,16 +62175,21 @@ $btnWingetIgnore.Add_Click({
 
     $msg = "Ignore $($selected.Count) package(s)?`n`nThese updates will be hidden from future scans."
     if ((Show-WmtMessageBox -Message $msg -Title "Ignore Updates" -Button YesNo -Image Question) -eq [System.Windows.MessageBoxResult]::Yes) {
-        $selectedIds = [string[]]@($selected | ForEach-Object { [string]$_.Id } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+        $selectedIds = [string[]]@($selected | ForEach-Object { ([string]$_.Id).Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+        $selectedNameEntries = @(New-WmtIgnoredPackageNameEntries -Items $selected)
         $complete = {
             param($results)
             foreach ($item in @($selected)) {
-                if ($selectedIds -contains [string]$item.Id) { [void]$lstWinget.Items.Remove($item) }
+                if ($selectedIds -contains ([string]$item.Id).Trim()) { [void]$lstWinget.Items.Remove($item) }
             }
             $lstWinget.Items.Refresh()
         }.GetNewClosure()
         $listOperation = @([pscustomobject]@{ Property = 'WingetIgnore'; Action = 'Add'; Values = $selectedIds })
-        Invoke-WmtSettingsPatchSave -Patch @{} -ListOperations $listOperation -Name ("WingetIgnore_" + [guid]::NewGuid().ToString("N")) -Message "Saving ignored packages..." -OnComplete $complete -OnError {
+        $mapOperations = @()
+        if ($selectedNameEntries.Count -gt 0) {
+            $mapOperations = @([pscustomobject]@{ Property = 'WingetIgnoreNames'; Action = 'Add'; Values = $selectedNameEntries })
+        }
+        Invoke-WmtSettingsPatchSave -Patch @{} -ListOperations $listOperation -MapOperations $mapOperations -Name ("WingetIgnore_" + [guid]::NewGuid().ToString("N")) -Message "Saving ignored packages..." -OnComplete $complete -OnError {
             param($errorRecord)
             $message = if ($errorRecord -and $errorRecord.Exception) { $errorRecord.Exception.Message } else { [string]$errorRecord }
             Show-WmtMessageBox -Message "Could not save ignored packages:`n$message" -Title "Ignore Updates" -Image Error | Out-Null
@@ -55184,10 +62224,10 @@ function Set-WmtWingetUnignoreUiSaveCompleted {
     $state['RefreshNeeded'] = $true
     try {
         $targetList = $state['ListBox']
-        foreach ($item in @($state['SelectedIds'])) {
-            if ($targetList) { [void]$targetList.Items.Remove([string]$item) }
+        if ($targetList) {
+            [void](Remove-WmtIgnoredPackageListItemsById -Items $targetList.Items -Ids @($state['SelectedIds']))
+            try { $targetList.Items.Refresh() } catch {}
         }
-        if ($targetList) { try { $targetList.Items.Refresh() } catch {} }
         $restoreButton = $state['RestoreButton']
         if ($restoreButton -and $targetList) { $restoreButton.IsEnabled = ($targetList.Items.Count -gt 0) }
     }
@@ -55228,14 +62268,17 @@ $btnWingetUnignore.Add_Click({
 <Grid Margin="16">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <TextBlock Text="Select packages to restore" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,10"/>
-    <ListBox Name="lbIgnored" Grid.Row="1" SelectionMode="Extended"/>
+    <ListBox Name="lbIgnored" Grid.Row="1" SelectionMode="Extended" DisplayMemberPath="DisplayName"
+             ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto"/>
     <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
         <Button Name="btnRestore" Content="Un-ignore Selected" MinWidth="142" Background="{DynamicResource Success}" Foreground="{DynamicResource SuccessText}" Margin="0,0,8,0"/>
         <Button Name="btnClose" Content="Close" Width="92" IsCancel="True"/>
     </StackPanel>
 </Grid>
 "@
-    $dialog = New-WmtWindowFromXaml -Title "Manage Ignored Updates" -ContentXaml $content -Width 520 -Height 420 -MinWidth 440 -MinHeight 340
+    # Package display names can include long Windows Update titles and GUIDs.
+    # Give the list enough room to show them without truncating the useful part.
+    $dialog = New-WmtWindowFromXaml -Title "Manage Ignored Updates" -ContentXaml $content -Width 1200 -Height 420 -MinWidth 440 -MinHeight 340
     $lb = $dialog.FindName("lbIgnored")
     $btnRestore = $dialog.FindName("btnRestore")
     $btnClose = $dialog.FindName("btnClose")
@@ -55258,7 +62301,15 @@ $btnWingetUnignore.Add_Click({
             param($s, $e)
             $selected = @($lb.SelectedItems)
             if ($selected.Count -eq 0) { return }
-            $selectedIds = [string[]]@($selected | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+            $selectedIds = [string[]]@($selected | ForEach-Object {
+                    $selectedId = ""
+                    try {
+                        if ($_ -and $_.PSObject.Properties["Id"]) { $selectedId = ([string]$_.Id).Trim() }
+                        else { $selectedId = ([string]$_).Trim() }
+                    }
+                    catch {}
+                    $selectedId
+                } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
             $state = $unignoreUiStateStore[$stateId]
             if (-not $state) { return }
             $state['SelectedIds'] = $selectedIds
@@ -55267,17 +62318,22 @@ $btnWingetUnignore.Add_Click({
             $saved = [scriptblock]::Create("param(`$results)`nSet-WmtWingetUnignoreUiSaveCompleted -StateId '$stateId'")
             $saveFailed = [scriptblock]::Create("param(`$errorRecord)`nShow-WmtWingetUnignoreSaveError -StateId '$stateId' -ErrorRecord `$errorRecord")
             $listOperation = @([pscustomobject]@{ Property = 'WingetIgnore'; Action = 'Remove'; Values = $selectedIds })
-            Invoke-WmtSettingsPatchSave -Patch @{} -ListOperations $listOperation -Name ("WingetUnignore_" + [guid]::NewGuid().ToString("N")) -Message 'Saving ignored packages...' -OnComplete $saved -OnError $saveFailed
+            $mapOperation = @([pscustomobject]@{
+                    Property = 'WingetIgnoreNames'
+                    Action = 'Remove'
+                    Values = @($selectedIds | ForEach-Object { [pscustomobject]@{ Key = $_; Value = "" } })
+                })
+            Invoke-WmtSettingsPatchSave -Patch @{} -ListOperations $listOperation -MapOperations $mapOperation -Name ("WingetUnignore_" + [guid]::NewGuid().ToString("N")) -Message 'Saving ignored packages...' -OnComplete $saved -OnError $saveFailed
         }.GetNewClosure())
     $btnClose.Add_Click({ $dialog.Close() }.GetNewClosure())
 
     $loaded = {
         param($results)
-        $result = @($results | Where-Object { $_ -and $_.PSObject.Properties['IgnoredItems'] } | Select-Object -Last 1)[0]
+        $result = @($results | Where-Object { $_ -and $_.PSObject.Properties['IgnoredIds'] } | Select-Object -Last 1)[0]
         if (-not $result) { return }
         $lb.Items.Clear()
-        $listItems = @($result.IgnoredItems)
-        foreach ($item in $listItems) { [void]$lb.Items.Add([string]$item) }
+        $listItems = @(Get-WmtIgnoredPackageListItems -IgnoredIds @($result.IgnoredIds) -Names $result.IgnoredNames)
+        foreach ($item in $listItems) { [void]$lb.Items.Add($item) }
         $btnRestore.IsEnabled = ($listItems.Count -gt 0)
         if ($listItems.Count -eq 0) {
             Show-WmtMessageBox -Message "No ignored packages found." -Title "Manage Ignored" -Image Information | Out-Null
@@ -55308,11 +62364,36 @@ $btnWingetUnignore.Add_Click({
             }
         }
         $ignored = @('228980')
+        $ignoredNames = [ordered]@{ '228980' = 'Steamworks Common Redistributables' }
         if ($settings -and $settings.PSObject.Properties['WingetIgnore']) {
             $ignored = @($settings.WingetIgnore)
         }
+        if ($settings -and $settings.PSObject.Properties['WingetIgnoreNames']) {
+            $rawNames = $settings.WingetIgnoreNames
+            if ($rawNames -and -not ($rawNames -is [string])) {
+                $mergedWithAccelerator = $false
+                try {
+                    if (([System.Management.Automation.PSTypeName]'WmtIgnoredNames.Accelerator').Type) {
+                        $ignoredNames = [WmtIgnoredNames.Accelerator]::MergeMaps($ignoredNames, $rawNames)
+                        $mergedWithAccelerator = $true
+                    }
+                }
+                catch {}
+                if (-not $mergedWithAccelerator) {
+                    try {
+                        if ($rawNames -is [System.Collections.IDictionary]) {
+                            foreach ($key in @($rawNames.Keys)) { $ignoredNames[[string]$key] = $rawNames[$key] }
+                        }
+                        else {
+                            foreach ($prop in @($rawNames.PSObject.Properties)) { $ignoredNames[$prop.Name] = $prop.Value }
+                        }
+                    }
+                    catch {}
+                }
+            }
+        }
         $items = @($ignored | ForEach-Object { ([string]$_).Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        [pscustomobject]@{ Message = ''; IgnoredItems = $items }
+        [pscustomobject]@{ Message = ''; IgnoredIds = $items; IgnoredNames = $ignoredNames }
     } | Out-Null
     $dialog.ShowDialog() | Out-Null
 
@@ -55848,10 +62929,12 @@ $script:InvokeWingetSearch = {
     # Get Settings
     $settings = Get-WmtSettings
 
-    $enabled = if ($settings.EnabledProviders -and $settings.EnabledProviders.Count -gt 0) { 
-        $settings.EnabledProviders 
+    $enabled = if ($settings.EnabledProviders -and $settings.EnabledProviders.Count -gt 0) {
+        @($settings.EnabledProviders | ForEach-Object {
+                Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$_)
+            } | Select-Object -Unique)
     }
-    else { 
+    else {
         @("winget", "msstore", "windowsupdate", "pip", "npm", "pnpm", "dotnet", "psmodule", "composer", "chocolatey", "scoop", "gem", "cargo", "steam", "legendary", "gogdl")
     }
 
@@ -56002,6 +63085,29 @@ $script:InvokeWingetSearch = {
                             elseif ($legendaryResult.ExitCode -ne 0 -and -not [string]::IsNullOrWhiteSpace([string]$legendaryResult.StdErr)) {
                                 Write-Output "LOG:Legendary library fetch failed: $(([string]$legendaryResult.StdErr).Trim())"
                             }
+                            # `legendary list` never includes install state (Game.__dict__
+                            # has no is_installed/version). Read the local install
+                            # database separately so this cache - the one search reads -
+                            # carries accurate IsInstalled/InstalledVersion values.
+                            $installedByApp = @{}
+                            try {
+                                $installedResult = Invoke-WmtLegendaryInstalledData -LegendaryExe $LegendaryExe -TimeoutMs 30000
+                                if ($installedResult.ExitCode -eq 0) {
+                                    foreach ($installedGame in @($installedResult.Rows)) {
+                                        $installedId = ([string]$installedGame.'App name').Trim()
+                                        if ([string]::IsNullOrWhiteSpace($installedId)) { continue }
+                                        $installedByApp[$installedId.ToLowerInvariant()] = [PSCustomObject]@{
+                                            Id               = $installedId
+                                            Title            = ([string]$installedGame.'App title').Trim()
+                                            Version          = ([string]$installedGame.'Installed version').Trim()
+                                            AvailableVersion = ([string]$installedGame.'Available version').Trim()
+                                            InstallPath      = ([string]$installedGame.'Install path').Trim()
+                                            Platform         = ([string]$installedGame.Platform).Trim()
+                                        }
+                                    }
+                                }
+                            }
+                            catch {}
                             $parsed = $false
                             if (-not $parsed -and -not [string]::IsNullOrWhiteSpace($stdout)) {
                                 try {
@@ -56011,37 +63117,39 @@ $script:InvokeWingetSearch = {
                                             $title = [string]$game.app_title
                                             if ([string]::IsNullOrWhiteSpace($title)) { $title = [string]$game.title }
                                             if ([string]::IsNullOrWhiteSpace($title)) { continue }
-                                            $isInstalled = $false
-                                            try { if ($game.PSObject.Properties["is_installed"]) { $isInstalled = [bool]$game.is_installed } } catch {}
-                                            $installedVer = ""
-                                            $latestVer = [string]$game.app_version
-                                            if ($isInstalled) {
-                                                try { if ($game.PSObject.Properties["version"]) { $installedVer = [string]$game.version } } catch {}
-                                                if ([string]::IsNullOrWhiteSpace($installedVer)) { $installedVer = $latestVer }
+                                            $gameId = ([string]$game.app_name).Trim()
+                                            $installedRecord = $null
+                                            if (-not [string]::IsNullOrWhiteSpace($gameId)) { $installedRecord = $installedByApp[$gameId.ToLowerInvariant()] }
+                                            $isInstalled = ($null -ne $installedRecord)
+                                            if (-not $isInstalled) {
+                                                # Compatibility with builds that do expose is_installed.
+                                                try { if ($game.PSObject.Properties["is_installed"]) { $isInstalled = [bool]$game.is_installed } } catch {}
                                             }
+                                            $installedVer = ""
+                                            $latestVer = Get-WmtLegendaryGameVersion -Game $game
+                                            if ($installedRecord) {
+                                                $installedVer = [string]$installedRecord.Version
+                                            }
+                                            elseif ($isInstalled) {
+                                                try { if ($game.PSObject.Properties["version"]) { $installedVer = [string]$game.version } } catch {}
+                                            }
+                                            if ($isInstalled -and [string]::IsNullOrWhiteSpace($installedVer)) { $installedVer = $latestVer }
                                             # Tag UE/Fab assets from the JSON namespace data
                                             # (asset_infos per platform, or the metadata blob).
-                                            $legIsUe = [bool]$game.is_ue
-                                            try {
-                                                if ($game.PSObject.Properties["asset_infos"] -and $game.asset_infos) {
-                                                    foreach ($aiProp in @($game.asset_infos.PSObject.Properties)) {
-                                                        # Object form: read .namespace directly. String form:
-                                                        # legendary serializes GameAsset objects via str() (json
-                                                        # default=str), so the value arrives as a Python repr - match
-                                                        # the namespace field inside that text instead.
-                                                        if ($aiProp.Value -is [string]) {
-                                                            if ($aiProp.Value -match "(?i)namespace\s*=\s*'ue'") { $legIsUe = $true; break }
-                                                        }
-                                                        elseif (([string]$aiProp.Value.namespace) -eq 'ue') { $legIsUe = $true; break }
-                                                    }
-                                                }
-                                            } catch {}
-                                            if (-not $legIsUe) {
-                                                try {
-                                                    if ($game.PSObject.Properties["metadata"] -and $game.metadata -and $game.metadata.PSObject.Properties["namespace"] -and ([string]$game.metadata.namespace) -eq 'ue') { $legIsUe = $true }
-                                                } catch {}
-                                            }
-                                            $result.Add([PSCustomObject]@{ Provider = "legendary"; Title = $title; Id = [string]$game.app_name; Version = $latestVer; InstalledVersion = $installedVer; IsInstalled = $isInstalled; Source = "legendary"; Kind = "Library"; IsUe = $legIsUe })
+                                            $legIsUe = Test-WmtLegendaryGameIsUe -Game $game -BuildVersion $latestVer
+                                            $result.Add([PSCustomObject]@{
+                                                    Provider         = "legendary"
+                                                    Title            = $title
+                                                    Id               = $gameId
+                                                    Version          = $latestVer
+                                                    InstalledVersion = $installedVer
+                                                    IsInstalled      = $isInstalled
+                                                    InstallPath      = if ($installedRecord) { [string]$installedRecord.InstallPath } else { "" }
+                                                    Platform         = if ($installedRecord) { [string]$installedRecord.Platform } else { "" }
+                                                    Source           = "legendary"
+                                                    Kind             = "Library"
+                                                    IsUe             = $legIsUe
+                                                })
                                         }
                                         if ($result.Count -gt 0) { $parsed = $true }
                                     }
@@ -56075,7 +63183,7 @@ $script:InvokeWingetSearch = {
                                                 $uePlatformAssets = @($platformProp.Value.PSObject.Properties | ForEach-Object { $_.Value })
                                             }
                                             foreach ($asset in @($uePlatformAssets)) {
-                                                if (([string]$asset.namespace) -eq 'ue') {
+                                                if (Test-WmtLegendaryUeAsset -Namespace ([string]$asset.namespace) -BuildVersion ([string]$asset.build_version)) {
                                                     $ueKey = ([string]$asset.app_name).Trim().ToLowerInvariant()
                                                     if ($ueKey) { $ueAppNames[$ueKey] = $true }
                                                 }
@@ -56096,27 +63204,74 @@ $script:InvokeWingetSearch = {
                                     if ([string]::IsNullOrWhiteSpace($title)) { continue }
                                     $app = $match.Groups["app"].Value.Trim()
                                     $ver = if ($match.Groups["version"].Success) { $match.Groups["version"].Value.Trim() } else { "" }
-                                    $legIsUe = ($ueAppNames.ContainsKey($app.ToLowerInvariant()) -or $app -match '^UE[_-]?\d' -or $title -match '^\s*(Unreal Engine|UE[_-]?\d)' -or $app -match '^[0-9a-fA-F]{32}$' -or $app -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or $app -match '(?i)(?:^|_)(?:5\.\d+)$' -or $title -match '(?i)\b(plugin|materials?|vfx|assets?|environment|\benv\b|sample|pack|props?|textures?|shaders?|animations?|sounds?|characters?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b')
+                                    $legIsUe = ($ueAppNames.ContainsKey($app.ToLowerInvariant()) -or $app -match '^UE[_-]?\d' -or $title -match '^\s*(Unreal Engine|UE[_-]?\d)' -or $app -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or $app -match '(?i)(?:^|_)(?:5\.\d+)$' -or $title -match '(?i)\b(plugin|materials?|vfx|environment|\benv\b|sample|textures?|shaders?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b')
                                     if (-not $legIsUe -and $ueMetaRoots.Count -gt 0) {
                                         foreach ($ueMetaRoot in $ueMetaRoots) {
                                             $ueMetaCandidate = Join-Path $ueMetaRoot "$app.json"
                                             if (-not (Test-Path -LiteralPath $ueMetaCandidate -PathType Leaf)) { continue }
                                             try {
                                                 $ueMetaJson = [System.IO.File]::ReadAllText($ueMetaCandidate) | ConvertFrom-Json -ErrorAction Stop
-                                                if ($ueMetaJson -and $ueMetaJson.metadata -and $ueMetaJson.metadata.PSObject.Properties["namespace"] -and ([string]$ueMetaJson.metadata.namespace) -eq 'ue') { $legIsUe = $true }
+                                                if ($ueMetaJson -and $ueMetaJson.metadata -and (Test-WmtLegendaryUeAsset -Namespace ([string]$ueMetaJson.metadata.namespace))) { $legIsUe = $true }
                                             }
                                             catch {}
                                             break
                                         }
                                     }
+                                    $appKey = ([string]$app).Trim()
+                                    $installedRecord = $null
+                                    if (-not [string]::IsNullOrWhiteSpace($appKey)) { $installedRecord = $installedByApp[$appKey.ToLowerInvariant()] }
                                     $result.Add([PSCustomObject]@{
-                                            Provider = "legendary"
-                                            Title    = $title
-                                            Id       = $app
-                                            Version  = $ver
-                                            Source   = "legendary"
-                                            Kind     = "Library"
-                                            IsUe     = $legIsUe
+                                            Provider         = "legendary"
+                                            Title            = $title
+                                            Id               = $app
+                                            Version          = $ver
+                                            InstalledVersion = if ($installedRecord) { [string]$installedRecord.Version } else { "" }
+                                            IsInstalled      = ($null -ne $installedRecord)
+                                            InstallPath      = if ($installedRecord) { [string]$installedRecord.InstallPath } else { "" }
+                                            Platform         = if ($installedRecord) { [string]$installedRecord.Platform } else { "" }
+                                            Source           = "legendary"
+                                            Kind             = "Library"
+                                            IsUe             = $legIsUe
+                                        })
+                                }
+                            }
+                            # Add installed-only entries (DLC and launcher add-ons
+                            # that `list` omits) and normalize install fields.
+                            if ($result.Count -gt 0 -and $installedByApp.Count -gt 0) {
+                                $seenIds = @{}
+                                foreach ($existing in $result.ToArray()) {
+                                    $existingId = ([string]$existing.Id).Trim()
+                                    if ([string]::IsNullOrWhiteSpace($existingId)) { continue }
+                                    $existingKey = $existingId.ToLowerInvariant()
+                                    $seenIds[$existingKey] = $true
+                                    $installedRecord = $installedByApp[$existingKey]
+                                    if ($installedRecord) {
+                                        $existing | Add-Member -NotePropertyName IsInstalled -NotePropertyValue $true -Force
+                                        $existing | Add-Member -NotePropertyName InstalledVersion -NotePropertyValue ([string]$installedRecord.Version) -Force
+                                        $existing | Add-Member -NotePropertyName InstallPath -NotePropertyValue ([string]$installedRecord.InstallPath) -Force
+                                        $existing | Add-Member -NotePropertyName Platform -NotePropertyValue ([string]$installedRecord.Platform) -Force
+                                    }
+                                }
+                                foreach ($installedRecord in @($installedByApp.Values)) {
+                                    $installedKey = ([string]$installedRecord.Id).Trim().ToLowerInvariant()
+                                    if ([string]::IsNullOrWhiteSpace($installedKey) -or $seenIds.ContainsKey($installedKey)) { continue }
+                                    $seenIds[$installedKey] = $true
+                                    $installedTitle = ([string]$installedRecord.Title).Trim()
+                                    if ([string]::IsNullOrWhiteSpace($installedTitle)) { $installedTitle = [string]$installedRecord.Id }
+                                    $latest = ([string]$installedRecord.AvailableVersion).Trim()
+                                    if ([string]::IsNullOrWhiteSpace($latest)) { $latest = [string]$installedRecord.Version }
+                                    $result.Add([PSCustomObject]@{
+                                            Provider         = "legendary"
+                                            Title            = $installedTitle
+                                            Id               = [string]$installedRecord.Id
+                                            Version          = $latest
+                                            InstalledVersion = [string]$installedRecord.Version
+                                            IsInstalled      = $true
+                                            InstallPath      = [string]$installedRecord.InstallPath
+                                            Platform         = [string]$installedRecord.Platform
+                                            Source           = "legendary"
+                                            Kind             = "Library"
+                                            IsUe             = $false
                                         })
                                 }
                             }
@@ -56189,6 +63344,7 @@ $script:InvokeWingetSearch = {
 
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         function Log($msg) { Write-Output "LOG:$msg" }
+        $script:provCount = 0
 
         function Invoke-WmtPackageSearchProcess {
             param(
@@ -56258,6 +63414,9 @@ $script:InvokeWingetSearch = {
 
             $providerKey = ([string]$Provider).Trim().ToLowerInvariant()
             if ($providerKey -eq "msstore") { $providerKey = "winget" }
+            # npm/pnpm search results are global installs; reuse the provider's
+            # global installed map for their "(global)" source label.
+            if ($providerKey -match '^(?<base>.+?)\s*\(global\)$') { $providerKey = $Matches['base'] }
             if ($script:WmtSearchInstalledMaps.ContainsKey($providerKey)) {
                 return $script:WmtSearchInstalledMaps[$providerKey]
             }
@@ -56298,6 +63457,18 @@ $script:InvokeWingetSearch = {
                             $json = [string]$r.Output | ConvertFrom-Json -ErrorAction Stop
                             if ($json.dependencies) {
                                 foreach ($p in @($json.dependencies.PSObject.Properties)) {
+                                    Add-WmtSearchInstalledEntry -Map $map -Id ([string]$p.Name) -Version ([string]$p.Value.version)
+                                }
+                            }
+                        }
+                    }
+                    "pnpm" {
+                        $r = Invoke-WmtPackageSearchProcess -FileName "cmd" -Arguments "/c pnpm list -g --json --depth=0" -TimeoutSeconds 30
+                        if (-not [string]::IsNullOrWhiteSpace([string]$r.Output)) {
+                            $json = [string]$r.Output | ConvertFrom-Json -ErrorAction Stop
+                            foreach ($entry in @($json)) {
+                                if (-not $entry -or -not $entry.PSObject.Properties["dependencies"]) { continue }
+                                foreach ($p in @($entry.dependencies.PSObject.Properties)) {
                                     Add-WmtSearchInstalledEntry -Map $map -Id ([string]$p.Name) -Version ([string]$p.Value.version)
                                 }
                             }
@@ -56398,39 +63569,42 @@ $script:InvokeWingetSearch = {
                             }
                         }
                     }
-                    "gogdl" {
-                        try {
-                            if ($GogCacheFile) {
-                                $trackerPath = Join-Path (Split-Path -Parent $GogCacheFile) "gogdl_installs.json"
-                                if (Test-Path -LiteralPath $trackerPath -PathType Leaf) {
-                                    $tracker = [System.IO.File]::ReadAllText($trackerPath) | ConvertFrom-Json -ErrorAction Stop
-                                    foreach ($p in @($tracker.PSObject.Properties)) {
-                                        $entry = $p.Value
-                                        if ([string]$entry.Status -eq "Installed") {
-                                            Add-WmtSearchInstalledEntry -Map $map -Id ([string]$p.Name) -Version "Installed"
-                                        }
-                                    }
+                    "legendary" {
+                        # Legendary's local install database is the authoritative
+                        # source; `list` output carries no install state. Read it
+                        # directly so stale library caches cannot hide installs.
+                        $configRoots = @()
+                        try { if ($env:LEGENDARY_CONFIG_PATH) { $configRoots += $env:LEGENDARY_CONFIG_PATH } } catch {}
+                        try { if ($env:XDG_CONFIG_HOME) { $configRoots += (Join-Path $env:XDG_CONFIG_HOME "legendary") } } catch {}
+                        try { if ($env:USERPROFILE) { $configRoots += (Join-Path $env:USERPROFILE ".config\legendary"); $configRoots += (Join-Path $env:USERPROFILE ".legendary") } } catch {}
+                        try { if ($env:APPDATA) { $configRoots += (Join-Path $env:APPDATA "heroic\legendaryConfig\legendary") } } catch {}
+                        foreach ($configRoot in $configRoots) {
+                            $installedFile = Join-Path $configRoot "installed.json"
+                            if (-not (Test-Path -LiteralPath $installedFile -PathType Leaf)) { continue }
+                            try {
+                                $installedJson = [System.IO.File]::ReadAllText($installedFile) | ConvertFrom-Json -ErrorAction Stop
+                                foreach ($installedProp in @($installedJson.PSObject.Properties)) {
+                                    $entry = $installedProp.Value
+                                    $appName = ([string]$entry.app_name).Trim()
+                                    if ([string]::IsNullOrWhiteSpace($appName)) { $appName = [string]$installedProp.Name }
+                                    Add-WmtSearchInstalledEntry -Map $map -Id $appName -Version ([string]$entry.version)
                                 }
+                            }
+                            catch {}
+                        }
+                    }
+                    "gogdl" {
+                        # Tracker + GOG registry + Heroic library, so games
+                        # installed outside WMT still report as installed.
+                        try {
+                            $trackerPath = ""
+                            if ($GogCacheFile) { $trackerPath = Join-Path (Split-Path -Parent $GogCacheFile) "gogdl_installs.json" }
+                            $gogInstalled = Get-WmtGogInstalledMap -TrackerPath $trackerPath
+                            foreach ($gogId in @($gogInstalled.Keys)) {
+                                Add-WmtSearchInstalledEntry -Map $map -Id ([string]$gogId) -Version ([string]$gogInstalled[$gogId])
                             }
                         }
                         catch {}
-                        foreach ($root in @(
-                            "HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games",
-                            "HKLM:\SOFTWARE\GOG.com\Games",
-                            "HKCU:\SOFTWARE\GOG.com\Games",
-                            "HKCU:\SOFTWARE\WOW6432Node\GOG.com\Games"
-                        )) {
-                            if (-not (Test-Path -LiteralPath $root)) { continue }
-                            foreach ($key in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
-                                try {
-                                    $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
-                                    $gameId = ([string]$props.gameID).Trim()
-                                    if ([string]::IsNullOrWhiteSpace($gameId)) { $gameId = Split-Path -Leaf $key.Name }
-                                    Add-WmtSearchInstalledEntry -Map $map -Id $gameId -Version "Installed"
-                                }
-                                catch {}
-                            }
-                        }
                     }
                 }
             }
@@ -56602,9 +63776,43 @@ $script:InvokeWingetSearch = {
             catch { Log "Npm skipped." }
         }
 
+        # --- B2. PNPM (npm registry) ---
+        # pnpm has no `search` command of its own (it delegates to npm), so query
+        # the npm registry search API directly. pnpm installs from that same
+        # registry, and `pnpm (global)` matches the scope the pnpm provider
+        # scans for updates.
+        if ("pnpm" -in $Enabled) {
+            Write-Output "PROVIDER_DONE:npm:$script:provCount"
+            Write-Output "PROVIDER_START:pnpm"
+            $script:provCount = 0
+            Log "Searching pnpm (npm registry)..."
+            try {
+                if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) { throw "pnpm is not installed." }
+                try {
+                    $wmtTlsProtocols = [Net.ServicePointManager]::SecurityProtocol
+                    if ([int]$wmtTlsProtocols -ne 0) {
+                        [Net.ServicePointManager]::SecurityProtocol = $wmtTlsProtocols -bor [Net.SecurityProtocolType]::Tls12
+                    }
+                }
+                catch {}
+                $encodedQuery = [Uri]::EscapeDataString($Query)
+                $url = "https://registry.npmjs.org/-/v1/search?text=$encodedQuery&size=40"
+                $resp = Invoke-RestMethod -Uri $url -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop
+                foreach ($entry in @($resp.objects)) {
+                    $pkg = $entry.package
+                    if (-not $pkg) { continue }
+                    $name = ([string]$pkg.name).Trim()
+                    if ([string]::IsNullOrWhiteSpace($name)) { continue }
+                    New-WmtPackageSearchResult -Source "pnpm (global)" -Name $name -Id $name -RemoteVersion ([string]$pkg.version)
+                    $script:provCount++
+                }
+            }
+            catch { Log "pnpm search skipped: $($_.Exception.Message)" }
+        }
+
         # --- C. CHOCO ---
         if ("chocolatey" -in $Enabled) {
-            Write-Output "PROVIDER_DONE:npm:$script:provCount"
+            Write-Output "PROVIDER_DONE:pnpm:$script:provCount"
             Write-Output "PROVIDER_START:chocolatey"
             $script:provCount = 0
             Log "Searching Chocolatey..."
@@ -56874,7 +64082,7 @@ $script:InvokeWingetSearch = {
                             $uePlatformAssets = @($platformProp.Value.PSObject.Properties | ForEach-Object { $_.Value })
                         }
                         foreach ($asset in @($uePlatformAssets)) {
-                            if (([string]$asset.namespace) -eq 'ue') {
+                            if (Test-WmtLegendaryUeAsset -Namespace ([string]$asset.namespace) -BuildVersion ([string]$asset.build_version)) {
                                 $ueKey = ([string]$asset.app_name).Trim().ToLowerInvariant()
                                 if ($ueKey) { $ueAppNames[$ueKey] = $true }
                             }
@@ -56905,14 +64113,14 @@ $script:InvokeWingetSearch = {
                             # assets.json namespace set and name patterns as fallbacks.
                             $legIsUe = $false
                             try { if ($game.PSObject.Properties["IsUe"]) { $legIsUe = [bool]$game.IsUe } } catch {}
-                            if (-not $legIsUe) { $legIsUe = ($ueAppNames.ContainsKey($legId.ToLowerInvariant()) -or $legId -match '^UE[_-]?\d' -or $title -match '^\s*Unreal Engine\b' -or $legId -match '^[0-9a-fA-F]{32}$' -or $legId -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or $legId -match '(?i)(?:^|_)(?:5\.\d+)$' -or $title -match '(?i)\b(plugin|materials?|vfx|assets?|environment|\benv\b|sample|pack|props?|textures?|shaders?|animations?|sounds?|characters?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b') }
+                            if (-not $legIsUe) { $legIsUe = ($ueAppNames.ContainsKey($legId.ToLowerInvariant()) -or $legId -match '^UE[_-]?\d' -or $title -match '^\s*Unreal Engine\b' -or $legId -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or $legId -match '(?i)(?:^|_)(?:5\.\d+)$' -or $title -match '(?i)\b(plugin|materials?|vfx|environment|\benv\b|sample|textures?|shaders?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b') }
                             if (-not $legIsUe -and $ueMetaRoots.Count -gt 0) {
                                 foreach ($ueMetaRoot in $ueMetaRoots) {
                                     $ueMetaCandidate = Join-Path $ueMetaRoot "$legId.json"
                                     if (-not (Test-Path -LiteralPath $ueMetaCandidate -PathType Leaf)) { continue }
                                     try {
                                         $ueMetaJson = [System.IO.File]::ReadAllText($ueMetaCandidate) | ConvertFrom-Json -ErrorAction Stop
-                                        if ($ueMetaJson -and $ueMetaJson.metadata -and $ueMetaJson.metadata.PSObject.Properties["namespace"] -and ([string]$ueMetaJson.metadata.namespace) -eq 'ue') { $legIsUe = $true }
+                                        if ($ueMetaJson -and $ueMetaJson.metadata -and (Test-WmtLegendaryUeAsset -Namespace ([string]$ueMetaJson.metadata.namespace))) { $legIsUe = $true }
                                     }
                                     catch {}
                                     break
@@ -56925,6 +64133,26 @@ $script:InvokeWingetSearch = {
                                 try { if ($game.PSObject.Properties["IsInstalled"]) { $isInst = [bool]$game.IsInstalled } } catch {}
                                 $instVer = ""
                                 try { if ($game.PSObject.Properties["InstalledVersion"]) { $instVer = [string]$game.InstalledVersion } } catch {}
+                                # Older caches were built from `legendary list --json`,
+                                # which has no install state. installed.json is local
+                                # and authoritative; correct stale cache rows.
+                                $installedMap = Get-WmtSearchInstalledMap -Provider "legendary"
+                                $instKey = ([string]$game.Id).Trim().ToLowerInvariant()
+                                if ($installedMap.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($instKey)) {
+                                    if ($installedMap.ContainsKey($instKey)) {
+                                        if (-not $isInst) {
+                                            $isInst = $true
+                                            $instVer = [string]$installedMap[$instKey]
+                                        }
+                                        elseif ([string]::IsNullOrWhiteSpace($instVer)) {
+                                            $instVer = [string]$installedMap[$instKey]
+                                        }
+                                    }
+                                    elseif ($isInst) {
+                                        $isInst = $false
+                                        $instVer = ""
+                                    }
+                                }
                                 $latestVer = [string]$game.Version
                                 $availCol = if (-not [string]::IsNullOrWhiteSpace($latestVer)) { $latestVer } else { "-" }
                                 New-WmtPackageSearchResult -Source "legendary" -Name $title -Id ([string]$game.Id) -RemoteVersion $availCol -InstalledState $isInst -InstalledVersion $instVer
@@ -57119,7 +64347,7 @@ $btnWingetUpdateSel.Add_Click({
         Write-GuiLog "[Update] Cancelled by user after restart warning."
         return
     }
-    & $Script:StartWingetAction -ListItems $selected -ActionName "Update"
+    [void](& $Script:StartWingetAction -ListItems $selected -ActionName "Update")
 })
 
 function Get-WingetListedUpdateItems {
@@ -57136,8 +64364,8 @@ return @($lstWinget.Items | Where-Object {
 }
 
 function Invoke-WmtAutoInstallAvailableUpdates {
-if ($script:WmtAutoInstallActive -or $script:WingetActiveAction) {
-    Write-GuiLog "Auto install skipped because a package action is already running."
+if ($script:WmtAutoInstallActive -or $script:WingetActiveAction -or $script:WmtUpdateActionReserved) {
+    Write-GuiLog "Auto install skipped because a package action is already running or being prepared."
     return
 }
 
@@ -57152,11 +64380,31 @@ if ($listedItems.Count -eq 0) {
 
 # Global auto-install is the default. An explicitly saved per-provider Auto-update
 # value overrides it, so individual providers can opt in or out independently.
+# A provider that failed during this scan is excluded, but its failure must not
+# suppress eligible rows discovered by providers that completed successfully.
+$failedProviderKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+try {
+    if ($script:WmtScanProviderFailures) {
+        foreach ($failedProvider in @($script:WmtScanProviderFailures.Keys)) {
+            $failedProviderKey = Get-WmtCanonicalProviderKey -ProviderOrSource ([string]$failedProvider)
+            if (-not [string]::IsNullOrWhiteSpace($failedProviderKey)) { [void]$failedProviderKeys.Add($failedProviderKey) }
+        }
+    }
+}
+catch {}
+$excludedFailedProviderItems = 0
 $items = @($listedItems | Where-Object {
         $providerKey = Get-WmtProviderKeyForPackageSource -Source ([string]$_.Source)
+        if ($failedProviderKeys.Contains($providerKey)) {
+            $excludedFailedProviderItems++
+            return $false
+        }
         Get-WmtEffectiveProviderAutoUpdate -Settings $settings -ProviderKey $providerKey
     })
 if ($items.Count -eq 0) { return }
+if ($excludedFailedProviderItems -gt 0) {
+    Write-GuiLog "Auto install excluded $excludedFailedProviderItems update(s) from providers that failed during the scan."
+}
 
 # Filter for restart risks only; game providers are no longer excluded
 $restartRiskItems = @($items | Where-Object { Test-WingetRestartRiskItem $_ })
@@ -57181,9 +64429,27 @@ $actionItems = @(ConvertTo-WmtUpdateAllActionItems -Items $eligibleItems)
 if ($actionItems.Count -eq 0) { return }
 
 $script:WmtAutoInstallActive = $true
+$actionStarted = $false
+try {
+    # Automatic updates remain unattended: the preflight never terminates a
+    # process without user approval. It attempts blocked packages by default
+    # (the WinGet Auto/headless always-bypass setting) and skips them only when
+    # that setting is disabled.
+    $launcherResult = @(& $Script:StartWingetAction -ListItems $actionItems -ActionName "Update" -NonInteractive)
+    $actionStarted = @($launcherResult | Where-Object { $_ -is [bool] -and [bool]$_ }).Count -gt 0
+}
+catch {
+    $script:WmtAutoInstallActive = $false
+    Write-GuiLog "Auto install could not start: $($_.Exception.Message)"
+    return
+}
+if (-not $actionStarted) {
+    $script:WmtAutoInstallActive = $false
+    Write-GuiLog "Auto install stopped because no eligible updates could be started."
+    return
+}
 Write-GuiLog "Auto install starting $($eligibleItems.Count) available update(s)."
 Show-WmtBackgroundInstallNotification -Status Started -TotalCount $eligibleItems.Count
-& $Script:StartWingetAction -ListItems $actionItems -ActionName "Update"
 }
 
 function ConvertTo-WmtUpdateAllActionItems {
@@ -57229,7 +64495,7 @@ $btnWingetUpdateAll.Add_Click({
             return
         }
         $actionItems = @(ConvertTo-WmtUpdateAllActionItems -Items $items)
-        & $Script:StartWingetAction -ListItems $actionItems -ActionName "Update"
+        [void](& $Script:StartWingetAction -ListItems $actionItems -ActionName "Update")
     })
 }
 
@@ -57264,7 +64530,7 @@ function Invoke-WmtSelectedPackageInstalls {
     }
 
     if ($standardItems.Count -gt 0) {
-        & $Script:StartWingetAction -ListItems $standardItems.ToArray() -ActionName "Install"
+        [void](& $Script:StartWingetAction -ListItems $standardItems.ToArray() -ActionName "Install")
     }
 }
 
@@ -57298,7 +64564,7 @@ function Invoke-WmtSelectedPackageUninstalls {
     }
 
     if ($standardItems.Count -gt 0) {
-        & $Script:StartWingetAction -ListItems $standardItems.ToArray() -ActionName "Uninstall"
+        [void](& $Script:StartWingetAction -ListItems $standardItems.ToArray() -ActionName "Uninstall")
     }
 }
 
@@ -66629,11 +73895,27 @@ if (-not $known) {
     return
 }
 $isEnabled = [bool]$script:OptionalFeatureStateCache[$ButtonName]
+$pending = if ($script:OptionalFeaturePendingCache -and
+    $script:OptionalFeaturePendingCache.ContainsKey($ButtonName)) {
+    [string]$script:OptionalFeaturePendingCache[$ButtonName]
+} else { "" }
 $btn.Style = ($window.FindResource($(if ($isEnabled) { "AccentBtn" } else { "ActionBtn" })) -as [System.Windows.Style])
-$btn.ToolTip = if ($isEnabled) {
+$btn.ToolTip = if ($pending -eq "InstallPending") {
+    "Current state: Install pending restart. Click to undo; restart to finish enabling."
+} elseif ($pending -eq "EnablePending") {
+    "Current state: Enable pending restart. Click to undo; restart to finish enabling."
+} elseif ($pending -eq "UninstallPending") {
+    "Current state: Removal pending restart. Click to undo; restart to finish removing."
+} elseif ($pending -eq "DisablePending") {
+    "Current state: Disable pending restart. Click to undo; restart to finish disabling."
+} elseif ($isEnabled) {
     "Current state: Enabled. Click to disable; restart may be required."
 } else {
     "Current state: Disabled. Click to enable; restart may be required."
+}
+if ($script:OptionalFeatureUnknownCache -and
+    $script:OptionalFeatureUnknownCache.ContainsKey($ButtonName)) {
+    $btn.ToolTip += " WARNING: $($script:OptionalFeatureUnknownCache[$ButtonName])."
 }
 }
 function Switch-WindowsFeature($FeatureName, $DisplayName) {
@@ -66661,6 +73943,8 @@ $done = {
     $script:OptionalFeatureStateCache = @{}
     $script:OptionalFeatureUnavailableCache = @{}
     $script:OptionalFeatureProviderCache = @{}
+    $script:OptionalFeaturePendingCache = @{}
+    $script:OptionalFeatureUnknownCache = @{}
     Sync-WmtOptionalFeatureButtons
     Start-OptionalFeaturesBackgroundCheck
     Sync-WmtTweakOverlayHide
@@ -66673,20 +73957,45 @@ Invoke-WmtUiBackgroundCommand -Name ("Feature_" + $FeatureName) -Msg "Toggling $
         $cap = Get-WindowsCapability -Online -Name $providerName -ErrorAction Stop |
             Where-Object { $_.Name -eq $providerName } | Select-Object -First 1
         if (-not $cap) { throw "Cannot verify installed capability $dn; no changes were made." }
-        switch ([string]$cap.State) {
-            "Installed" {
+        $stateInfo = Get-WmtCapabilityStateInfo -State ([string]$cap.State)
+        if (-not $stateInfo.Known) {
+            Write-Output "Unrecognized capability state '$($cap.State)' for $dn; no changes were made."
+            return
+        }
+        if (-not $stateInfo.Action) {
+            $reason = if ($stateInfo.Reason) { $stateInfo.Reason } else { "Capability state '$($cap.State)' is not actionable" }
+            Write-Output "$reason for $dn; no changes were made."
+            return
+        }
+        # A pending install/removal is staged for the next restart. WMT shows
+        # the pending outcome and the next click reverses it instead of
+        # failing on a state Windows produces routinely.
+        $pendingNote = ""
+        if ($stateInfo.Pending -eq "InstallPending") { $pendingNote = " (install was pending restart)" }
+        elseif ($stateInfo.Pending -eq "UninstallPending") { $pendingNote = " (uninstall was pending restart)" }
+        if ($stateInfo.Action -eq "Remove") {
+            try {
                 Remove-WindowsCapability -Online -Name $providerName -ErrorAction Stop | Out-Null
-                Write-Output "Removed: $dn"
+                Write-Output "Removed: $dn$pendingNote"
             }
-            "NotPresent" {
+            catch {
+                if ($stateInfo.Pending) {
+                    throw "The install of $dn is pending a restart and could not be cancelled: $($_.Exception.Message) Restart Windows to finish the install, then toggle it again."
+                }
+                throw
+            }
+        }
+        else {
+            try {
                 Add-WindowsCapability -Online -Name $providerName -ErrorAction Stop | Out-Null
-                Write-Output "Installed: $dn"
+                Write-Output "Installed: $dn$pendingNote"
             }
-            "Staged" {
-                Add-WindowsCapability -Online -Name $providerName -ErrorAction Stop | Out-Null
-                Write-Output "Installed: $dn"
+            catch {
+                if ($stateInfo.Pending) {
+                    throw "The removal of $dn is pending a restart and could not be cancelled: $($_.Exception.Message) Restart Windows to finish the removal, then toggle it again."
+                }
+                throw
             }
-            default { throw "Unrecognized capability state '$($cap.State)' for $dn; no changes were made." }
         }
         return
     }
@@ -66694,7 +74003,8 @@ Invoke-WmtUiBackgroundCommand -Name ("Feature_" + $FeatureName) -Msg "Toggling $
     $state = $null
     if (Get-Command Get-WindowsOptionalFeature -ErrorAction SilentlyContinue) {
         try {
-            $feature = Get-WindowsOptionalFeature -Online -FeatureName $fn -ErrorAction Stop
+            $feature = Get-WindowsOptionalFeature -Online -FeatureName $fn -ErrorAction Stop |
+                Select-Object -First 1
             if ($feature) { $state = [string]$feature.State }
         }
         catch { Write-Output "PowerShell state lookup failed; checking DISM before any change." }
@@ -66702,33 +74012,52 @@ Invoke-WmtUiBackgroundCommand -Name ("Feature_" + $FeatureName) -Msg "Toggling $
     if (-not $state) {
         $featureInfo = Invoke-WmtCliText -FilePath "dism" -Arguments "/Online /Get-FeatureInfo /FeatureName:$fn" -TimeoutMs 30000
         if ($global:LASTEXITCODE -ne 0 -or
-            $featureInfo -notmatch '(?im)^\s*State\s*:\s*(Enabled|Disabled(?:\s+with\s+Payload\s+Removed)?)\s*$') {
+            $featureInfo -notmatch '(?im)^\s*State\s*:\s*(Enabled|Enable\s*Pending|Disable\s*Pending|Disabled(?:\s*With\s*Payload\s*Removed)?|Superseded|PartiallyInstalled)\s*$') {
             throw "Cannot verify the current state of $dn using DISM; no changes were made."
         }
         $state = [string]$Matches[1]
     }
-    if ($state -notmatch '^(Enabled|Disabled|DisabledWithPayloadRemoved|Disabled with Payload Removed)$') {
-        throw "Unrecognized feature state '$state' for $dn; no changes were made."
+    $stateInfo = Get-WmtOptionalFeatureStateInfo -State $state
+    if (-not $stateInfo.Known) {
+        Write-Output "Unrecognized feature state '$state' for $dn; no changes were made."
+        return
     }
-    $disable = ($state -eq "Enabled")
-    $cmdlet = if ($disable) { "Disable-WindowsOptionalFeature" } else { "Enable-WindowsOptionalFeature" }
-    if (Get-Command $cmdlet -ErrorAction SilentlyContinue) {
-        if ($disable) {
-            Disable-WindowsOptionalFeature -Online -FeatureName $fn -NoRestart -ErrorAction Stop | Out-Null
+    if (-not $stateInfo.Action) {
+        $reason = if ($stateInfo.Reason) { $stateInfo.Reason } else { "Feature state '$state' is not actionable" }
+        Write-Output "$reason for $dn; no changes were made."
+        return
+    }
+    $disable = ($stateInfo.Action -eq "Disable")
+    $pendingNote = ""
+    if ($stateInfo.Pending -eq "EnablePending") { $pendingNote = " (enable was pending restart)" }
+    elseif ($stateInfo.Pending -eq "DisablePending") { $pendingNote = " (disable was pending restart)" }
+    try {
+        $cmdlet = if ($disable) { "Disable-WindowsOptionalFeature" } else { "Enable-WindowsOptionalFeature" }
+        if (Get-Command $cmdlet -ErrorAction SilentlyContinue) {
+            if ($disable) {
+                Disable-WindowsOptionalFeature -Online -FeatureName $fn -NoRestart -ErrorAction Stop | Out-Null
+            } else {
+                Enable-WindowsOptionalFeature -Online -FeatureName $fn -All -NoRestart -ErrorAction Stop | Out-Null
+            }
         } else {
-            Enable-WindowsOptionalFeature -Online -FeatureName $fn -All -NoRestart -ErrorAction Stop | Out-Null
-        }
-    } else {
-        # Query must have succeeded before fallback; execution must also succeed.
-        $a = if ($disable) { @("/Online", "/Disable-Feature", "/FeatureName:$fn", "/NoRestart") } else {
-            @("/Online", "/Enable-Feature", "/FeatureName:$fn", "/All", "/NoRestart")
-        }
-        & dism.exe @a | Out-Null
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
-            throw "DISM could not change $dn (exit code $LASTEXITCODE)."
+            # Query must have succeeded before fallback; execution must also succeed.
+            $a = if ($disable) { @("/Online", "/Disable-Feature", "/FeatureName:$fn", "/NoRestart") } else {
+                @("/Online", "/Enable-Feature", "/FeatureName:$fn", "/All", "/NoRestart")
+            }
+            & dism.exe @a | Out-Null
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
+                throw "DISM could not change $dn (exit code $LASTEXITCODE)."
+            }
         }
     }
-    Write-Output "$(if ($disable) { 'Disabled' } else { 'Enabled' }): $dn"
+    catch {
+        if ($stateInfo.Pending) {
+            $pendingAction = if ($stateInfo.Pending -eq "EnablePending") { "enable" } else { "disable" }
+            throw "The $pendingAction of $dn is pending a restart and could not be cancelled: $($_.Exception.Message) Restart Windows to finish the change, then toggle it again."
+        }
+        throw
+    }
+    Write-Output "$(if ($disable) { 'Disabled' } else { 'Enabled' }): $dn$pendingNote"
 } -ArgumentList $FeatureName, $DisplayName, $kind, $targetName -OnComplete $done | Out-Null
 }
 
@@ -66826,7 +74155,10 @@ function Invoke-WmtWindowsUpdatePreset {
     Invoke-WmtUiBackgroundCommand -Name $Name -Msg $Message -ArgumentList $arguments -OnComplete $completed -Sb {
         param([string]$ChangesJson, [string]$DesiredStartupType, [bool]$DesiredRunning)
 
-        $changes = @(ConvertFrom-Json -InputObject $ChangesJson -ErrorAction Stop)
+        # Do not wrap this in @(): Windows PowerShell 5.1 emits a top-level
+        # JSON array as a single object, which made every change property an
+        # array (for example Action became 'Set Set Set').
+        $changes = ConvertFrom-Json -InputObject $ChangesJson -ErrorAction Stop
         $snapshots = [System.Collections.Generic.List[object]]::new()
         $rollbackErrors = [System.Collections.Generic.List[string]]::new()
         $service = Get-Service -Name 'wuauserv' -ErrorAction Stop
@@ -68104,6 +75436,17 @@ $steamCacheFile = Join-Path $dataPath "steam_library.json"
 
 $gogInstalledIds = [System.Collections.Generic.List[string]]::new()
 $gogPendingIds = [System.Collections.Generic.List[string]]::new()
+# GOG installs are not limited to what WMT installed: the GOG registry and
+# Heroic's library are consulted too, so Your Library and the package search
+# report the same installed state.
+$gogInstalledVersions = @{}
+try {
+    $gogInstalledVersions = Get-WmtGogInstalledMap -TrackerPath (Get-WmtGogdlInstallMapPath)
+    foreach ($gogId in @($gogInstalledVersions.Keys)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$gogId)) { [void]$gogInstalledIds.Add([string]$gogId) }
+    }
+}
+catch {}
 try {
     $trackedGog = Get-WmtGogdlInstallMap
     foreach ($trackedId in @($trackedGog.Keys)) {
@@ -68113,7 +75456,7 @@ try {
             [void]$gogPendingIds.Add($idText)
         }
         elseif (-not [string]::IsNullOrWhiteSpace((Get-WmtGogdlTrackedInstallPath -Id $idText))) {
-            [void]$gogInstalledIds.Add($idText)
+            if (-not $gogInstalledIds.Contains($idText)) { [void]$gogInstalledIds.Add($idText) }
         }
     }
 }
@@ -68121,7 +75464,7 @@ catch {}
 
 $ps = New-WmtPooledPowerShell
 [void]$ps.AddScript({
-        param($LegCacheFile, $GogCacheFile, $SteamCacheFile, $GogInstalledIds, $GogPendingIds)
+        param($LegCacheFile, $GogCacheFile, $SteamCacheFile, $GogInstalledIds, $GogPendingIds, $GogInstalledVersions)
 
         $all = [System.Collections.Generic.List[object]]::new()
 
@@ -68196,7 +75539,7 @@ $ps = New-WmtPooledPowerShell
                                 $uePlatformAssets = @($platformProp.Value.PSObject.Properties | ForEach-Object { $_.Value })
                             }
                             foreach ($asset in @($uePlatformAssets)) {
-                                if (([string]$asset.namespace) -eq 'ue') {
+                                if (Test-WmtLegendaryUeAsset -Namespace ([string]$asset.namespace) -BuildVersion ([string]$asset.build_version)) {
                                     $ueKey = ([string]$asset.app_name).Trim().ToLowerInvariant()
                                     if ($ueKey) { $ueAppNames[$ueKey] = $true }
                                 }
@@ -68229,14 +75572,14 @@ $ps = New-WmtPooledPowerShell
                     # a text-parsed cache does not veto the other sources.
                     $legIsUe = $false
                     try { if ($game.PSObject.Properties["IsUe"]) { $legIsUe = [bool]$game.IsUe } } catch {}
-                    if (-not $legIsUe) { $legIsUe = ($ueAppNames.ContainsKey($legId.ToLowerInvariant()) -or $legId -match '^UE[_-]?\d' -or $title -match '^\s*Unreal Engine\b' -or $legId -match '^[0-9a-fA-F]{32}$' -or $legId -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or $legId -match '(?i)(?:^|_)(?:5\.\d+)$' -or $title -match '(?i)\b(plugin|materials?|vfx|assets?|environment|\benv\b|sample|pack|props?|textures?|shaders?|animations?|sounds?|characters?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b') }
+                    if (-not $legIsUe) { $legIsUe = ($ueAppNames.ContainsKey($legId.ToLowerInvariant()) -or $legId -match '^UE[_-]?\d' -or $title -match '^\s*Unreal Engine\b' -or $legId -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or $legId -match '(?i)(?:^|_)(?:5\.\d+)$' -or $title -match '(?i)\b(plugin|materials?|vfx|environment|\benv\b|sample|textures?|shaders?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b') }
                     if (-not $legIsUe -and $ueMetaRoots.Count -gt 0) {
                         foreach ($ueMetaRoot in $ueMetaRoots) {
                             $ueMetaCandidate = Join-Path $ueMetaRoot "$legId.json"
                             if (-not (Test-Path -LiteralPath $ueMetaCandidate -PathType Leaf)) { continue }
                             try {
                                 $ueMetaJson = [System.IO.File]::ReadAllText($ueMetaCandidate) | ConvertFrom-Json -ErrorAction Stop
-                                if ($ueMetaJson -and $ueMetaJson.metadata -and $ueMetaJson.metadata.PSObject.Properties["namespace"] -and ([string]$ueMetaJson.metadata.namespace) -eq 'ue') { $legIsUe = $true }
+                                if ($ueMetaJson -and $ueMetaJson.metadata -and (Test-WmtLegendaryUeAsset -Namespace ([string]$ueMetaJson.metadata.namespace))) { $legIsUe = $true }
                             }
                             catch {}
                             break
@@ -68282,11 +75625,15 @@ $ps = New-WmtPooledPowerShell
                     $gameId = [string]$game.Id
                     $isInstalled = ($GogInstalledIds -contains $gameId)
                     $isPending = (-not $isInstalled -and ($GogPendingIds -contains $gameId))
+                    $gogVersion = ""
+                    if ($isInstalled -and $GogInstalledVersions) {
+                        try { $gogVersion = ([string]$GogInstalledVersions[$gameId]).Trim() } catch {}
+                    }
                     $all.Add([PSCustomObject]@{
                             Source      = "GOG"
                             Name        = $title
                             Id          = $gameId
-                            Version     = if ($isInstalled) { "Installed" } elseif ($isPending) { "Downloading" } else { "Owned" }
+                            Version     = if ($isInstalled) { if ([string]::IsNullOrWhiteSpace($gogVersion)) { "Installed" } else { $gogVersion } } elseif ($isPending) { "Downloading" } else { "Owned" }
                             Available   = [string]$game.Version
                             IsInstalled = $isInstalled
                             IsPending   = $isPending
@@ -68306,7 +75653,7 @@ $ps = New-WmtPooledPowerShell
 
         Write-Output "COUNT:$($all.Count)"
         foreach ($item in $all) { Write-Output $item }
-    }).AddArgument($legCacheFile).AddArgument($gogCacheFile).AddArgument($steamCacheFile).AddArgument($gogInstalledIds.ToArray()).AddArgument($gogPendingIds.ToArray())
+    }).AddArgument($legCacheFile).AddArgument($gogCacheFile).AddArgument($steamCacheFile).AddArgument($gogInstalledIds.ToArray()).AddArgument($gogPendingIds.ToArray()).AddArgument($gogInstalledVersions)
 
 $script:WmtLibraryScanRunspace = $ps
 $script:WmtLibraryScanAsyncResult = $ps.BeginInvoke()
@@ -71894,6 +79241,23 @@ try {
             $script:WmtTweakLoadError = ""
             Set-TweakStatesLoadingOverlay -Visible $true
             if ($retryTweaks) {
+                # A replacement must not race the old completion callback.
+                # Unregister its monitor first, stop its timeout, then detach
+                # and clear the old worker before starting the replacement.
+                try { Unregister-WmtUiPollOperation -Name "TweakStatesLoad" } catch {}
+                if ($script:TweakStatesBgTimeout) {
+                    try { $script:TweakStatesBgTimeout.Stop() } catch {}
+                    $script:TweakStatesBgTimeout = $null
+                }
+                $oldTweakPs = $script:TweakStatesBgPS
+                $oldTweakAsync = $script:TweakStatesBgAsync
+                $script:TweakStatesBgPS = $null
+                $script:TweakStatesBgAsync = $null
+                if ($oldTweakPs) {
+                    try { Stop-WmtPowerShellInvocationAsync -PowerShell $oldTweakPs -Invocation $oldTweakAsync -Name "Tweak state preload retry" } catch {
+                        try { Start-WmtPowerShellCleanupDetached -PowerShell $oldTweakPs -Invocation $oldTweakAsync -Name "Tweak state preload retry" } catch {}
+                    }
+                }
                 $script:TweakStatesBgStarted = $false
                 $script:TweakButtonStatesCache = $null
                 $script:TweakNonRegDataCache = $null
@@ -71917,11 +79281,14 @@ try {
                     }
                 }
                 $script:OptionalFeaturesCheckStarted = $false
-                $script:OptionalFeatureStateCache = @{}
-                Sync-WmtOptionalFeatureButtons
+                # Keep the last verified state/provider/pending snapshot as the
+                # fallback for an unfamiliar servicing state. A successful new
+                # scan replaces these maps, while a failed scan remains
+                # fail-closed because OptionalFeaturesReady stays false.
                 $script:OptionalFeaturesReady = $false
                 $script:OptionalFeatureUnavailableCache = @{}
-                $script:OptionalFeatureProviderCache = @{}
+                $script:OptionalFeatureUnknownCache = @{}
+                Sync-WmtOptionalFeatureButtons
                 Start-OptionalFeaturesBackgroundCheck
             }
             Sync-WmtQuickFindStateAvailability
@@ -72496,6 +79863,126 @@ function Sync-WmtOptionalFeatureButtons {
 # Prevent toggles before feature states are known.
 Sync-WmtOptionalFeatureButtons
 
+# Validate an optional-feature scan result before it is trusted. Every mapped
+# feature must be classified exactly once as a verified state, unavailable
+# package, or unrecognized current state. A pending state may only be reported
+# for a feature that also has a matching verified state.
+function Test-WmtOptionalFeatureScanResult {
+param(
+    $Result,
+    [string[]]$ValidButtons = @()
+)
+if ($Result -isnot [System.Collections.IDictionary] -or
+    $Result.States -isnot [System.Collections.IDictionary] -or
+    $Result.Unavailable -isnot [System.Collections.IDictionary] -or
+    $Result.Providers -isnot [System.Collections.IDictionary] -or
+    $Result.Pending -isnot [System.Collections.IDictionary] -or
+    $Result.Unknown -isnot [System.Collections.IDictionary]) {
+    throw "Scan result type is invalid."
+}
+foreach ($button in $Result.States.Keys) {
+    if ($button -notin $ValidButtons -or $Result.Providers.ContainsKey($button) -eq $false) {
+        throw "Scan returned an unrecognized or providerless feature."
+    }
+    if ($Result.States[$button] -isnot [bool]) {
+        throw "Scan returned an invalid feature state."
+    }
+    $provider = $Result.Providers[$button]
+    if ($provider -isnot [System.Collections.IDictionary] -or
+        -not $provider.Contains('Type') -or -not $provider.Contains('Name') -or
+        [string]$provider['Type'] -notin @("Feature", "Capability") -or
+        [string]::IsNullOrWhiteSpace([string]$provider['Name'])) {
+        throw "Scan returned an invalid feature provider."
+    }
+}
+foreach ($button in $Result.Unavailable.Keys) {
+    if ($button -notin $ValidButtons -or $Result.States.ContainsKey($button) -or
+        $Result.Unknown.ContainsKey($button) -or
+        [string]::IsNullOrWhiteSpace([string]$Result.Unavailable[$button])) {
+        throw "Scan returned contradictory or unknown feature data."
+    }
+}
+foreach ($button in $Result.Unknown.Keys) {
+    if ($button -notin $ValidButtons -or $Result.States.ContainsKey($button) -or
+        $Result.Unavailable.ContainsKey($button) -or
+        [string]::IsNullOrWhiteSpace([string]$Result.Unknown[$button])) {
+        throw "Scan returned contradictory unrecognized-state data."
+    }
+}
+foreach ($button in $Result.Pending.Keys) {
+    if ($button -notin $ValidButtons -or -not $Result.States.ContainsKey($button) -or
+        $Result.Unavailable.ContainsKey($button) -or $Result.Unknown.ContainsKey($button)) {
+        throw "Scan returned contradictory pending-state data."
+    }
+    $pendingState = [string]$Result.Pending[$button]
+    $expectedEnabled = switch ($pendingState) {
+        "InstallPending" { $true }
+        "EnablePending" { $true }
+        "UninstallPending" { $false }
+        "DisablePending" { $false }
+        default { $null }
+    }
+    if ($null -eq $expectedEnabled) {
+        throw "Scan returned an unknown pending-state marker '$pendingState'."
+    }
+    if ([bool]$Result.States[$button] -ne $expectedEnabled) {
+        throw "Scan returned a pending state that contradicts the displayed outcome."
+    }
+}
+if (($Result.States.Count + $Result.Unavailable.Count + $Result.Unknown.Count) -ne $ValidButtons.Count -or
+    $Result.Providers.Count -ne $Result.States.Count) {
+    throw "Only $($Result.States.Count + $Result.Unavailable.Count + $Result.Unknown.Count) / $($ValidButtons.Count) features were classified."
+}
+return $true
+}
+
+# Merge an unfamiliar current state with the last verified snapshot. The
+# toggle worker always re-queries Windows before changing anything, so a
+# retained state is safe to display while the warning remains visible in the
+# activity log. Without a prior snapshot, the feature remains unavailable.
+function Merge-WmtOptionalFeatureScanResult {
+param(
+    $Result,
+    $PreviousStates,
+    $PreviousProviders,
+    $PreviousPending
+)
+$states = @{}
+$providers = @{}
+$unavailable = @{}
+$pending = @{}
+$unknown = @{}
+foreach ($button in $Result.States.Keys) {
+    $states[[string]$button] = $Result.States[$button]
+}
+foreach ($button in $Result.Providers.Keys) {
+    $providers[[string]$button] = $Result.Providers[$button]
+}
+foreach ($button in $Result.Unavailable.Keys) {
+    $unavailable[[string]$button] = $Result.Unavailable[$button]
+}
+foreach ($button in $Result.Pending.Keys) {
+    $pending[[string]$button] = $Result.Pending[$button]
+}
+foreach ($button in $Result.Unknown.Keys) {
+    $key = [string]$button
+    $unknown[$key] = $Result.Unknown[$button]
+    if ($PreviousStates -is [System.Collections.IDictionary] -and
+        $PreviousProviders -is [System.Collections.IDictionary] -and
+        $PreviousStates.ContainsKey($key) -and $PreviousProviders.ContainsKey($key)) {
+        $states[$key] = $PreviousStates[$key]
+        $providers[$key] = $PreviousProviders[$key]
+        if ($PreviousPending -is [System.Collections.IDictionary] -and $PreviousPending.ContainsKey($key)) {
+            $pending[$key] = $PreviousPending[$key]
+        }
+    }
+    else {
+        $unavailable[$key] = [string]$Result.Unknown[$button]
+    }
+}
+return @{ States = $states; Providers = $providers; Unavailable = $unavailable; Pending = $pending; Unknown = $unknown }
+}
+
 function Start-OptionalFeaturesBackgroundCheck {
 # One bulk feature query and (where available) one bulk capability query.
 # Neither the scan nor its retry ever executes OS queries on the WPF thread.
@@ -72526,11 +80013,16 @@ catch {
     Sync-WmtTweakOverlayHide
     return
 }
+$async = $null
+$monitorRegistered = $false
+try {
 [void]$ps.AddScript({
     param($map)
     $states = @{}
     $providers = @{}
     $unavailable = @{}
+    $pending = @{}
+    $unknown = @{}
     $featureStates = @{}
     $featuresEnumerated = $false
 
@@ -72577,13 +80069,20 @@ catch {
     foreach ($name in $featureStates.Keys) {
         $button = [string]$map[$name]
         $state = [string]$featureStates[$name]
-        switch -Regex ($state) {
-            '^Enabled$' { $states[$button] = $true; break }
-            '^(Disabled|DisabledWithPayloadRemoved|Disabled with Payload Removed)$' {
-                $states[$button] = $false; break
-            }
-            default { throw "Unrecognized state '$state' returned for $name; scan cannot be trusted." }
+        $stateInfo = Get-WmtOptionalFeatureStateInfo -State $state
+        if (-not $stateInfo.Known) {
+            # Keep the classification separate from unsupported features. The
+            # UI can retain the last verified state for this button when one
+            # exists, while still logging the unfamiliar current state.
+            $unknown[$button] = "Unrecognized feature state '$state' for $name"
+            continue
         }
+        if (-not $stateInfo.Action) {
+            $unavailable[$button] = "$($stateInfo.Reason) for $name"
+            continue
+        }
+        $states[$button] = [bool]$stateInfo.Enabled
+        if ($stateInfo.Pending) { $pending[$button] = [string]$stateInfo.Pending }
         $providers[$button] = @{ Type = "Feature"; Name = $name }
     }
 
@@ -72596,7 +80095,9 @@ catch {
         "QuickAssist" = "App.Support.QuickAssist~~~~"
         "XpsViewer" = "XPS.Viewer~~~~"
     }
-    $needCapabilities = @($capabilityPrefixes.Keys | Where-Object { -not $states.ContainsKey([string]$map[$_]) })
+    $needCapabilities = @($capabilityPrefixes.Keys | Where-Object {
+        $map.ContainsKey($_) -and -not $states.ContainsKey([string]$map[$_])
+    })
     if ($needCapabilities.Count -gt 0) {
         if (-not (Get-Command Get-WindowsCapability -ErrorAction SilentlyContinue)) {
             throw "Cannot enumerate Windows capabilities for $($needCapabilities -join ', ')."
@@ -72609,13 +80110,28 @@ catch {
                 Select-Object -First 1
             if (-not $cap) { continue }
             $btn = [string]$map[$name]
-            switch ([string]$cap.State) {
-                "Installed" { $states[$btn] = $true }
-                "NotPresent" { $states[$btn] = $false }
-                "Staged" { $states[$btn] = $false }
-                default { throw "Unrecognized capability state '$($cap.State)' for $name." }
+            $capState = [string]$cap.State
+            $stateInfo = Get-WmtCapabilityStateInfo -State $capState
+            if (-not $stateInfo.Known) {
+                # Keep the rest of the scan usable instead of failing it. A
+                # capability fallback takes precedence over an unknown state
+                # reported by the optional-feature inventory.
+                $unavailable.Remove($btn)
+                $unknown[$btn] = "Unrecognized capability state '$capState' for $name"
             }
-            $providers[$btn] = @{ Type = "Capability"; Name = [string]$cap.Name }
+            elseif (-not $stateInfo.Action) {
+                $unavailable[$btn] = "$($stateInfo.Reason) for $name"
+                $unknown.Remove($btn)
+            }
+            else {
+                # Pending states show the outcome Windows will apply after the
+                # next restart and stay toggleable.
+                $unavailable.Remove($btn)
+                $unknown.Remove($btn)
+                $states[$btn] = [bool]$stateInfo.Enabled
+                if ($stateInfo.Pending) { $pending[$btn] = [string]$stateInfo.Pending }
+                $providers[$btn] = @{ Type = "Capability"; Name = [string]$cap.Name }
+            }
         }
     }
 
@@ -72623,70 +80139,54 @@ catch {
     # present on this OS. It is not a disabled state and cannot be toggled.
     foreach ($name in $map.Keys) {
         $button = [string]$map[$name]
-        if (-not $states.ContainsKey($button)) {
+        if (-not $states.ContainsKey($button) -and
+            -not $unavailable.ContainsKey($button) -and
+            -not $unknown.ContainsKey($button)) {
             $unavailable[$button] = "Unsupported / not present on this Windows build"
         }
     }
-    if (($states.Count + $unavailable.Count) -ne $map.Count -or
+    if (($states.Count + $unavailable.Count + $unknown.Count) -ne $map.Count -or
         $providers.Count -ne $states.Count) {
-        throw "Optional-feature scan incomplete: $($states.Count) states, $($unavailable.Count) unsupported of $($map.Count)."
+        throw "Optional-feature scan incomplete: $($states.Count) states, $($unavailable.Count) unsupported, $($unknown.Count) unrecognized of $($map.Count)."
     }
-    return @{ States = $states; Providers = $providers; Unavailable = $unavailable }
+    return @{ States = $states; Providers = $providers; Unavailable = $unavailable; Pending = $pending; Unknown = $unknown }
 })
 [void]$ps.AddArgument($featureMap)
-$async = $null
-try { $async = $ps.BeginInvoke() }
-catch { try { Write-GuiLog "[Optional Features] Background query failed to start: $($_.Exception.Message)." } catch {} }
-if ($null -eq $async) {
-    try { $ps.Dispose() } catch {}
-    $script:OptionalFeaturesCheckStarted = $false
-    $script:OptionalFeaturesReady = $false
-    Show-TweakStatesLoadError -Message "Optional-feature scan could not start. Click Retry."
-    Sync-WmtTweakOverlayHide
-    return
-}
-$script:FeaturesCheckAsync = $async
-$script:FeaturesCheckPS = $ps
+$async = $ps.BeginInvoke()
+if ($null -eq $async) { throw "Optional-feature background query returned no invocation handle." }
 $script:FeaturesCheckTimer = $null
 Register-WmtUiPollOperation -Name "OptionalFeaturesCheck" -IntervalMs 1000 -TestComplete { $false } -OnTick {
     if ($script:FeaturesCheckAsync -and $script:FeaturesCheckAsync.IsCompleted) {
         Unregister-WmtUiPollOperation -Name "OptionalFeaturesCheck"
         $script:OptionalFeaturesReady = $false
-        $script:OptionalFeatureStateCache = @{}
-        $script:OptionalFeatureUnavailableCache = @{}
-        $script:OptionalFeatureProviderCache = @{}
         $scanError = ""
         try {
             $raw = $script:FeaturesCheckPS.EndInvoke($script:FeaturesCheckAsync)
             if (-not $raw -or $raw.Count -ne 1) { throw "Scan returned no complete result." }
             $result = $raw[0]
-            if ($result -isnot [System.Collections.IDictionary] -or
-                $result.States -isnot [System.Collections.IDictionary] -or
-                $result.Unavailable -isnot [System.Collections.IDictionary] -or
-                $result.Providers -isnot [System.Collections.IDictionary]) {
-                throw "Scan result type is invalid."
-            }
             $valid = @($script:OptionalFeaturesMap.Values)
-            foreach ($button in $result.States.Keys) {
-                if ($button -notin $valid -or $result.Providers.ContainsKey($button) -eq $false) {
-                    throw "Scan returned an unrecognized or providerless feature."
-                }
-            }
-            foreach ($button in $result.Unavailable.Keys) {
-                if ($button -notin $valid -or $result.States.ContainsKey($button)) {
-                    throw "Scan returned contradictory or unknown feature data."
-                }
-            }
-            if (($result.States.Count + $result.Unavailable.Count) -ne $valid.Count -or
-                $result.Providers.Count -ne $result.States.Count) {
-                throw "Only $($result.States.Count + $result.Unavailable.Count) / $($valid.Count) features were classified."
-            }
-            $script:OptionalFeatureStateCache = $result.States
-            $script:OptionalFeatureUnavailableCache = $result.Unavailable
-            $script:OptionalFeatureProviderCache = $result.Providers
+            [void](Test-WmtOptionalFeatureScanResult -Result $result -ValidButtons $valid)
+            $resolved = Merge-WmtOptionalFeatureScanResult -Result $result `
+                -PreviousStates $script:OptionalFeatureStateCache `
+                -PreviousProviders $script:OptionalFeatureProviderCache `
+                -PreviousPending $script:OptionalFeaturePendingCache
+            $script:OptionalFeatureStateCache = $resolved.States
+            $script:OptionalFeatureUnavailableCache = $resolved.Unavailable
+            $script:OptionalFeatureProviderCache = $resolved.Providers
+            $script:OptionalFeaturePendingCache = $resolved.Pending
+            $script:OptionalFeatureUnknownCache = $resolved.Unknown
             $script:OptionalFeaturesReady = $true
+            $script:OptionalFeaturesCheckStarted = $false
             try {
-                Write-GuiLog "[Optional Features] Verified $($result.States.Count) states; $($result.Unavailable.Count) not available on this Windows build."
+                Write-GuiLog "[Optional Features] Verified $($result.States.Count) current states; $($resolved.Unavailable.Count) not available; $($result.Unknown.Count) unrecognized."
+                foreach ($button in $result.Unknown.Keys) {
+                    $disposition = if ($resolved.States.ContainsKey($button)) {
+                        "last verified state retained"
+                    } else {
+                        "control remains unavailable"
+                    }
+                    Write-GuiLog "[Optional Features] WARNING: $($result.Unknown[$button]); $disposition."
+                }
             } catch {}
         }
         catch {
@@ -72709,6 +80209,9 @@ Register-WmtUiPollOperation -Name "OptionalFeaturesCheck" -IntervalMs 1000 -Test
         Sync-WmtQuickFindStateAvailability
     }
 } | Out-Null
+$monitorRegistered = $true
+$script:FeaturesCheckAsync = $async
+$script:FeaturesCheckPS = $ps
 $script:FeaturesCheckTimeout = [System.Windows.Threading.DispatcherTimer]::new()
 $script:FeaturesCheckTimeout.Interval = [TimeSpan]::FromSeconds(150)
 $script:FeaturesCheckTimeout.Add_Tick({
@@ -72725,6 +80228,8 @@ $script:FeaturesCheckTimeout.Add_Tick({
     $script:OptionalFeatureStateCache = @{}
     $script:OptionalFeatureUnavailableCache = @{}
     $script:OptionalFeatureProviderCache = @{}
+    $script:OptionalFeaturePendingCache = @{}
+    $script:OptionalFeatureUnknownCache = @{}
     Sync-WmtOptionalFeatureButtons
     try { Stop-WmtPowerShellInvocationAsync -PowerShell $timedOutPs -Invocation $timedOutAsync -Name "Optional feature detection timeout" } catch {
         try { Start-WmtPowerShellCleanupDetached -PowerShell $timedOutPs -Invocation $timedOutAsync -Name "Optional feature detection timeout" } catch {}
@@ -72733,6 +80238,46 @@ $script:FeaturesCheckTimeout.Add_Tick({
     Sync-WmtQuickFindStateAvailability
 })
 $script:FeaturesCheckTimeout.Start()
+}
+catch {
+    $setupError = $_.Exception.Message
+    if ([string]::IsNullOrWhiteSpace($setupError)) { $setupError = "Unknown optional-feature worker setup error." }
+    try { Write-GuiLog "[Optional Features] Background worker setup failed: $setupError" } catch {}
+
+    $script:OptionalFeaturesCheckStarted = $false
+    $script:OptionalFeaturesReady = $false
+    if ($monitorRegistered) {
+        try { Unregister-WmtUiPollOperation -Name "OptionalFeaturesCheck" } catch {}
+    }
+    if ($script:FeaturesCheckTimeout) {
+        try { $script:FeaturesCheckTimeout.Stop() } catch {}
+        $script:FeaturesCheckTimeout = $null
+    }
+    # Only clear shared handles when they still refer to this setup attempt.
+    # A duplicate-monitor failure must not orphan a different live worker.
+    try {
+        if ($script:FeaturesCheckPS -and [object]::ReferenceEquals($script:FeaturesCheckPS, $ps)) {
+            $script:FeaturesCheckPS = $null
+        }
+        if ($script:FeaturesCheckAsync -and [object]::ReferenceEquals($script:FeaturesCheckAsync, $async)) {
+            $script:FeaturesCheckAsync = $null
+        }
+    }
+    catch {}
+    if ($ps) {
+        if ($async) {
+            try { Stop-WmtPowerShellInvocationAsync -PowerShell $ps -Invocation $async -Name "Optional feature setup rollback" } catch {
+                try { Start-WmtPowerShellCleanupDetached -PowerShell $ps -Invocation $async -Name "Optional feature setup rollback" } catch {}
+            }
+        }
+        else {
+            try { $ps.Dispose() } catch {}
+        }
+    }
+    Show-TweakStatesLoadError -Message "Optional-feature scan could not start: $setupError. Click Retry."
+    Sync-WmtTweakOverlayHide
+    return
+}
 }
 
 $onMainWindowContentRendered = {
@@ -73249,30 +80794,11 @@ try {
                                         $installedRecord = if ([string]::IsNullOrWhiteSpace($gameId)) { $null } else { $installedByApp[$gameId.ToLowerInvariant()] }
                                         $isInstalled = ($null -ne $installedRecord)
                                         $installedVer = if ($installedRecord) { [string]$installedRecord.Version } else { "" }
-                                        $latestVer = [string]$game.app_version
+                                        $latestVer = Get-WmtLegendaryGameVersion -Game $game
                                         if ($isInstalled -and [string]::IsNullOrWhiteSpace($installedVer)) { $installedVer = $latestVer }
                                         # Tag UE/Fab assets from the JSON namespace data
                                         # (asset_infos per platform, or the metadata blob).
-                                        $legIsUe = [bool]$game.is_ue
-                                        try {
-                                            if ($game.PSObject.Properties["asset_infos"] -and $game.asset_infos) {
-                                                foreach ($aiProp in @($game.asset_infos.PSObject.Properties)) {
-                                                    # Object form: read .namespace directly. String form:
-                                                    # legendary serializes GameAsset objects via str() (json
-                                                    # default=str), so the value arrives as a Python repr - match
-                                                    # the namespace field inside that text instead.
-                                                    if ($aiProp.Value -is [string]) {
-                                                        if ($aiProp.Value -match "(?i)namespace\s*=\s*'ue'") { $legIsUe = $true; break }
-                                                    }
-                                                    elseif (([string]$aiProp.Value.namespace) -eq 'ue') { $legIsUe = $true; break }
-                                                }
-                                            }
-                                        } catch {}
-                                        if (-not $legIsUe) {
-                                            try {
-                                                if ($game.PSObject.Properties["metadata"] -and $game.metadata -and $game.metadata.PSObject.Properties["namespace"] -and ([string]$game.metadata.namespace) -eq 'ue') { $legIsUe = $true }
-                                            } catch {}
-                                        }
+                                        $legIsUe = Test-WmtLegendaryGameIsUe -Game $game -BuildVersion $latestVer
                                         $result.Add([PSCustomObject]@{
                                                 Provider         = "legendary"
                                                 Title            = $title
@@ -73319,7 +80845,7 @@ try {
                                             $uePlatformAssets = @($platformProp.Value.PSObject.Properties | ForEach-Object { $_.Value })
                                         }
                                         foreach ($asset in @($uePlatformAssets)) {
-                                            if (([string]$asset.namespace) -eq 'ue') {
+                                            if (Test-WmtLegendaryUeAsset -Namespace ([string]$asset.namespace) -BuildVersion ([string]$asset.build_version)) {
                                                 $ueKey = ([string]$asset.app_name).Trim().ToLowerInvariant()
                                                 if ($ueKey) { $ueAppNames[$ueKey] = $true }
                                             }
@@ -73340,14 +80866,14 @@ try {
                                 if ([string]::IsNullOrWhiteSpace($title)) { continue }
                                 $app = $match.Groups["app"].Value.Trim()
                                 $ver = if ($match.Groups["version"].Success) { $match.Groups["version"].Value.Trim() } else { "" }
-                                $legIsUe = ($ueAppNames.ContainsKey($app.ToLowerInvariant()) -or $app -match '^UE[_-]?\d' -or $title -match '^\s*(Unreal Engine|UE[_-]?\d)' -or $app -match '^[0-9a-fA-F]{32}$' -or $app -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or $app -match '(?i)(?:^|_)(?:5\.\d+)$' -or $title -match '(?i)\b(plugin|materials?|vfx|assets?|environment|\benv\b|sample|pack|props?|textures?|shaders?|animations?|sounds?|characters?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b')
+                                $legIsUe = ($ueAppNames.ContainsKey($app.ToLowerInvariant()) -or $app -match '^UE[_-]?\d' -or $title -match '^\s*(Unreal Engine|UE[_-]?\d)' -or $app -match '(?i)^[A-Za-z0-9][A-Za-z0-9_-]{8,}V\d+$' -or $app -match '(?i)(?:^|_)(?:5\.\d+)$' -or $title -match '(?i)\b(plugin|materials?|vfx|environment|\benv\b|sample|textures?|shaders?|icvfx|metahumans?|importer|dialogue\s+tree|production\s+test)\b')
                                 if (-not $legIsUe -and $ueMetaRoots.Count -gt 0) {
                                     foreach ($ueMetaRoot in $ueMetaRoots) {
                                         $ueMetaCandidate = Join-Path $ueMetaRoot "$app.json"
                                         if (-not (Test-Path -LiteralPath $ueMetaCandidate -PathType Leaf)) { continue }
                                         try {
                                             $ueMetaJson = [System.IO.File]::ReadAllText($ueMetaCandidate) | ConvertFrom-Json -ErrorAction Stop
-                                            if ($ueMetaJson -and $ueMetaJson.metadata -and $ueMetaJson.metadata.PSObject.Properties["namespace"] -and ([string]$ueMetaJson.metadata.namespace) -eq 'ue') { $legIsUe = $true }
+                                            if ($ueMetaJson -and $ueMetaJson.metadata -and (Test-WmtLegendaryUeAsset -Namespace ([string]$ueMetaJson.metadata.namespace))) { $legIsUe = $true }
                                         }
                                         catch {}
                                         break
@@ -73664,30 +81190,30 @@ try {
                             catch {}
                         }
 
-                        # Build result.
+                        # Build result. Installed manifests are always merged in,
+                        # even when localconfig.vdf lists other apps: a game can
+                        # be installed without appearing in the "apps" list
+                        # (redistributables or apps registered by another
+                        # client), and dropping it would hide a real install.
                         $sResult = [System.Collections.Generic.List[object]]::new()
                         $sSeen = @{}
-                        if ($ownedIds.Count -gt 0) {
-                            foreach ($aid in $ownedIds) {
-                                if ($sSeen.ContainsKey($aid)) { continue }
-                                $sSeen[$aid] = $true
-                                if ($installedApps.ContainsKey($aid)) {
-                                    $info = $installedApps[$aid]
-                                    $sResult.Add([PSCustomObject]@{ Provider = "steam"; Title = [string]$info.Name; Id = $aid; Version = [string]$info.BuildId; Source = "steam"; Kind = "Library"; IsInstalled = $true; InstalledVersion = if (-not [string]::IsNullOrWhiteSpace([string]$info.BuildId) -and [string]$info.BuildId -ne "0") { "Build " + [string]$info.BuildId } else { "Installed" } })
-                                }
-                                else {
-                                    $n = if ($appNames.ContainsKey($aid)) { $appNames[$aid] } else { "Steam App $aid" }
-                                    $sResult.Add([PSCustomObject]@{ Provider = "steam"; Title = $n; Id = $aid; Version = ""; Source = "steam"; Kind = "Library"; IsInstalled = $false; InstalledVersion = "Not installed" })
-                                }
-                            }
-                        }
-                        else {
-                            foreach ($aid in @($installedApps.Keys)) {
-                                if ($sSeen.ContainsKey($aid)) { continue }
-                                $sSeen[$aid] = $true
+                        foreach ($aid in $ownedIds) {
+                            if ($sSeen.ContainsKey($aid)) { continue }
+                            $sSeen[$aid] = $true
+                            if ($installedApps.ContainsKey($aid)) {
                                 $info = $installedApps[$aid]
                                 $sResult.Add([PSCustomObject]@{ Provider = "steam"; Title = [string]$info.Name; Id = $aid; Version = [string]$info.BuildId; Source = "steam"; Kind = "Library"; IsInstalled = $true; InstalledVersion = if (-not [string]::IsNullOrWhiteSpace([string]$info.BuildId) -and [string]$info.BuildId -ne "0") { "Build " + [string]$info.BuildId } else { "Installed" } })
                             }
+                            else {
+                                $n = if ($appNames.ContainsKey($aid)) { $appNames[$aid] } else { "Steam App $aid" }
+                                $sResult.Add([PSCustomObject]@{ Provider = "steam"; Title = $n; Id = $aid; Version = ""; Source = "steam"; Kind = "Library"; IsInstalled = $false; InstalledVersion = "Not installed" })
+                            }
+                        }
+                        foreach ($aid in @($installedApps.Keys)) {
+                            if ($sSeen.ContainsKey($aid)) { continue }
+                            $sSeen[$aid] = $true
+                            $info = $installedApps[$aid]
+                            $sResult.Add([PSCustomObject]@{ Provider = "steam"; Title = [string]$info.Name; Id = $aid; Version = [string]$info.BuildId; Source = "steam"; Kind = "Library"; IsInstalled = $true; InstalledVersion = if (-not [string]::IsNullOrWhiteSpace([string]$info.BuildId) -and [string]$info.BuildId -ne "0") { "Build " + [string]$info.BuildId } else { "Installed" } })
                         }
                         $steamArray = $sResult.ToArray()
                         if ($steamArray.Count -gt 0 -or -not (Test-Path -LiteralPath $SteamCacheFile -PathType Leaf)) {
@@ -73827,11 +81353,20 @@ Stop-WmtCleanerAutoCleanTimer
 Remove-WmtTrayIcon
 Stop-WmtNotificationFallbackTimers
 try { Unregister-WmtUiPollOperation -Name "WingetAction" } catch {}
-$closingWingetPs = $script:WingetJob
-$closingWingetAsync = $script:WingetAsyncResult
+$closingActionJobs = @($script:WingetActionJobs)
+if ($script:WingetActionJobs) { $script:WingetActionJobs.Clear() }
+foreach ($closingActionJob in $closingActionJobs) {
+    if (-not $closingActionJob -or -not $closingActionJob.Job) { continue }
+    try {
+        Start-WmtPowerShellCleanupDetached `
+            -PowerShell $closingActionJob.Job `
+            -Invocation $closingActionJob.Invocation `
+            -Name "$($closingActionJob.ProviderKey) package action shutdown"
+    }
+    catch {}
+}
 $script:WingetJob = $null
 $script:WingetAsyncResult = $null
-if ($closingWingetPs) { try { Start-WmtPowerShellCleanupDetached -PowerShell $closingWingetPs -Invocation $closingWingetAsync -Name "Package action shutdown" } catch {} }
 $script:WingetOutputQueue = $null
 Stop-WmtStartupBackgroundPreload
 try { Unregister-WmtUiPollOperation -Name "WingetSourcePreflight" } catch {}
@@ -74000,7 +81535,7 @@ $script:WmtDispatcherUnhandledHandler = [System.Windows.Threading.DispatcherUnha
     try { $e.Handled = $true } catch {}
     try {
         Write-WmtLastCrash -Context "Unhandled WPF dispatcher exception" -Exception $e.Exception
-        if ($script:WingetJob -or $script:WingetActiveAction) {
+        if (($script:WingetActionJobs -and $script:WingetActionJobs.Count -gt 0) -or $script:WingetActiveAction) {
             Reset-WmtUpdateUiAfterMonitorError -Context "Unhandled WPF dispatcher exception" -Exception $e.Exception -SkipCrashWrite
         }
     }
