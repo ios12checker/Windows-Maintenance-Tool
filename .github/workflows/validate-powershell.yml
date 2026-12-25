@@ -7191,6 +7191,116 @@ jobs:
           Assert-Wmt ($invalid.Width -eq 750 -and $invalid.Height -eq 550) 'saved dimensions below the dialog minimum are ignored'
           Write-Host "Subwindow bounds and state tests passed: $script:passed assertions."
 
+      - name: Unit test PS2EXE build helper functions
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          
+          $script:passed = 0
+          function Assert-Wmt([bool]$Condition, [string]$Message) {
+              if (-not $Condition) { throw "FAILED: $Message" }
+              $script:passed++
+              Write-Host "PASS: $Message"
+          }
+          
+          # Build-Exe.ps1 runs its top-level build logic immediately (param
+          # defaults, path resolution, input/icon existence checks), so it
+          # cannot be dot-sourced in a test. Parse the file with the AST
+          # parser and compile each function body into a scriptblock, the
+          # same Import-WmtFunction pattern used for WMT-GUI.ps1 tests.
+          $sourcePath = Resolve-Path '.\PS2EXE\Build-Exe.ps1'
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+              $sourcePath.Path, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count) {
+              throw "Build-Exe.ps1 parse failed: $($parseErrors[0].Message)"
+          }
+          
+          function Import-PS2EXEFunction([string]$Name) {
+              $node = $ast.Find({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $n.Name -eq $Name
+              }, $true)
+              if (-not $node) { throw "Build-Exe function missing: $Name" }
+              $bodyText = $node.Body.Extent.Text
+              $bodyText = $bodyText.Substring(1, $bodyText.Length - 2)
+              Set-Item -Path ("Function:script:" + $Name) -Value ([scriptblock]::Create($bodyText))
+          }
+          
+          foreach ($name in @(
+              'Get-WmtSourceVersion',
+              'ConvertTo-WmtVersionText',
+              'ConvertTo-WmtFileVersion',
+              'Resolve-WmtBuildPath',
+              'Add-WmtPS2EXEValue',
+              'Add-WmtPS2EXESwitch'
+          )) { Import-PS2EXEFunction $name }
+          
+          # --- Get-WmtSourceVersion ---
+          $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('wmt-ps2exe-version-' + [guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($tempRoot)
+          try {
+              $singleQuote = Join-Path $tempRoot 'single-quote.ps1'
+              $doubleQuote = Join-Path $tempRoot 'double-quote.ps1'
+              $scriptScope = Join-Path $tempRoot 'script-scope.ps1'
+              $globalScope = Join-Path $tempRoot 'global-scope.ps1'
+              $noQuotes = Join-Path $tempRoot 'no-quotes.ps1'
+              $missing = Join-Path $tempRoot 'missing.ps1'
+              [IO.File]::WriteAllText($singleQuote, '$AppVersion = ''1.2.3''')
+              [IO.File]::WriteAllText($doubleQuote, '$AppVersion = "4.5.6.7"')
+              [IO.File]::WriteAllText($scriptScope, '$script:AppVersion = ''7.8.9''')
+              [IO.File]::WriteAllText($globalScope, '$global:AppVersion = ''10.11.12''')
+              [IO.File]::WriteAllText($noQuotes, '$AppVersion = 13.0')
+              [IO.File]::WriteAllText($missing, '$SomethingElse = 1')
+          
+              Assert-Wmt ((Get-WmtSourceVersion -Path $singleQuote) -eq '1.2.3') 'Get-WmtSourceVersion reads single-quoted $AppVersion'
+              Assert-Wmt ((Get-WmtSourceVersion -Path $doubleQuote) -eq '4.5.6.7') 'Get-WmtSourceVersion reads double-quoted $AppVersion'
+              Assert-Wmt ((Get-WmtSourceVersion -Path $scriptScope) -eq '7.8.9') 'Get-WmtSourceVersion reads $script:AppVersion'
+              Assert-Wmt ((Get-WmtSourceVersion -Path $globalScope) -eq '10.11.12') 'Get-WmtSourceVersion reads $global:AppVersion'
+              Assert-Wmt ((Get-WmtSourceVersion -Path $noQuotes) -eq '13.0') 'Get-WmtSourceVersion reads unquoted $AppVersion'
+              $threw = $false
+              try { Get-WmtSourceVersion -Path $missing } catch { $threw = $true }
+              Assert-Wmt $threw 'Get-WmtSourceVersion throws when $AppVersion is absent'
+          } finally { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+          
+          # --- ConvertTo-WmtVersionText ---
+          Assert-Wmt ((ConvertTo-WmtVersionText -Version 'v1.2.3') -eq '1.2.3') 'ConvertTo-WmtVersionText strips leading v from v1.2.3'
+          Assert-Wmt ((ConvertTo-WmtVersionText -Version '  2.0  ') -eq '2.0') 'ConvertTo-WmtVersionText trims whitespace'
+          $threw = $false
+          try { ConvertTo-WmtVersionText -Version 'not-a-version' } catch { $threw = $true }
+          Assert-Wmt $threw 'ConvertTo-WmtVersionText throws on invalid version'
+          $threw = $false
+          try { ConvertTo-WmtVersionText -Version '1.2.3.4.5' } catch { $threw = $true }
+          Assert-Wmt $threw 'ConvertTo-WmtVersionText throws on too many segments'
+          
+          # --- ConvertTo-WmtFileVersion ---
+          Assert-Wmt ((ConvertTo-WmtFileVersion -Version '1.2') -eq '1.2.0.0') 'ConvertTo-WmtFileVersion pads 1.2 to 1.2.0.0'
+          Assert-Wmt ((ConvertTo-WmtFileVersion -Version '3.4.5') -eq '3.4.5.0') 'ConvertTo-WmtFileVersion pads 3.4.5 to 3.4.5.0'
+          Assert-Wmt ((ConvertTo-WmtFileVersion -Version '6.7.8.9') -eq '6.7.8.9') 'ConvertTo-WmtFileVersion keeps four segments'
+          
+          # --- Resolve-WmtBuildPath ---
+          Assert-Wmt ((Resolve-WmtBuildPath -Path 'sub\file.txt' -BasePath 'C:\base') -eq 'C:\base\sub\file.txt') 'Resolve-WmtBuildPath resolves relative path against BasePath'
+          Assert-Wmt ((Resolve-WmtBuildPath -Path 'C:\abs\file.txt' -BasePath 'C:\base') -eq 'C:\abs\file.txt') 'Resolve-WmtBuildPath leaves absolute path unchanged'
+          
+          # --- Add-WmtPS2EXEValue / Add-WmtPS2EXESwitch ---
+          $arguments = @{}
+          Add-WmtPS2EXEValue -Arguments $arguments -AvailableParameters @('InputFile','OutputFile','IconFile') -Name 'IconFile' -Value 'WMT.ico'
+          Assert-Wmt ($arguments.ContainsKey('IconFile') -and $arguments['IconFile'] -eq 'WMT.ico') 'Add-WmtPS2EXEValue adds value for an available parameter'
+          Add-WmtPS2EXEValue -Arguments $arguments -AvailableParameters @('InputFile','OutputFile','IconFile') -Name 'Version' -Value '1.0'
+          Assert-Wmt (-not $arguments.ContainsKey('Version')) 'Add-WmtPS2EXEValue skips unavailable parameters'
+          
+          $switches = @{}
+          Add-WmtPS2EXESwitch -Arguments $switches -AvailableParameters @('NoConsole','STA','RequireAdmin') -Name 'STA'
+          Assert-Wmt ($switches.ContainsKey('STA') -and $switches['STA'] -eq $true) 'Add-WmtPS2EXESwitch adds switch for an available parameter'
+          Add-WmtPS2EXESwitch -Arguments $switches -AvailableParameters @('NoConsole','STA','RequireAdmin') -Name 'LongPaths'
+          Assert-Wmt (-not $switches.ContainsKey('LongPaths')) 'Add-WmtPS2EXESwitch skips unavailable switches'
+          
+          Write-Host "PS2EXE build helper unit tests passed: $script:passed assertions."
+          
+
   runtime-safety:
     name: Runtime and implementation safety contracts (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
