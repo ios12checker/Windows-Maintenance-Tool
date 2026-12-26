@@ -21607,7 +21607,7 @@ namespace Wmt.Cleaner
         private static bool PathRuleHasEvidence(string command, string path, string search)
         {
             if (EqualsIgnoreCase(command, "winreg")) { return RegistryEvidence(path); }
-            if (EqualsIgnoreCase(command, "sqlite.vacuum")) { return PathEvidence(path, "file"); }
+            if (EqualsIgnoreCase(command, "sqlite.vacuum")) { return PathEvidence(path, search); }
             return PathEvidence(path, search);
         }
 
@@ -22103,7 +22103,8 @@ namespace Wmt.Cleaner
                         string search = AttributeValue(action, "search");
                         if (String.IsNullOrEmpty(search)) { search = "file"; }
                         if (!EqualsIgnoreCase(search, "file") && !EqualsIgnoreCase(search, "glob") &&
-                            !EqualsIgnoreCase(search, "walk.files") && !EqualsIgnoreCase(search, "walk.all")) { continue; }
+                            !EqualsIgnoreCase(search, "walk.files") && !EqualsIgnoreCase(search, "walk.all") &&
+                            !EqualsIgnoreCase(search, "walk.top") && !EqualsIgnoreCase(search, "deep")) { continue; }
                         foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
                         {
                             if (!TestWindowsPath(expandedPath)) { continue; }
@@ -22115,14 +22116,19 @@ namespace Wmt.Cleaner
 
                     if (EqualsIgnoreCase(command, "sqlite.vacuum"))
                     {
+                        string sqliteSearch = AttributeValue(action, "search");
+                        if (String.IsNullOrEmpty(sqliteSearch)) { sqliteSearch = "file"; }
+                        if (!EqualsIgnoreCase(sqliteSearch, "file") && !EqualsIgnoreCase(sqliteSearch, "glob") &&
+                            !EqualsIgnoreCase(sqliteSearch, "walk.files") && !EqualsIgnoreCase(sqliteSearch, "walk.all") &&
+                            !EqualsIgnoreCase(sqliteSearch, "walk.top") && !EqualsIgnoreCase(sqliteSearch, "deep")) { continue; }
                         foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
                         {
                             if (!TestWindowsPath(expandedPath)) { continue; }
                             CleanerPath pathRule = new CleanerPath();
                             pathRule.Command = "sqlite.vacuum";
                             pathRule.Path = expandedPath;
-                            pathRule.Search = "file";
-                            pathRule.Type = "f";
+                            pathRule.Search = sqliteSearch;
+                            pathRule.Type = EqualsIgnoreCase(sqliteSearch, "file") ? "f" : "";
                             paths.Add(pathRule);
                         }
                         continue;
@@ -22155,7 +22161,7 @@ namespace Wmt.Cleaner
                     }
                     if (EqualsIgnoreCase(pathRule.Command, "sqlite.vacuum"))
                     {
-                        if (PathEvidence(pathRule.Path, "file")) { hasEvidence = true; break; }
+                        if (PathEvidence(pathRule.Path, pathRule.Search)) { hasEvidence = true; break; }
                         continue;
                     }
                     if (PathEvidence(pathRule.Path, pathRule.Search)) { hasEvidence = true; break; }
@@ -24121,7 +24127,7 @@ foreach ($pathRule in $paths) {
         continue
     }
     if ($command -eq "sqlite.vacuum") {
-        if (Test-WmtCleanerMlPathEvidence -Path ([string]$pathRule.Path) -Search "file" -Command $command) { return $true }
+        if (Test-WmtCleanerMlPathEvidence -Path ([string]$pathRule.Path) -Search ([string]$pathRule.Search) -Command $command) { return $true }
         continue
     }
     if (Test-WmtCleanerMlPathEvidence -Path ([string]$pathRule.Path) -Search ([string]$pathRule.Search) -Command $command) { return $true }
@@ -24161,20 +24167,108 @@ if ($Path -match '^[\\/](bin|boot|dev|etc|home|lib|media|mnt|opt|proc|root|run|s
 return $true
 }
 
+function Get-WmtBleachBitInstallRoots {
+$roots = [System.Collections.Generic.List[string]]::new()
+$seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$addRoot = {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $trimmed = $Path.Trim().Trim([char]34)
+    if ([string]::IsNullOrWhiteSpace($trimmed)) { return }
+    try { $key = [System.IO.Path]::GetFullPath($trimmed).TrimEnd([char[]]@('\', '/')) }
+    catch { $key = $trimmed.TrimEnd([char[]]@('\', '/')) }
+    if ($seen.Add($key)) { [void]$roots.Add($key) }
+}
+
+foreach ($key in @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\BleachBit",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\BleachBit",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\BleachBit"
+    )) {
+    try {
+        $props = Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+        $location = [string]$props.InstallLocation
+        if (-not [string]::IsNullOrWhiteSpace($location)) {
+            & $addRoot $location
+        }
+        else {
+            $uninstall = [string]$props.UninstallString
+            if (-not [string]::IsNullOrWhiteSpace($uninstall)) {
+                $uninstall = $uninstall.Trim()
+                if ($uninstall -match '^\s*"([^"]+)"') { $exe = $Matches[1] }
+                elseif ($uninstall -match '^(.*?\.exe)(?:\s|$)') { $exe = $Matches[1] }
+                else { $exe = ($uninstall -split '\s+')[0] }
+                if (-not [string]::IsNullOrWhiteSpace($exe)) { & $addRoot (Split-Path -Parent $exe) }
+            }
+        }
+    }
+    catch {}
+}
+
+if (-not [string]::IsNullOrWhiteSpace([string]$env:LOCALAPPDATA)) {
+    & $addRoot (Join-Path $env:LOCALAPPDATA "Programs\BleachBit")
+}
+
+return $roots.ToArray()
+}
+
+function Test-WmtCleanerMlXmlDirectory {
+param([string]$Path)
+if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+if (-not [System.IO.Directory]::Exists($Path)) { return $false }
+try {
+    foreach ($file in [System.IO.Directory]::EnumerateFiles($Path, "*.xml", [System.IO.SearchOption]::TopDirectoryOnly)) {
+        return $true
+    }
+}
+catch {}
+return $false
+}
+
+# Upstream archives we manage locally.
+function Test-WmtBleachBitUpstreamCleanerSourcesMissing {
+param([string]$DataPath = (Get-DataPath))
+
+foreach ($dir in @(
+        (Join-Path $DataPath "bleachbit_cleanerml\cleanerml-master\release"),
+        (Join-Path $DataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners")
+    )) {
+    if (-not (Test-WmtCleanerMlXmlDirectory -Path $dir)) { return $true }
+}
+return $false
+}
+
 function Get-WmtBleachBitCleanerXmlDirectories {
 param([switch]$IncludePending)
 
 $dataPath = Get-DataPath
 $dirs = [System.Collections.Generic.List[string]]::new()
+$installRoots = @(Get-WmtBleachBitInstallRoots)
+
+# Follow BleachBit's cleaner precedence: portable/local, installed system, then
+# the user's personal cleaner directory. Upstream snapshots are fallbacks.
+foreach ($installRoot in $installRoots) {
+    [void]$dirs.Add((Join-Path $installRoot "cleaners"))
+}
+foreach ($installRoot in $installRoots) {
+    [void]$dirs.Add((Join-Path $installRoot "share\cleaners"))
+}
+if (-not [string]::IsNullOrWhiteSpace([string]$env:ProgramFiles)) {
+    [void]$dirs.Add((Join-Path $env:ProgramFiles "BleachBit\share\cleaners"))
+}
+if (${env:ProgramFiles(x86)}) {
+    [void]$dirs.Add((Join-Path ${env:ProgramFiles(x86)} "BleachBit\share\cleaners"))
+}
+if (-not [string]::IsNullOrWhiteSpace([string]$env:APPDATA)) {
+    [void]$dirs.Add((Join-Path $env:APPDATA "BleachBit\cleaners"))
+}
+
+# Upstream BleachBit repository: bundled system cleaners.
+[void]$dirs.Add((Join-Path $dataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners"))
+# Upstream CleanerML repository (master branch): vetted release and optional pending.
 [void]$dirs.Add((Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master\release"))
 if ($IncludePending) {
     [void]$dirs.Add((Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master\pending"))
-}
-[void]$dirs.Add((Join-Path $env:APPDATA "BleachBit\cleaners"))
-[void]$dirs.Add((Join-Path $env:ProgramFiles "BleachBit\share\cleaners"))
-
-if (${env:ProgramFiles(x86)}) {
-    [void]$dirs.Add((Join-Path ${env:ProgramFiles(x86)} "BleachBit\share\cleaners"))
 }
 
 $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -24193,22 +24287,38 @@ param([switch]$IncludePending)
 $dirs = @(Get-WmtBleachBitCleanerXmlDirectories -IncludePending:$IncludePending)
 if ($dirs.Count -eq 0) { return @() }
 
-$filesByPath = [System.Collections.Generic.SortedDictionary[string, System.IO.FileInfo]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$files = [System.Collections.Generic.List[object]]::new()
+$seenFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$seenCleanerIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
 foreach ($dir in $dirs) {
+    $paths = @()
     try {
-        foreach ($path in [System.IO.Directory]::EnumerateFiles($dir, "*.xml", [System.IO.SearchOption]::TopDirectoryOnly)) {
+        $paths = @([System.IO.Directory]::EnumerateFiles($dir, "*.xml", [System.IO.SearchOption]::TopDirectoryOnly))
+        [Array]::Sort($paths, [System.StringComparer]::OrdinalIgnoreCase)
+    }
+    catch { continue }
+
+    foreach ($path in $paths) {
+        try {
+            $file = [System.IO.FileInfo]::new($path)
+            if (-not $seenFiles.Add($file.FullName)) { continue }
+
+            $cleanerId = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
             try {
-                $file = [System.IO.FileInfo]::new($path)
-                if (-not $filesByPath.ContainsKey($file.FullName)) { $filesByPath.Add($file.FullName, $file) }
+                [xml]$xml = Get-Content -LiteralPath $path -Raw -ErrorAction Stop
+                if ($xml.cleaner -and $xml.cleaner.id) { $cleanerId = [string]$xml.cleaner.id }
             }
             catch {}
+
+            $cleanerKey = ([string]$cleanerId).Trim().ToLowerInvariant()
+            if (-not [string]::IsNullOrWhiteSpace($cleanerKey) -and -not $seenCleanerIds.Add($cleanerKey)) { continue }
+            [void]$files.Add($file)
         }
+        catch {}
     }
-    catch {}
 }
 
-$files = [System.Collections.Generic.List[object]]::new()
-foreach ($file in $filesByPath.Values) { [void]$files.Add($file) }
 return $files.ToArray()
 }
 
@@ -24464,7 +24574,8 @@ function Invoke-WmtCleanerConditionalDownload {
 param(
     [Parameter(Mandatory = $true)][string]$Source,
     [Parameter(Mandatory = $true)][string]$Url,
-    [Parameter(Mandatory = $true)][string]$Destination
+    [Parameter(Mandatory = $true)][string]$Destination,
+    [switch]$Force
 )
 
 $result = [PSCustomObject]@{ Checked = $false; Changed = $false; StatusCode = 0; Error = "" }
@@ -24485,10 +24596,10 @@ try {
     $client.Timeout = [TimeSpan]::FromSeconds(30)
     $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $Url)
 
-    if (-not [string]::IsNullOrWhiteSpace([string]$state.ETag)) {
+    if (-not $Force -and -not [string]::IsNullOrWhiteSpace([string]$state.ETag)) {
         [void]$request.Headers.TryAddWithoutValidation("If-None-Match", [string]$state.ETag)
     }
-    if (-not [string]::IsNullOrWhiteSpace([string]$state.LastModified)) {
+    if (-not $Force -and -not [string]::IsNullOrWhiteSpace([string]$state.LastModified)) {
         [void]$request.Headers.TryAddWithoutValidation("If-Modified-Since", [string]$state.LastModified)
     }
 
@@ -24516,7 +24627,7 @@ try {
     }
     finally { $sha.Dispose() }
 
-    $changed = [string]::IsNullOrWhiteSpace([string]$state.ContentSha256) -or ([string]$state.ContentSha256 -ne $hash) -or -not (Test-Path -LiteralPath $Destination -PathType Leaf)
+    $changed = [bool]$Force -or [string]::IsNullOrWhiteSpace([string]$state.ContentSha256) -or ([string]$state.ContentSha256 -ne $hash) -or -not (Test-Path -LiteralPath $Destination -PathType Leaf)
     if ($changed) {
         [System.IO.File]::WriteAllBytes($Destination, $bytes)
         $state.LastUpdatedUtc = [DateTime]::UtcNow.ToString("o")
@@ -24568,85 +24679,90 @@ foreach ($source in @($Sources)) {
 return ($parts -join "  |  ")
 }
 
-function Update-WmtBleachBitCleanerMlFiles {
-$dataPath = Get-DataPath
-$targetRoot = Join-Path $dataPath "bleachbit_cleanerml"
-$canonicalRoot = Join-Path $targetRoot "cleanerml-master"
-$tempRoot = ""
-$tempZip = ""
-
+function Reset-WmtCleanerMlSourceState {
+param([Parameter(Mandatory = $true)][string]$Source)
 try {
-    [System.IO.Directory]::CreateDirectory($targetRoot) | Out-Null
-    $url = "https://github.com/bleachbit/cleanerml/archive/refs/heads/master.zip"
+    $failedState = Get-WmtCleanerSourceState -Source $Source
+    $failedState.ETag = ""
+    $failedState.LastModified = ""
+    $failedState.ContentSha256 = ""
+    $failedState.LastUpdatedUtc = ""
+    Save-WmtCleanerSourceState -State $failedState
+}
+catch {}
+}
 
+function Update-WmtCleanerMlSourceArchive {
+param(
+    [Parameter(Mandatory = $true)][string]$Source,
+    [Parameter(Mandatory = $true)][string]$Url,
+    [Parameter(Mandatory = $true)][string]$ArchivePrefix,
+    [Parameter(Mandatory = $true)][string]$CanonicalRoot,
+    [Parameter(Mandatory = $true)][string]$RequiredSubdirectory,
+    [Parameter(Mandatory = $true)][string]$LogLabel
+)
+
+$tempZip = ""
+$tempRoot = ""
+try {
     # Conditional request: a 304 or identical content only updates freshness
-    # metadata and leaves the existing validated CleanerML tree untouched.
+    # metadata and leaves the existing validated tree untouched. If the local
+    # tree is missing or has no cleaners, force a full download so it can be
+    # restored even when the upstream content hash has not changed.
+    $existingRequiredDir = Join-Path $CanonicalRoot $RequiredSubdirectory
+    $needsExtract = -not (Test-WmtCleanerMlXmlDirectory -Path $existingRequiredDir)
     $tempZip = [System.IO.Path]::GetTempFileName()
-    $download = Invoke-WmtCleanerConditionalDownload -Source "CleanerML" -Url $url -Destination $tempZip
+    $download = Invoke-WmtCleanerConditionalDownload -Source $Source -Url $Url -Destination $tempZip -Force:$needsExtract
     if (-not $download.Checked) {
-        if (-not [string]::IsNullOrWhiteSpace([string]$download.Error)) { Write-GuiLog "CleanerML update check failed: $($download.Error)" }
+        if (-not [string]::IsNullOrWhiteSpace([string]$download.Error)) { Write-GuiLog "$LogLabel update check failed: $($download.Error)" }
         return $false
     }
     if (-not $download.Changed) { return $false }
 
     # Validate ZIP before extraction
     if (-not (Test-Path -LiteralPath $tempZip) -or (New-Object System.IO.FileInfo($tempZip)).Length -eq 0) {
-        Write-GuiLog "CleanerML download failed: empty or missing ZIP"
+        Write-GuiLog "$LogLabel download failed: empty or missing ZIP"
         return $false
     }
 
     # Extract to a temporary directory
-    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_CleanerML_" + [guid]::NewGuid().ToString("N"))
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("WMT_" + $Source + "_" + [guid]::NewGuid().ToString("N"))
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     try {
         [System.IO.Compression.ZipFile]::ExtractToDirectory($tempZip, $tempRoot)
     }
     catch {
-        Write-GuiLog "CleanerML ZIP extraction failed: $($_.Exception.Message)"
-        try {
-            $failedState = Get-WmtCleanerSourceState -Source "CleanerML"
-            $failedState.ETag = ""
-            $failedState.LastModified = ""
-            $failedState.ContentSha256 = ""
-            $failedState.LastUpdatedUtc = ""
-            Save-WmtCleanerSourceState -State $failedState
-        }
-        catch {}
+        Write-GuiLog "$LogLabel ZIP extraction failed: $($_.Exception.Message)"
+        Reset-WmtCleanerMlSourceState -Source $Source
         return $false
     }
 
-    # Find the extracted repo root (cleanerml-master/)
-    $nested = Get-ChildItem -LiteralPath $tempRoot -Directory -Filter "cleanerml-*" -ErrorAction SilentlyContinue | Select-Object -First 1
+    # Find the extracted repository root (for example cleanerml-master/)
+    $nested = Get-ChildItem -LiteralPath $tempRoot -Directory -Filter $ArchivePrefix -ErrorAction SilentlyContinue | Select-Object -First 1
     $stagingRoot = if ($nested) { $nested.FullName } else { $tempRoot }
 
-    # We want the release/ subfolder containing vetted XML cleaners
-    $releaseDir = Join-Path $stagingRoot "release"
-    if (-not (Test-Path -LiteralPath $releaseDir)) {
-        Write-GuiLog "CleanerML download: no 'release' folder found in archive"
-        try {
-            $failedState = Get-WmtCleanerSourceState -Source "CleanerML"
-            $failedState.ETag = ""
-            $failedState.LastModified = ""
-            $failedState.ContentSha256 = ""
-            $failedState.LastUpdatedUtc = ""
-            Save-WmtCleanerSourceState -State $failedState
-        }
-        catch {}
+    # Validate that the expected cleaner directory is present and nonempty
+    # before swapping, so a malformed archive cannot discard a working tree.
+    $requiredDir = Join-Path $stagingRoot $RequiredSubdirectory
+    if (-not (Test-WmtCleanerMlXmlDirectory -Path $requiredDir)) {
+        Write-GuiLog "$LogLabel download: no '$RequiredSubdirectory' cleaner XML found in archive"
+        Reset-WmtCleanerMlSourceState -Source $Source
         return $false
     }
 
     # Atomic swap: rename current root out of the way, move new one in
-    $backupRoot = $canonicalRoot + "_prev"
-    if (Test-Path -LiteralPath $canonicalRoot) {
+    $canonicalLeaf = Split-Path -Leaf $CanonicalRoot
+    $backupRoot = $CanonicalRoot + "_prev"
+    if (Test-Path -LiteralPath $CanonicalRoot) {
         try { Remove-Item -LiteralPath $backupRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-        try { Rename-Item -LiteralPath $canonicalRoot -NewName "cleanerml-master_prev" -Force -ErrorAction Stop } catch {}
+        try { Rename-Item -LiteralPath $CanonicalRoot -NewName ($canonicalLeaf + "_prev") -Force -ErrorAction Stop } catch {}
     }
 
     try {
-        if (Test-Path -LiteralPath $canonicalRoot) {
-            Remove-Item -LiteralPath $canonicalRoot -Recurse -Force -ErrorAction Stop
+        if (Test-Path -LiteralPath $CanonicalRoot) {
+            Remove-Item -LiteralPath $CanonicalRoot -Recurse -Force -ErrorAction Stop
         }
-        Move-Item -LiteralPath $stagingRoot -Destination $canonicalRoot -Force -ErrorAction Stop
+        Move-Item -LiteralPath $stagingRoot -Destination $CanonicalRoot -Force -ErrorAction Stop
         # Clean up backup on success
         if (Test-Path -LiteralPath $backupRoot) {
             Remove-Item -LiteralPath $backupRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -24654,25 +24770,17 @@ try {
     }
     catch {
         # Restore backup on failure
-        if ((Test-Path -LiteralPath $backupRoot) -and -not (Test-Path -LiteralPath $canonicalRoot)) {
-            try { Rename-Item -LiteralPath $backupRoot -NewName "cleanerml-master" -Force } catch {}
+        if ((Test-Path -LiteralPath $backupRoot) -and -not (Test-Path -LiteralPath $CanonicalRoot)) {
+            try { Rename-Item -LiteralPath $backupRoot -NewName $canonicalLeaf -Force } catch {}
         }
-        Write-GuiLog "CleanerML update failed during swap: $($_.Exception.Message)"
-        try {
-            $failedState = Get-WmtCleanerSourceState -Source "CleanerML"
-            $failedState.ETag = ""
-            $failedState.LastModified = ""
-            $failedState.ContentSha256 = ""
-            $failedState.LastUpdatedUtc = ""
-            Save-WmtCleanerSourceState -State $failedState
-        }
-        catch {}
+        Write-GuiLog "$LogLabel update failed during swap: $($_.Exception.Message)"
+        Reset-WmtCleanerMlSourceState -Source $Source
         return $false
     }
     return $true
 }
 catch {
-    Write-GuiLog "CleanerML download warning: $($_.Exception.Message)"
+    Write-GuiLog "$LogLabel download warning: $($_.Exception.Message)"
     return $false
 }
 finally {
@@ -24684,6 +24792,39 @@ finally {
         try { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
     }
 }
+}
+
+function Update-WmtBleachBitCleanerMlFiles {
+$dataPath = Get-DataPath
+$targetRoot = Join-Path $dataPath "bleachbit_cleanerml"
+try { [System.IO.Directory]::CreateDirectory($targetRoot) | Out-Null } catch {}
+
+$sources = @(
+    [PSCustomObject]@{
+        Source                = "CleanerML"
+        LogLabel              = "CleanerML"
+        Url                   = "https://github.com/bleachbit/cleanerml/archive/refs/heads/master.zip"
+        ArchivePrefix         = "cleanerml-*"
+        CanonicalRoot         = Join-Path $targetRoot "cleanerml-master"
+        RequiredSubdirectory  = "release"
+    },
+    [PSCustomObject]@{
+        Source                = "BleachBit"
+        LogLabel              = "BleachBit cleaners"
+        Url                   = "https://github.com/bleachbit/bleachbit/archive/refs/heads/master.zip"
+        ArchivePrefix         = "bleachbit-*"
+        CanonicalRoot         = Join-Path $targetRoot "bleachbit-builtin-master"
+        RequiredSubdirectory  = "cleaners"
+    }
+)
+
+$updated = $false
+foreach ($source in $sources) {
+    if (Update-WmtCleanerMlSourceArchive -Source $source.Source -Url $source.Url -ArchivePrefix $source.ArchivePrefix -CanonicalRoot $source.CanonicalRoot -RequiredSubdirectory $source.RequiredSubdirectory -LogLabel $source.LogLabel) {
+        $updated = $true
+    }
+}
+return $updated
 }
 
 function Get-WmtCleanerMlSection {
@@ -24823,7 +24964,7 @@ foreach ($option in @($cleaner.option)) {
         # --- truncate command: zero-out files instead of deleting ---
         if ($cmd -eq "truncate") {
             $search = if ($action.search) { [string]$action.search } else { "file" }
-            if ($search -notin @("file", "glob", "walk.files", "walk.all")) { continue }
+            if ($search -notin @("file", "glob", "walk.files", "walk.all", "walk.top", "deep")) { continue }
             $rawPath = if ($action.path) { [string]$action.path } else { "" }
             foreach ($expandedPath in (Expand-WmtCleanerMlPathVariants -Path $rawPath -Variables $variables)) {
                 if (-not (Test-WmtCleanerMlWindowsPath $expandedPath)) { continue }
@@ -24843,18 +24984,20 @@ foreach ($option in @($cleaner.option)) {
 
         # --- sqlite.vacuum command: VACUUM SQLite databases ---
         if ($cmd -eq "sqlite.vacuum") {
+            $search = if ($action.search) { [string]$action.search } else { "file" }
+            if ($search -notin @("file", "glob", "walk.files", "walk.all", "walk.top", "deep")) { continue }
             $rawPath = if ($action.path) { [string]$action.path } else { "" }
             foreach ($expandedPath in (Expand-WmtCleanerMlPathVariants -Path $rawPath -Variables $variables)) {
                 if (-not (Test-WmtCleanerMlWindowsPath $expandedPath)) { continue }
                 [void]$paths.Add([PSCustomObject]@{
                         Command = "sqlite.vacuum"
                         Path    = $expandedPath
-                        Search  = "file"
+                        Search  = $search
                         Regex   = ""
                         WholeRegex  = ""
                         NRegex      = ""
                         NWholeRegex = ""
-                        Type    = "f"
+                        Type    = if ($search -eq "file") { "f" } else { "" }
                     })
             }
             continue
@@ -24895,7 +25038,7 @@ foreach ($option in @($cleaner.option)) {
             continue
         }
         if ($ruleCmd -eq "sqlite.vacuum") {
-            if (Test-WmtCleanerMlPathEvidence -Path ([string]$pathRule.Path) -Search "file" -Command $ruleCmd) { $hasCleanerMlEvidence = $true; break }
+            if (Test-WmtCleanerMlPathEvidence -Path ([string]$pathRule.Path) -Search ([string]$pathRule.Search) -Command $ruleCmd) { $hasCleanerMlEvidence = $true; break }
             continue
         }
         if (Test-WmtCleanerMlPathEvidence -Path ([string]$pathRule.Path) -Search ([string]$pathRule.Search) -Command $ruleCmd) {
@@ -24931,7 +25074,7 @@ param([switch]$Download, [switch]$IncludePending, [switch]$SkipDownloads, [switc
 $dataPath = Get-DataPath
 $cachePath = Join-Path $dataPath "cleanerml_cache.json"
 $cacheMetaPath = Join-Path $dataPath "cleanerml_cache.meta.json"
-$cacheVersion = if ($IncludePending) { 7 } else { 6 }
+$cacheVersion = if ($IncludePending) { 9 } else { 8 }
 
 if (Test-WmtCleanerRuleMemoryCacheEnabled) {
     if (-not $script:CleanerMlRulesMemoryCache) { $script:CleanerMlRulesMemoryCache = @{} }
@@ -24960,13 +25103,14 @@ if (-not $Download -and -not $CacheOnly -and (Test-WmtCleanerLocalCacheFresh -Ca
     catch {}
 }
 
-# Migrate: remove old bleachbit repo download (now using cleanerml repo)
+# Remove the legacy bleachbit-master download tree left by older WMT builds.
+# The current upstream BleachBit cleaners are stored under bleachbit-builtin-master.
 $oldBleachbitRoot = Join-Path $dataPath "bleachbit_cleanerml\bleachbit-master"
 if (Test-Path -LiteralPath $oldBleachbitRoot) {
     try { Remove-Item -LiteralPath $oldBleachbitRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 }
 
-if ($Download -and -not $SkipDownloads) { Update-WmtBleachBitCleanerMlFiles }
+if ($Download -and -not $SkipDownloads) { [void](Update-WmtBleachBitCleanerMlFiles) }
 if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and -not $script:CleanerMlRulesMemoryCache) { $script:CleanerMlRulesMemoryCache = @{} }
 
 $xmlFiles = @(Get-WmtBleachBitCleanerXmlFiles -IncludePending:$IncludePending)
@@ -25715,13 +25859,15 @@ $checked = [System.Collections.Generic.List[string]]::new()
 $updated = [System.Collections.Generic.List[string]]::new()
 
 $processSource = {
-    param([string]$Source, [scriptblock]$Loader, [string]$LocalPath, [bool]$Enabled)
+    param([string]$Source, [scriptblock]$Loader, [string]$LocalPath, [bool]$Enabled, [string]$AdditionalPath = "")
 
     if (-not $Enabled) { return }
     $before = Get-WmtCleanerSourceState -Source $Source
     $shouldDownload = $false
     if (-not $skipDownloads -and -not $cacheOnly) {
-        $shouldDownload = $ForceRemote -or (-not [string]::IsNullOrWhiteSpace($LocalPath) -and -not (Test-Path -LiteralPath $LocalPath)) -or (Test-WmtCleanerRemoteRefreshDue -Source $Source -Minutes $remoteMinutes)
+        $missingLocal = (-not [string]::IsNullOrWhiteSpace($LocalPath) -and -not (Test-Path -LiteralPath $LocalPath)) -or
+            (-not [string]::IsNullOrWhiteSpace($AdditionalPath) -and -not (Test-Path -LiteralPath $AdditionalPath))
+        $shouldDownload = $ForceRemote -or $missingLocal -or (Test-WmtCleanerRemoteRefreshDue -Source $Source -Minutes $remoteMinutes)
     }
 
     & $Loader $shouldDownload
@@ -25744,10 +25890,15 @@ $dataPath = Get-DataPath
 } (Join-Path $dataPath "winapp3.ini") ([bool]$settings.LoadWinapp3)
 
 $cleanerMlRoot = Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master"
+$cleanerMlBuiltinRoot = Join-Path $dataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners"
 & $processSource "CleanerML" {
     param($download)
-    [void]@(Get-BleachBitCleanerMlRules -Download:$download -IncludePending:([bool]$settings.LoadCleanerMLPending) -SkipDownloads:$skipDownloads -CacheOnly:$cacheOnly)
-} $cleanerMlRoot ([bool]$settings.LoadCleanerML)
+    $downloadCleanerMl = [bool]$download
+    if (-not $skipDownloads -and -not $cacheOnly -and (Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath)) {
+        $downloadCleanerMl = $true
+    }
+    [void]@(Get-BleachBitCleanerMlRules -Download:$downloadCleanerMl -IncludePending:([bool]$settings.LoadCleanerMLPending) -SkipDownloads:$skipDownloads -CacheOnly:$cacheOnly)
+} $cleanerMlRoot ([bool]$settings.LoadCleanerML) $cleanerMlBuiltinRoot
 
 return [PSCustomObject]@{
     ProcessedSources = @($processed.ToArray())
@@ -25774,7 +25925,7 @@ try {
     $dataPath = Get-DataPath
     if ([bool]$settings.LoadWinapp2 -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "winapp2_cache.json") -MetaPath (Join-Path $dataPath "winapp2_cache.meta.json") -CacheVersion 2)) { return }
     if ([bool]$settings.LoadWinapp3 -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "winapp3_cache.json") -MetaPath (Join-Path $dataPath "winapp3_cache.meta.json") -CacheVersion 1)) { return }
-    $cleanerMlVersion = if ([bool]$settings.LoadCleanerMLPending) { 7 } else { 6 }
+    $cleanerMlVersion = if ([bool]$settings.LoadCleanerMLPending) { 9 } else { 8 }
     if ([bool]$settings.LoadCleanerML -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "cleanerml_cache.json") -MetaPath (Join-Path $dataPath "cleanerml_cache.meta.json") -CacheVersion $cleanerMlVersion)) { return }
 
     if ([bool]$settings.LoadWinapp2) { [void]@(Get-Winapp2Rules) }
@@ -25839,7 +25990,8 @@ if ([bool]$settings.LoadWinapp3) {
 
 if ([bool]$settings.LoadCleanerML) {
     $hasLocal = ((Get-WmtBleachBitCleanerXmlDirectories).Count -gt 0)
-    $download = (-not $skipDownloads) -and (-not $cacheOnly) -and ((-not $hasLocal) -or (Test-WmtCleanerRemoteRefreshDue -Source "CleanerML" -Minutes $remoteMinutes))
+    $cleanerMlUpstreamMissing = Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath
+    $download = (-not $skipDownloads) -and (-not $cacheOnly) -and ((-not $hasLocal) -or $cleanerMlUpstreamMissing -or (Test-WmtCleanerRemoteRefreshDue -Source "CleanerML" -Minutes $remoteMinutes))
     foreach ($rule in @(Get-BleachBitCleanerMlRules -Download:$download -IncludePending:([bool]$settings.LoadCleanerMLPending) -SkipDownloads:$skipDownloads -CacheOnly:$cacheOnly)) {
         $key = if ($rule.PSObject.Properties["Key"] -and $rule.Key) { [string]$rule.Key } else { [string]$rule.ID }
         if (Test-WmtSavedCleanerSelectionEnabled -State $saved -Key $key) { [void]$selected.Add($rule) }
@@ -26744,9 +26896,11 @@ $loadExternalCleanerRules = {
             $lblStatus.Text = "Loading BleachBit CleanerML..."
             Invoke-WmtDispatcherPump -Dispatcher $dialog.Dispatcher
             $hasLocalCleanerMl = ((Get-WmtBleachBitCleanerXmlDirectories).Count -gt 0)
-            $cachePath = Join-Path (Get-DataPath) "cleanerml_cache.json"
+            $cleanerMlDataPath = Get-DataPath
+            $cleanerMlUpstreamMissing = Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $cleanerMlDataPath
+            $cachePath = Join-Path $cleanerMlDataPath "cleanerml_cache.json"
             $remoteMinutes = Get-WmtCleanerRemoteCheckMinutes -Settings $currentSettings
-            $shouldDownloadCleanerMl = (-not $skipDl) -and (-not $effectiveCacheOnly) -and ($ForceCleanerMlDownload -or ((-not $hasLocalCleanerMl) -and (-not (Test-Path $cachePath))) -or (Test-WmtCleanerRemoteRefreshDue -Source "CleanerML" -Minutes $remoteMinutes))
+            $shouldDownloadCleanerMl = (-not $skipDl) -and (-not $effectiveCacheOnly) -and ($ForceCleanerMlDownload -or $cleanerMlUpstreamMissing -or ((-not $hasLocalCleanerMl) -and (-not (Test-Path $cachePath))) -or (Test-WmtCleanerRemoteRefreshDue -Source "CleanerML" -Minutes $remoteMinutes))
             $externalRuleState.CleanerML = @(Get-BleachBitCleanerMlRules -Download:$shouldDownloadCleanerMl -IncludePending:$toggleState.CleanerMLPending -SkipDownloads:$skipDl -CacheOnly:$effectiveCacheOnly)
         }
         else {
@@ -77845,14 +77999,17 @@ if ([bool]$settings.LoadCleanerML) {
         SourcePath = Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master"
         CachePath = Join-Path $dataPath "cleanerml_cache.json"
         MetaPath = Join-Path $dataPath "cleanerml_cache.meta.json"
-        CacheVersion = if ([bool]$settings.LoadCleanerMLPending) { 7 } else { 6 }
+        CacheVersion = if ([bool]$settings.LoadCleanerMLPending) { 9 } else { 8 }
     }
 }
 
 foreach ($check in $checks) {
     if (-not (Test-WmtCleanerLocalCacheFresh -CachePath $check.CachePath -MetaPath $check.MetaPath -Minutes $localMinutes -CacheVersion ([int]$check.CacheVersion))) { return $true }
     if ($remoteMinutes -gt 0 -and (Test-WmtCleanerRemoteRefreshDue -Source $check.Source -Minutes $remoteMinutes)) { return $true }
-    if (-not (Test-Path -LiteralPath $check.SourcePath)) { return $true }
+    if ($check.Source -eq "CleanerML") {
+        if (Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath) { return $true }
+    }
+    elseif (-not (Test-Path -LiteralPath $check.SourcePath)) { return $true }
 }
 return $false
 }
