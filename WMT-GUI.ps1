@@ -27425,7 +27425,7 @@ if ($chkToggleCleanerML) { $chkToggleCleanerML.Add_Click({
         }
         & $setCleanerToggle $chkToggleCleanerML $toggleState.CleanerML
         $cachePath = Join-Path (Get-DataPath) "cleanerml_cache.json"
-        $forceDownload = $toggleState.CleanerML -and ((Get-WmtBleachBitCleanerXmlDirectories).Count -eq 0) -and (-not (Test-Path $cachePath))
+        $forceDownload = $toggleState.CleanerML -and ((Get-WmtBleachBitCleanerXmlDirectories -Source "CleanerML").Count -eq 0) -and (-not (Test-Path $cachePath))
         & $loadExternalCleanerRules -CleanerMlOnly -ForceCleanerMlDownload:$forceDownload
     }.GetNewClosure()) }
 
@@ -29935,12 +29935,12 @@ function New-WmtAnalyzeScanTasks {
             foreach ($rule in $itemPaths) {
                 $ruleCmd = [string](Get-WmtCleanupObjectValue -InputObject $rule -Name "Command" -Default "delete")
                 $path = ([string](Get-WmtCleanupObjectValue -InputObject $rule -Name "Path" -Default "")).Trim()
-                if ($ruleCmd -in @("winreg", "process") -and [string]::IsNullOrWhiteSpace($path)) {
+                if ($ruleCmd -in @("winreg", "process", "process.terminate") -and [string]::IsNullOrWhiteSpace($path)) {
                     [void]$tasks.Add([PSCustomObject]@{
                             Engine   = "CleanerML"
                             RuleName = $itemName
                             Command  = $ruleCmd
-                            Path     = if ($ruleCmd -eq "process") { "[process] $([string](Get-WmtCleanupObjectValue -InputObject $rule -Name 'Cmd' -Default ''))" } else { $path }
+                            Path     = if ($ruleCmd -eq "process") { "[process] $([string](Get-WmtCleanupObjectValue -InputObject $rule -Name 'Cmd' -Default ''))" } elseif ($ruleCmd -eq "process.terminate") { "[process.terminate] $([string](Get-WmtCleanupObjectValue -InputObject $rule -Name 'Name' -Default ''))" } else { $path }
                             Search   = ""
                             Regex    = ""
                             WholeRegex  = ""
@@ -30666,16 +30666,31 @@ if ($isAnalyze) {
         $itemName = Get-WmtCleanupItemDisplayName -Item $item
         $processActions = @(Get-WmtCleanupObjectValue -InputObject $item -Name "ProcessActions" -Default @())
         foreach ($procAction in $processActions) {
-            $command = [string](Get-WmtCleanupObjectValue -InputObject $procAction -Name "Cmd" -Default "")
-            if ([string]::IsNullOrWhiteSpace($command)) { continue }
-            $previewList.Add([PSCustomObject]@{
-                    RuleName         = $itemName
-                    FilePath         = $command
-                    EntryType        = "Action"
-                    RawBytes         = 0
-                    IsProtected      = $false
-                    ProtectionReason = "External command; not executed during analysis"
-                })
+            $procCmd = [string](Get-WmtCleanupObjectValue -InputObject $procAction -Name "Command" -Default "process")
+            if ($procCmd -eq "process.terminate") {
+                $command = [string](Get-WmtCleanupObjectValue -InputObject $procAction -Name "Name" -Default "")
+                if ([string]::IsNullOrWhiteSpace($command)) { continue }
+                $previewList.Add([PSCustomObject]@{
+                        RuleName         = $itemName
+                        FilePath         = $command
+                        EntryType        = "Action"
+                        RawBytes         = 0
+                        IsProtected      = $false
+                        ProtectionReason = "External process terminate; not executed during analysis"
+                    })
+            }
+            else {
+                $command = [string](Get-WmtCleanupObjectValue -InputObject $procAction -Name "Cmd" -Default "")
+                if ([string]::IsNullOrWhiteSpace($command)) { continue }
+                $previewList.Add([PSCustomObject]@{
+                        RuleName         = $itemName
+                        FilePath         = $command
+                        EntryType        = "Action"
+                        RawBytes         = 0
+                        IsProtected      = $false
+                        ProtectionReason = "External command; not executed during analysis"
+                    })
+            }
         }
     }
 
