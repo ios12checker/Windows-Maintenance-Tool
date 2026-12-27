@@ -4806,7 +4806,7 @@ jobs:
                       Measure-Window $d $width 650
                       $header=$d.Content.Children[0]
                       Assert ($header.ActualHeight -lt 180) "Cleanup header wastes vertical space at width $width."
-                      foreach ($name in @('txtSearch','chkToggleWinapp2','chkToggleWinapp3','chkToggleCleanerML','chkToggleCleanerMLPending','chkSkipDownloads','chkCacheOnly','btnShowEnabled','txtCleanerLocalRefresh','txtCleanerRemoteRefresh','txtCleanerAutoClean','btnApplyCleanerIntervals','btnRefreshCleanerSources')) {
+                      foreach ($name in @('txtSearch','chkToggleWinapp2','chkToggleBleachBit','chkToggleWinapp3','chkToggleCleanerML','chkToggleCleanerMLPending','chkSkipDownloads','chkCacheOnly','btnShowEnabled','txtCleanerLocalRefresh','txtCleanerRemoteRefresh','txtCleanerAutoClean','btnApplyCleanerIntervals','btnRefreshCleanerSources')) {
                           $control=$d.FindName($name)
                           $position=$control.TranslatePoint([Windows.Point]::new(0,0),$header)
                           Assert ($position.X -ge 0 -and $position.X+$control.ActualWidth -le $header.ActualWidth+0.5 -and $position.Y+$control.ActualHeight -le $header.ActualHeight+0.5) "$name is clipped at cleanup width $width."

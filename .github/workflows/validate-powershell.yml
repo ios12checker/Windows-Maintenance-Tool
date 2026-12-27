@@ -922,7 +922,7 @@ jobs:
           if ($ruleCache.Count -ne 1 -or -not $ruleCache.ContainsKey('latest-signature') -or $ruleCache.ContainsKey('new-signature')) {
               throw 'Cleaner rule cache grew beyond one source signature.'
           }
-          if ($source -match '\\$script:(?:CleanerMlRulesMemoryCache|Winapp2RulesMemoryCache|Winapp3RulesMemoryCache)\\[\\$memoryKey\\]\\s*=') {
+          if ($source -match '\\$script:(?:CleanerMlRulesMemoryCache|BleachBitRulesMemoryCache|Winapp2RulesMemoryCache|Winapp3RulesMemoryCache)\\[\\$memoryKey\\]\\s*=') {
               throw 'Cleaner rule memory cache once again retains unbounded historical signatures.'
           }
           Write-Host 'PASS: cleaner rule memory caches retain only the latest definition snapshot.'

@@ -15297,6 +15297,7 @@ try {
         LoadWinapp2                = ConvertTo-WmtSettingsBoolean (Get-WmtSettingsMember -Settings $Settings -Name "LoadWinapp2" -Default $false) $false
         LoadWinapp3                = ConvertTo-WmtSettingsBoolean (Get-WmtSettingsMember -Settings $Settings -Name "LoadWinapp3" -Default $false) $false
         LoadCleanerML              = ConvertTo-WmtSettingsBoolean (Get-WmtSettingsMember -Settings $Settings -Name "LoadCleanerML" -Default $false) $false
+        LoadBleachBit              = ConvertTo-WmtSettingsBoolean (Get-WmtSettingsMember -Settings $Settings -Name "LoadBleachBit" -Default $false) $false
         LoadCleanerMLPending       = ConvertTo-WmtSettingsBoolean (Get-WmtSettingsMember -Settings $Settings -Name "LoadCleanerMLPending" -Default $false) $false
         SkipRuleDownloads          = ConvertTo-WmtSettingsBoolean (Get-WmtSettingsMember -Settings $Settings -Name "SkipRuleDownloads" -Default $false) $false
         CacheOnly                  = ConvertTo-WmtSettingsBoolean (Get-WmtSettingsMember -Settings $Settings -Name "CacheOnly" -Default $false) $false
@@ -15328,7 +15329,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($persistedJson)) { throw "settings.json is empty after the save operation." }
     $persistedSettings = ConvertFrom-Json -InputObject $persistedJson -ErrorAction Stop
     if ($null -eq $persistedSettings) { throw "settings.json could not be read back after the save operation." }
-    foreach ($requiredName in @('TempCleanup','CleanerAutoCleanMinutes','CleanerLocalRefreshMinutes','CleanerRemoteCheckMinutes','WingetIgnoreNames')) {
+    foreach ($requiredName in @('TempCleanup','CleanerAutoCleanMinutes','CleanerLocalRefreshMinutes','CleanerRemoteCheckMinutes','WingetIgnoreNames','LoadBleachBit')) {
         if (-not $persistedSettings.PSObject.Properties[$requiredName]) {
             throw "settings.json is missing the required '$requiredName' setting after save."
         }
@@ -15399,6 +15400,7 @@ $defaults = @{
     LoadWinapp2                = $false 
     LoadWinapp3                = $false
     LoadCleanerML              = $false
+    LoadBleachBit              = $false
     LoadCleanerMLPending       = $false
     SkipRuleDownloads          = $false
     CacheOnly                  = $false
@@ -15538,6 +15540,13 @@ if ($json) {
         if ($json.PSObject.Properties["LoadWinapp2"]) { $defaults.LoadWinapp2 = ConvertTo-WmtSettingsBoolean $json.LoadWinapp2 $false }
         if ($json.PSObject.Properties["LoadWinapp3"]) { $defaults.LoadWinapp3 = ConvertTo-WmtSettingsBoolean $json.LoadWinapp3 $false }
         if ($json.PSObject.Properties["LoadCleanerML"]) { $defaults.LoadCleanerML = ConvertTo-WmtSettingsBoolean $json.LoadCleanerML $false }
+        if ($json.PSObject.Properties["LoadBleachBit"]) { $defaults.LoadBleachBit = ConvertTo-WmtSettingsBoolean $json.LoadBleachBit $false }
+        elseif ($json.PSObject.Properties["LoadCleanerML"]) {
+            # Older builds used LoadCleanerML for the combined CleanerML and
+            # BleachBit source list. Preserve that selection when splitting the
+            # two sources into independent toggles.
+            $defaults.LoadBleachBit = $defaults.LoadCleanerML
+        }
         if ($json.PSObject.Properties["LoadCleanerMLPending"]) { $defaults.LoadCleanerMLPending = ConvertTo-WmtSettingsBoolean $json.LoadCleanerMLPending $false }
         if ($json.PSObject.Properties["SkipRuleDownloads"]) { $defaults.SkipRuleDownloads = ConvertTo-WmtSettingsBoolean $json.SkipRuleDownloads $false }
         if ($json.PSObject.Properties["CacheOnly"]) { $defaults.CacheOnly = ConvertTo-WmtSettingsBoolean $json.CacheOnly $false }
@@ -16585,7 +16594,7 @@ function Test-WmtCleanerCacheUpdatedSince {
 param([DateTime]$SinceUtc)
 
 $dataPath = Get-DataPath
-foreach ($name in @("winapp2_cache.meta.json", "winapp3_cache.meta.json", "cleanerml_cache.meta.json")) {
+foreach ($name in @("winapp2_cache.meta.json", "winapp3_cache.meta.json", "cleanerml_cache.meta.json", "bleachbit_cache.meta.json")) {
     $path = Join-Path $dataPath $name
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
     try {
@@ -16602,6 +16611,7 @@ function Clear-WmtCleanerRuleMemoryCaches {
 # Keep all cleaner providers symmetrical. Disk JSON/INI caches remain intact;
 # only the large parsed in-process object graphs are discarded.
 $script:CleanerMlRulesMemoryCache = $null
+$script:BleachBitRulesMemoryCache = $null
 $script:Winapp2RulesMemoryCache = $null
 $script:Winapp3RulesMemoryCache = $null
 }
@@ -20668,6 +20678,13 @@ namespace Wmt.Cleaner
         public string NRegex { get; set; }
         public string NWholeRegex { get; set; }
         public string Type { get; set; }
+        public string Name { get; set; }
+        public string Parameter { get; set; }
+        public string Address { get; set; }
+        public string Section { get; set; }
+        public string SameUser { get; set; }
+        public bool Skipped { get; set; }
+        public bool Unsupported { get; set; }
 
         public CleanerPath()
         {
@@ -20681,6 +20698,13 @@ namespace Wmt.Cleaner
             NRegex = String.Empty;
             NWholeRegex = String.Empty;
             Type = String.Empty;
+            Name = String.Empty;
+            Parameter = String.Empty;
+            Address = String.Empty;
+            Section = String.Empty;
+            SameUser = String.Empty;
+            Skipped = false;
+            Unsupported = false;
         }
     }
 
@@ -20689,11 +20713,16 @@ namespace Wmt.Cleaner
         public string Command { get; set; }
         public string Cmd { get; set; }
         public bool Wait { get; set; }
+        public string Name { get; set; }
+        public string SameUser { get; set; }
 
         public CleanerProcessAction()
         {
             Command = "process";
             Cmd = String.Empty;
+            Wait = true;
+            Name = String.Empty;
+            SameUser = String.Empty;
         }
     }
 
@@ -20710,6 +20739,7 @@ namespace Wmt.Cleaner
         public string Desc { get; set; }
         public bool IsInternal { get; set; }
         public bool IsCleanerML { get; set; }
+        public bool IsBleachBit { get; set; }
         public bool IsWinapp3 { get; set; }
         public string Source { get; set; }
 
@@ -20725,6 +20755,7 @@ namespace Wmt.Cleaner
             ExcludeKeys = new List<string>();
             Desc = String.Empty;
             Source = String.Empty;
+            IsBleachBit = false;
         }
     }
 
@@ -20750,6 +20781,7 @@ namespace Wmt.Cleaner
         public string ToolTipText { get; set; }
         public string Source { get; set; }
         public bool IsInternal { get; set; }
+        public bool IsBleachBit { get; set; }
         public bool IsWinapp3 { get; set; }
         public object Rule { get; set; }
         public Brush Foreground { get; set; }
@@ -21081,6 +21113,7 @@ namespace Wmt.Cleaner
             bool isInternal = GetBool(rule, "IsInternal", false);
             bool isWinapp3 = GetBool(rule, "IsWinapp3", false);
             bool isCleanerMl = GetBool(rule, "IsCleanerML", false);
+            bool isBleachBit = GetBool(rule, "IsBleachBit", false);
             string appGroup = GetString(rule, "AppGroup");
             string section = GetString(rule, "Section");
             string desc = GetString(rule, "Desc");
@@ -21100,6 +21133,11 @@ namespace Wmt.Cleaner
             {
                 displayLabel = displayName + " (winapp3.ini)";
                 source = "Winapp3";
+            }
+            else if (isBleachBit)
+            {
+                displayLabel = displayName + " (BleachBit)";
+                source = "BleachBit";
             }
             else if (isCleanerMl)
             {
@@ -21131,6 +21169,7 @@ namespace Wmt.Cleaner
             item.Desc = desc;
             item.Source = source;
             item.IsInternal = isInternal;
+            item.IsBleachBit = isBleachBit;
             item.IsWinapp3 = isWinapp3;
             item.Checked = checkedValue;
             item.Index = index;
@@ -21207,6 +21246,10 @@ namespace Wmt.Cleaner
                         if (pathRule == null) { continue; }
                         AddSearchPart(parts, GetString(pathRule, "Path"));
                         AddSearchPart(parts, GetString(pathRule, "Pattern"));
+                        AddSearchPart(parts, GetString(pathRule, "Section"));
+                        AddSearchPart(parts, GetString(pathRule, "Parameter"));
+                        AddSearchPart(parts, GetString(pathRule, "Address"));
+                        AddSearchPart(parts, GetString(pathRule, "Name"));
                     }
                 }
             }
@@ -21469,6 +21512,7 @@ namespace Wmt.Cleaner
             public string Desc;
             public string Source;
             public bool IsInternal;
+            public bool IsBleachBit;
             public bool IsWinapp3;
             public bool Checked;
             public int Index;
@@ -21967,7 +22011,7 @@ namespace Wmt.Cleaner
 
         // ---- CleanerML parser -------------------------------------------
 
-        public static CleanerRule[] ParseCleanerMlFile(string path)
+        public static CleanerRule[] ParseCleanerMlFile(string path, string source = "CleanerML")
         {
             if (String.IsNullOrEmpty(path)) { return new CleanerRule[0]; }
             XmlDocument document = new XmlDocument();
@@ -21980,6 +22024,9 @@ namespace Wmt.Cleaner
             XmlElement cleaner = document.DocumentElement;
             if (cleaner == null || !String.Equals(cleaner.Name, "cleaner", StringComparison.OrdinalIgnoreCase)) { return new CleanerRule[0]; }
             if (!OsAllowed(cleaner)) { return new CleanerRule[0]; }
+
+            bool isBleachBitSource = String.Equals(source, "BleachBit", StringComparison.OrdinalIgnoreCase);
+            string sourceLabel = isBleachBitSource ? "BleachBit" : "CleanerML";
 
             string cleanerId = AttributeValue(cleaner, "id");
             if (String.IsNullOrEmpty(cleanerId)) { cleanerId = Path.GetFileNameWithoutExtension(path); }
@@ -22068,10 +22115,12 @@ namespace Wmt.Cleaner
                     string command = AttributeValue(action, "command");
                     if (String.IsNullOrEmpty(command)) { command = "delete"; }
 
+                    // --- process command: external command execution (e.g. net stop, dism) ---
                     if (EqualsIgnoreCase(command, "process"))
                     {
                         string actionCmd = AttributeValue(action, "cmd");
-                        bool wait = false;
+                        // Wait defaults to true so an external command completes before WMT continues.
+                        bool wait = true;
                         string waitText = AttributeValue(action, "wait");
                         if (!String.IsNullOrEmpty(waitText)) { wait = !String.Equals(waitText, "false", StringComparison.OrdinalIgnoreCase); }
                         if (!String.IsNullOrWhiteSpace(actionCmd))
@@ -22085,19 +22134,98 @@ namespace Wmt.Cleaner
                         continue;
                     }
 
+                    // --- process.terminate command: kill an executable by name ---
+                    if (EqualsIgnoreCase(command, "process.terminate"))
+                    {
+                        string actionName = AttributeValue(action, "name");
+                        bool sameUser = true;
+                        string sameUserText = AttributeValue(action, "same_user");
+                        if (!String.IsNullOrEmpty(sameUserText)) { sameUser = !String.Equals(sameUserText, "false", StringComparison.OrdinalIgnoreCase); }
+                        if (!String.IsNullOrWhiteSpace(actionName))
+                        {
+                            CleanerProcessAction processAction = new CleanerProcessAction();
+                            processAction.Command = "process.terminate";
+                            processAction.Name = actionName;
+                            processAction.SameUser = sameUser ? "true" : "false";
+                            processActions.Add(processAction);
+                        }
+                        continue;
+                    }
+
+                    // --- winreg command: registry key/value deletion ---
                     if (EqualsIgnoreCase(command, "winreg"))
                     {
+                        string regName = AttributeValue(action, "name");
                         foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
                         {
                             if (String.IsNullOrWhiteSpace(expandedPath)) { continue; }
-                            CleanerPath pathRule = new CleanerPath();
-                            pathRule.Command = "winreg";
-                            pathRule.Path = expandedPath;
+                            CleanerPath pathRule = BuildPathRule("winreg", expandedPath, String.Empty, action);
+                            pathRule.Name = regName;
                             paths.Add(pathRule);
                         }
                         continue;
                     }
 
+                    // --- ini command: remove a section/parameter from a UTF-8 INI file ---
+                    if (EqualsIgnoreCase(command, "ini"))
+                    {
+                        string search = AttributeValue(action, "search");
+                        if (String.IsNullOrEmpty(search)) { search = "file"; }
+                        foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
+                        {
+                            if (!TestWindowsPath(expandedPath)) { continue; }
+                            CleanerPath pathRule = BuildPathRule("ini", expandedPath, search, action);
+                            pathRule.Section = AttributeValue(action, "section");
+                            pathRule.Parameter = AttributeValue(action, "parameter");
+                            paths.Add(pathRule);
+                        }
+                        continue;
+                    }
+
+                    // --- json command: delete an address path from a UTF-8 JSON file ---
+                    if (EqualsIgnoreCase(command, "json"))
+                    {
+                        string search = AttributeValue(action, "search");
+                        if (String.IsNullOrEmpty(search)) { search = "file"; }
+                        foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
+                        {
+                            if (!TestWindowsPath(expandedPath)) { continue; }
+                            CleanerPath pathRule = BuildPathRule("json", expandedPath, search, action);
+                            pathRule.Address = AttributeValue(action, "address");
+                            paths.Add(pathRule);
+                        }
+                        continue;
+                    }
+
+                    // --- cookie command: delete a cookie database/file ---
+                    if (EqualsIgnoreCase(command, "cookie"))
+                    {
+                        string search = AttributeValue(action, "search");
+                        if (String.IsNullOrEmpty(search)) { search = "file"; }
+                        foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
+                        {
+                            if (!TestWindowsPath(expandedPath)) { continue; }
+                            CleanerPath pathRule = BuildPathRule("cookie", expandedPath, search, action);
+                            paths.Add(pathRule);
+                        }
+                        continue;
+                    }
+
+                    // --- office_registrymodifications command: remove OpenOffice history items ---
+                    if (EqualsIgnoreCase(command, "office_registrymodifications"))
+                    {
+                        string search = AttributeValue(action, "search");
+                        if (String.IsNullOrEmpty(search)) { search = "file"; }
+                        foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
+                        {
+                            if (!TestWindowsPath(expandedPath)) { continue; }
+                            CleanerPath pathRule = BuildPathRule("office_registrymodifications", expandedPath, search, action);
+                            paths.Add(pathRule);
+                        }
+                        continue;
+                    }
+
+                    // --- truncate command: zero-out files instead of deleting ---
                     if (EqualsIgnoreCase(command, "truncate"))
                     {
                         string search = AttributeValue(action, "search");
@@ -22114,6 +22242,7 @@ namespace Wmt.Cleaner
                         continue;
                     }
 
+                    // --- sqlite.vacuum command: VACUUM SQLite databases ---
                     if (EqualsIgnoreCase(command, "sqlite.vacuum"))
                     {
                         string sqliteSearch = AttributeValue(action, "search");
@@ -22134,19 +22263,37 @@ namespace Wmt.Cleaner
                         continue;
                     }
 
-                    if (!EqualsIgnoreCase(command, "delete")) { continue; }
-                    string deleteSearch = AttributeValue(action, "search");
-                    if (String.IsNullOrEmpty(deleteSearch)) { deleteSearch = "file"; }
-                    if (!EqualsIgnoreCase(deleteSearch, "file") && !EqualsIgnoreCase(deleteSearch, "glob") &&
-                        !EqualsIgnoreCase(deleteSearch, "walk.files") && !EqualsIgnoreCase(deleteSearch, "walk.all") &&
-                        !EqualsIgnoreCase(deleteSearch, "walk.top") && !EqualsIgnoreCase(deleteSearch, "deep")) { continue; }
+                    // --- delete command (default/original behavior) ---
+                    if (EqualsIgnoreCase(command, "delete"))
+                    {
+                        string deleteSearch = AttributeValue(action, "search");
+                        if (String.IsNullOrEmpty(deleteSearch)) { deleteSearch = "file"; }
+                        if (!EqualsIgnoreCase(deleteSearch, "file") && !EqualsIgnoreCase(deleteSearch, "glob") &&
+                            !EqualsIgnoreCase(deleteSearch, "walk.files") && !EqualsIgnoreCase(deleteSearch, "walk.all") &&
+                            !EqualsIgnoreCase(deleteSearch, "walk.top") && !EqualsIgnoreCase(deleteSearch, "deep")) { continue; }
 
-                    string rawPath = AttributeValue(action, "path");
-                    if (String.IsNullOrEmpty(rawPath) && EqualsIgnoreCase(deleteSearch, "deep")) { rawPath = "%UserProfile%"; }
-                    foreach (string expandedPath in ExpandPathVariants(rawPath, variables, envMap))
+                        string rawPath = AttributeValue(action, "path");
+                        if (String.IsNullOrEmpty(rawPath) && EqualsIgnoreCase(deleteSearch, "deep")) { rawPath = "%UserProfile%"; }
+                        foreach (string expandedPath in ExpandPathVariants(rawPath, variables, envMap))
+                        {
+                            if (!TestWindowsPath(expandedPath)) { continue; }
+                            CleanerPath pathRule = BuildPathRule("delete", expandedPath, deleteSearch, action);
+                            paths.Add(pathRule);
+                        }
+                        continue;
+                    }
+
+                    // --- unknown/unsupported command: report visibly, never delete ---
+                    foreach (string expandedPath in ExpandPathVariants(AttributeValue(action, "path"), variables, envMap))
                     {
                         if (!TestWindowsPath(expandedPath)) { continue; }
-                        CleanerPath pathRule = BuildPathRule("delete", expandedPath, deleteSearch, action);
+                        CleanerPath pathRule = new CleanerPath();
+                        pathRule.Command = command;
+                        pathRule.Path = expandedPath;
+                        pathRule.Search = String.Empty;
+                        pathRule.Type = String.Empty;
+                        pathRule.Skipped = true;
+                        pathRule.Unsupported = true;
                         paths.Add(pathRule);
                     }
                 }
@@ -22164,6 +22311,13 @@ namespace Wmt.Cleaner
                         if (PathEvidence(pathRule.Path, pathRule.Search)) { hasEvidence = true; break; }
                         continue;
                     }
+                    if (pathRule.Skipped || pathRule.Unsupported)
+                    {
+                        // Skipped/unsupported actions are still reported when their
+                        // target is present on the system.
+                        if (PathEvidence(pathRule.Path, pathRule.Search)) { hasEvidence = true; break; }
+                        continue;
+                    }
                     if (PathEvidence(pathRule.Path, pathRule.Search)) { hasEvidence = true; break; }
                 }
 
@@ -22171,7 +22325,7 @@ namespace Wmt.Cleaner
                 {
                     CleanerRule rule = new CleanerRule();
                     rule.Name = cleanerName + " - " + optionName;
-                    rule.ID = Regex.Replace(String.Format("CleanerML_{0}_{1}", cleanerId, optionId), "[^a-zA-Z0-9_]", String.Empty);
+                    rule.ID = Regex.Replace(String.Format("{0}_{1}_{2}", sourceLabel, cleanerId, optionId), "[^a-zA-Z0-9_]", String.Empty);
                     rule.Section = CleanerMlSection(cleanerName);
                     rule.AppGroup = cleanerName;
                     rule.Paths = paths;
@@ -22179,8 +22333,9 @@ namespace Wmt.Cleaner
                     rule.ProcessNames = processNames;
                     rule.Desc = JoinNonEmpty(" ", cleanerDesc, optionDesc, optionWarning);
                     rule.IsInternal = false;
-                    rule.IsCleanerML = true;
-                    rule.Source = "CleanerML";
+                    rule.IsBleachBit = isBleachBitSource;
+                    rule.IsCleanerML = !isBleachBitSource;
+                    rule.Source = sourceLabel;
                     rules.Add(rule);
                 }
             }
@@ -22198,6 +22353,11 @@ namespace Wmt.Cleaner
             pathRule.WholeRegex = AttributeValue(action, "wholeregex");
             pathRule.NRegex = AttributeValue(action, "nregex");
             pathRule.NWholeRegex = AttributeValue(action, "nwholeregex");
+            pathRule.Name = AttributeValue(action, "name");
+            pathRule.Parameter = AttributeValue(action, "parameter");
+            pathRule.Address = AttributeValue(action, "address");
+            pathRule.Section = AttributeValue(action, "section");
+            pathRule.SameUser = AttributeValue(action, "same_user");
             string type = AttributeValue(action, "type");
             if (String.IsNullOrEmpty(type) && EqualsIgnoreCase(search, "file")) { type = "f"; }
             pathRule.Type = type;
@@ -24227,48 +24387,65 @@ return $false
 
 # Upstream archives we manage locally.
 function Test-WmtBleachBitUpstreamCleanerSourcesMissing {
-param([string]$DataPath = (Get-DataPath))
+param(
+    [string]$DataPath = (Get-DataPath),
+    [ValidateSet("All", "BleachBit", "CleanerML")]
+    [string]$Source = "All"
+)
 
-foreach ($dir in @(
-        (Join-Path $DataPath "bleachbit_cleanerml\cleanerml-master\release"),
-        (Join-Path $DataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners")
-    )) {
+$dirs = [System.Collections.Generic.List[string]]::new()
+if ($Source -in @("All", "BleachBit")) {
+    [void]$dirs.Add((Join-Path $DataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners"))
+}
+if ($Source -in @("All", "CleanerML")) {
+    [void]$dirs.Add((Join-Path $DataPath "bleachbit_cleanerml\cleanerml-master\release"))
+}
+foreach ($dir in $dirs) {
     if (-not (Test-WmtCleanerMlXmlDirectory -Path $dir)) { return $true }
 }
 return $false
 }
 
 function Get-WmtBleachBitCleanerXmlDirectories {
-param([switch]$IncludePending)
+param(
+    [switch]$IncludePending,
+    [ValidateSet("All", "BleachBit", "CleanerML")]
+    [string]$Source = "All"
+)
 
 $dataPath = Get-DataPath
 $dirs = [System.Collections.Generic.List[string]]::new()
 $installRoots = @(Get-WmtBleachBitInstallRoots)
 
-# Follow BleachBit's cleaner precedence: portable/local, installed system, then
-# the user's personal cleaner directory. Upstream snapshots are fallbacks.
-foreach ($installRoot in $installRoots) {
-    [void]$dirs.Add((Join-Path $installRoot "cleaners"))
-}
-foreach ($installRoot in $installRoots) {
-    [void]$dirs.Add((Join-Path $installRoot "share\cleaners"))
-}
-if (-not [string]::IsNullOrWhiteSpace([string]$env:ProgramFiles)) {
-    [void]$dirs.Add((Join-Path $env:ProgramFiles "BleachBit\share\cleaners"))
-}
-if (${env:ProgramFiles(x86)}) {
-    [void]$dirs.Add((Join-Path ${env:ProgramFiles(x86)} "BleachBit\share\cleaners"))
-}
-if (-not [string]::IsNullOrWhiteSpace([string]$env:APPDATA)) {
-    [void]$dirs.Add((Join-Path $env:APPDATA "BleachBit\cleaners"))
+if ($Source -in @("All", "BleachBit")) {
+    # Follow BleachBit's cleaner precedence: portable/local, installed system,
+    # then the user's personal cleaner directory. Upstream snapshots are fallbacks.
+    foreach ($installRoot in $installRoots) {
+        [void]$dirs.Add((Join-Path $installRoot "cleaners"))
+    }
+    foreach ($installRoot in $installRoots) {
+        [void]$dirs.Add((Join-Path $installRoot "share\cleaners"))
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$env:ProgramFiles)) {
+        [void]$dirs.Add((Join-Path $env:ProgramFiles "BleachBit\share\cleaners"))
+    }
+    if (${env:ProgramFiles(x86)}) {
+        [void]$dirs.Add((Join-Path ${env:ProgramFiles(x86)} "BleachBit\share\cleaners"))
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$env:APPDATA)) {
+        [void]$dirs.Add((Join-Path $env:APPDATA "BleachBit\cleaners"))
+    }
+
+    # Upstream BleachBit repository: bundled system cleaners.
+    [void]$dirs.Add((Join-Path $dataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners"))
 }
 
-# Upstream BleachBit repository: bundled system cleaners.
-[void]$dirs.Add((Join-Path $dataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners"))
-# Upstream CleanerML repository (master branch): vetted release and optional pending.
-[void]$dirs.Add((Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master\release"))
-if ($IncludePending) {
-    [void]$dirs.Add((Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master\pending"))
+if ($Source -in @("All", "CleanerML")) {
+    # Upstream CleanerML repository (master branch): vetted release and optional pending.
+    [void]$dirs.Add((Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master\release"))
+    if ($IncludePending) {
+        [void]$dirs.Add((Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master\pending"))
+    }
 }
 
 $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -24282,9 +24459,13 @@ return $existing.ToArray()
 }
 
 function Get-WmtBleachBitCleanerXmlFiles {
-param([switch]$IncludePending)
+param(
+    [switch]$IncludePending,
+    [ValidateSet("All", "BleachBit", "CleanerML")]
+    [string]$Source = "All"
+)
 
-$dirs = @(Get-WmtBleachBitCleanerXmlDirectories -IncludePending:$IncludePending)
+$dirs = @(Get-WmtBleachBitCleanerXmlDirectories -IncludePending:$IncludePending -Source $Source)
 if ($dirs.Count -eq 0) { return @() }
 
 $files = [System.Collections.Generic.List[object]]::new()
@@ -24660,7 +24841,7 @@ finally {
 }
 
 function Get-WmtCleanerSourceStatusSummary {
-param([string[]]$Sources = @("Winapp2", "Winapp3", "CleanerML"))
+param([string[]]$Sources = @("Winapp2", "Winapp3", "BleachBit", "CleanerML"))
 $parts = [System.Collections.Generic.List[string]]::new()
 foreach ($source in @($Sources)) {
     $state = Get-WmtCleanerSourceState -Source $source
@@ -24795,6 +24976,10 @@ finally {
 }
 
 function Update-WmtBleachBitCleanerMlFiles {
+param(
+    [ValidateSet("All", "BleachBit", "CleanerML")]
+    [string]$Source = "All"
+)
 $dataPath = Get-DataPath
 $targetRoot = Join-Path $dataPath "bleachbit_cleanerml"
 try { [System.IO.Directory]::CreateDirectory($targetRoot) | Out-Null } catch {}
@@ -24820,6 +25005,7 @@ $sources = @(
 
 $updated = $false
 foreach ($source in $sources) {
+    if ($Source -ne "All" -and $source.Source -ne $Source) { continue }
     if (Update-WmtCleanerMlSourceArchive -Source $source.Source -Url $source.Url -ArchivePrefix $source.ArchivePrefix -CanonicalRoot $source.CanonicalRoot -RequiredSubdirectory $source.RequiredSubdirectory -LogLabel $source.LogLabel) {
         $updated = $true
     }
@@ -24844,11 +25030,17 @@ return "Applications"
 }
 
 function ConvertFrom-WmtCleanerMlFile {
-param([string]$Path)
+param(
+    [string]$Path,
+    [ValidateSet("BleachBit", "CleanerML")]
+    [string]$Source = "CleanerML"
+)
+
+$isBleachBitSource = [string]::Equals($Source, "BleachBit", [System.StringComparison]::OrdinalIgnoreCase)
 
 if (Test-WmtCleanerAcceleratorReady) {
     try {
-        $typedRules = [Wmt.Cleaner.Api]::ParseCleanerMlFile($Path)
+        $typedRules = [Wmt.Cleaner.Api]::ParseCleanerMlFile($Path, $Source)
         if ($null -ne $typedRules) { return $typedRules }
     }
     catch {
@@ -24930,7 +25122,8 @@ foreach ($option in @($cleaner.option)) {
         # --- process command: external command execution (e.g. net stop, dism) ---
         if ($cmd -eq "process") {
             $actionCmd = if ($action.cmd) { [string]$action.cmd } else { "" }
-            $actionWait = if ($action.wait) { [string]$action.wait -ne "false" } else { $false }
+            # Wait defaults to true so an external command completes before WMT continues.
+            $actionWait = if ($action.PSObject.Properties["wait"]) { [string]$action.wait -ne "false" } else { $true }
             if (-not [string]::IsNullOrWhiteSpace($actionCmd)) {
                 [void]$processActions.Add([PSCustomObject]@{
                         Command = "process"
@@ -24941,14 +25134,30 @@ foreach ($option in @($cleaner.option)) {
             continue
         }
 
-        # --- winreg command: registry key deletion ---
+        # --- process.terminate command: kill an executable by name ---
+        if ($cmd -eq "process.terminate") {
+            $actionName = if ($action.name) { [string]$action.name } else { "" }
+            $sameUser = if ($action.PSObject.Properties["same_user"]) { [string]$action.same_user -ne "false" } else { $true }
+            if (-not [string]::IsNullOrWhiteSpace($actionName)) {
+                [void]$processActions.Add([PSCustomObject]@{
+                        Command  = "process.terminate"
+                        Name     = $actionName
+                        SameUser = $sameUser
+                    })
+            }
+            continue
+        }
+
+        # --- winreg command: registry key/value deletion ---
         if ($cmd -eq "winreg") {
             $regPath = if ($action.path) { [string]$action.path } else { "" }
+            $regName = if ($action.PSObject.Properties["name"]) { [string]$action.name } else { "" }
             foreach ($expandedPath in (Expand-WmtCleanerMlPathVariants -Path $regPath -Variables $variables)) {
                 if (-not [string]::IsNullOrWhiteSpace($expandedPath)) {
                     [void]$paths.Add([PSCustomObject]@{
                             Command = "winreg"
                             Path    = $expandedPath
+                            Name    = $regName
                             Search  = ""
                             Regex   = ""
                             WholeRegex  = ""
@@ -24957,6 +25166,92 @@ foreach ($option in @($cleaner.option)) {
                             Type    = ""
                         })
                 }
+            }
+            continue
+        }
+
+        # --- ini command: remove a section/parameter from a UTF-8 INI file ---
+        if ($cmd -eq "ini") {
+            $section = if ($action.section) { [string]$action.section } else { "" }
+            $parameter = if ($action.PSObject.Properties["parameter"]) { [string]$action.parameter } else { "" }
+            $search = if ($action.search) { [string]$action.search } else { "file" }
+            $rawPath = if ($action.path) { [string]$action.path } else { "" }
+            foreach ($expandedPath in (Expand-WmtCleanerMlPathVariants -Path $rawPath -Variables $variables)) {
+                if (-not (Test-WmtCleanerMlWindowsPath $expandedPath)) { continue }
+                [void]$paths.Add([PSCustomObject]@{
+                        Command     = "ini"
+                        Path        = $expandedPath
+                        Section     = $section
+                        Parameter   = $parameter
+                        Search      = $search
+                        Regex       = ""
+                        WholeRegex  = ""
+                        NRegex      = ""
+                        NWholeRegex = ""
+                        Type        = "f"
+                    })
+            }
+            continue
+        }
+
+        # --- json command: delete an address path from a UTF-8 JSON file ---
+        if ($cmd -eq "json") {
+            $address = if ($action.PSObject.Properties["address"]) { [string]$action.address } else { "" }
+            $search = if ($action.search) { [string]$action.search } else { "file" }
+            $rawPath = if ($action.path) { [string]$action.path } else { "" }
+            foreach ($expandedPath in (Expand-WmtCleanerMlPathVariants -Path $rawPath -Variables $variables)) {
+                if (-not (Test-WmtCleanerMlWindowsPath $expandedPath)) { continue }
+                [void]$paths.Add([PSCustomObject]@{
+                        Command     = "json"
+                        Path        = $expandedPath
+                        Address     = $address
+                        Search      = $search
+                        Regex       = ""
+                        WholeRegex  = ""
+                        NRegex      = ""
+                        NWholeRegex = ""
+                        Type        = "f"
+                    })
+            }
+            continue
+        }
+
+        # --- cookie command: delete a cookie database/file ---
+        if ($cmd -eq "cookie") {
+            $search = if ($action.search) { [string]$action.search } else { "file" }
+            $rawPath = if ($action.path) { [string]$action.path } else { "" }
+            foreach ($expandedPath in (Expand-WmtCleanerMlPathVariants -Path $rawPath -Variables $variables)) {
+                if (-not (Test-WmtCleanerMlWindowsPath $expandedPath)) { continue }
+                [void]$paths.Add([PSCustomObject]@{
+                        Command     = "cookie"
+                        Path        = $expandedPath
+                        Search      = $search
+                        Regex       = ""
+                        WholeRegex  = ""
+                        NRegex      = ""
+                        NWholeRegex = ""
+                        Type        = "f"
+                    })
+            }
+            continue
+        }
+
+        # --- office_registrymodifications command: remove OpenOffice history items ---
+        if ($cmd -eq "office_registrymodifications") {
+            $search = if ($action.search) { [string]$action.search } else { "file" }
+            $rawPath = if ($action.path) { [string]$action.path } else { "" }
+            foreach ($expandedPath in (Expand-WmtCleanerMlPathVariants -Path $rawPath -Variables $variables)) {
+                if (-not (Test-WmtCleanerMlWindowsPath $expandedPath)) { continue }
+                [void]$paths.Add([PSCustomObject]@{
+                        Command     = "office_registrymodifications"
+                        Path        = $expandedPath
+                        Search      = $search
+                        Regex       = ""
+                        WholeRegex  = ""
+                        NRegex      = ""
+                        NWholeRegex = ""
+                        Type        = "f"
+                    })
             }
             continue
         }
@@ -25004,22 +25299,42 @@ foreach ($option in @($cleaner.option)) {
         }
 
         # --- delete command (default/original behavior) ---
-        if ($cmd -ne "delete") { continue }
-        $search = if ($action.search) { [string]$action.search } else { "file" }
-        if ($search -notin @("file", "glob", "walk.files", "walk.all", "walk.top", "deep")) { continue }
+        if ($cmd -eq "delete") {
+            $search = if ($action.search) { [string]$action.search } else { "file" }
+            if ($search -notin @("file", "glob", "walk.files", "walk.all", "walk.top", "deep")) { continue }
 
-        $rawPath = if ($action.path) { [string]$action.path } elseif ($search -eq "deep") { "%UserProfile%" } else { "" }
+            $rawPath = if ($action.path) { [string]$action.path } elseif ($search -eq "deep") { "%UserProfile%" } else { "" }
+            foreach ($expandedPath in (Expand-WmtCleanerMlPathVariants -Path $rawPath -Variables $variables)) {
+                if (-not (Test-WmtCleanerMlWindowsPath $expandedPath)) { continue }
+                [void]$paths.Add([PSCustomObject]@{
+                        Command     = "delete"
+                        Path        = $expandedPath
+                        Search      = $search
+                        Regex       = if ($action.regex) { [string]$action.regex } else { "" }
+                        WholeRegex  = if ($action.wholeregex) { [string]$action.wholeregex } else { "" }
+                        NRegex      = if ($action.nregex) { [string]$action.nregex } else { "" }
+                        NWholeRegex = if ($action.nwholeregex) { [string]$action.nwholeregex } else { "" }
+                        Type        = if ($action.type) { [string]$action.type } elseif ($search -eq "file") { "f" } else { "" }
+                    })
+            }
+            continue
+        }
+
+        # --- unknown/unsupported command: report visibly, never delete ---
+        $rawPath = if ($action.path) { [string]$action.path } else { "" }
         foreach ($expandedPath in (Expand-WmtCleanerMlPathVariants -Path $rawPath -Variables $variables)) {
             if (-not (Test-WmtCleanerMlWindowsPath $expandedPath)) { continue }
             [void]$paths.Add([PSCustomObject]@{
-                    Command     = "delete"
+                    Command     = $cmd
                     Path        = $expandedPath
-                    Search      = $search
-                    Regex       = if ($action.regex) { [string]$action.regex } else { "" }
-                    WholeRegex  = if ($action.wholeregex) { [string]$action.wholeregex } else { "" }
-                    NRegex      = if ($action.nregex) { [string]$action.nregex } else { "" }
-                    NWholeRegex = if ($action.nwholeregex) { [string]$action.nwholeregex } else { "" }
-                    Type        = if ($action.type) { [string]$action.type } elseif ($search -eq "file") { "f" } else { "" }
+                    Search      = ""
+                    Regex       = ""
+                    WholeRegex  = ""
+                    NRegex      = ""
+                    NWholeRegex = ""
+                    Type        = ""
+                    Skipped     = $true
+                    Unsupported   = $true
                 })
         }
     }
@@ -25048,7 +25363,8 @@ foreach ($option in @($cleaner.option)) {
     }
 
     if (($paths.Count -gt 0 -and $hasCleanerMlEvidence) -or $hasNonPathActions) {
-        $safeId = ("CleanerML_{0}_{1}" -f $cleanerId, $optionId) -replace '[^a-zA-Z0-9_]', ''
+        $sourceLabel = if ($isBleachBitSource) { "BleachBit" } else { "CleanerML" }
+        $safeId = ("{0}_{1}_{2}" -f $sourceLabel, $cleanerId, $optionId) -replace '[^a-zA-Z0-9_]', ''
         [void]$rules.Add([PSCustomObject]@{
                 Name         = "$cleanerName - $optionName"
                 ID           = $safeId
@@ -25059,8 +25375,9 @@ foreach ($option in @($cleaner.option)) {
                 ProcessNames = @($processNames)
                 Desc         = (@($cleanerDesc, $optionDesc, $optionWarning) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join " "
                 IsInternal   = $false
-                IsCleanerML  = $true
-                Source       = "CleanerML"
+                IsBleachBit  = $isBleachBitSource
+                IsCleanerML  = -not $isBleachBitSource
+                Source       = $sourceLabel
             })
     }
 }
@@ -25068,91 +25385,100 @@ foreach ($option in @($cleaner.option)) {
 return $rules.ToArray()
 }
 
-function Get-BleachBitCleanerMlRules {
-param([switch]$Download, [switch]$IncludePending, [switch]$SkipDownloads, [switch]$CacheOnly)
+function Get-WmtCleanerMlRulesForOneSource {
+param(
+    [Parameter(Mandatory = $true)][string]$Source,
+    [Parameter(Mandatory = $true)][string]$CachePath,
+    [Parameter(Mandatory = $true)][string]$CacheMetaPath,
+    [Parameter(Mandatory = $true)][int]$CacheVersion,
+    [switch]$IncludePending,
+    [switch]$Download,
+    [switch]$SkipDownloads,
+    [switch]$CacheOnly
+)
 
-$dataPath = Get-DataPath
-$cachePath = Join-Path $dataPath "cleanerml_cache.json"
-$cacheMetaPath = Join-Path $dataPath "cleanerml_cache.meta.json"
-$cacheVersion = if ($IncludePending) { 9 } else { 8 }
-
+$cacheRef = $null
 if (Test-WmtCleanerRuleMemoryCacheEnabled) {
-    if (-not $script:CleanerMlRulesMemoryCache) { $script:CleanerMlRulesMemoryCache = @{} }
+    if ([string]::Equals($Source, "BleachBit", [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not $script:BleachBitRulesMemoryCache) { $script:BleachBitRulesMemoryCache = @{} }
+        $cacheRef = $script:BleachBitRulesMemoryCache
+    }
+    else {
+        if (-not $script:CleanerMlRulesMemoryCache) { $script:CleanerMlRulesMemoryCache = @{} }
+        $cacheRef = $script:CleanerMlRulesMemoryCache
+    }
 }
+
 $fastMemoryKey = ""
 if (-not $Download) {
     try {
-        $fastCacheInfo = Get-Item -LiteralPath $cachePath -ErrorAction Stop
-        $fastMemoryKey = "fast|{0}|{1}|{2}|{3}" -f $cacheVersion, [int64]$fastCacheInfo.Length, $fastCacheInfo.LastWriteTimeUtc.Ticks, [bool]$CacheOnly
+        $fastCacheInfo = Get-Item -LiteralPath $CachePath -ErrorAction Stop
+        $fastMemoryKey = "fast|{0}|{1}|{2}|{3}" -f $CacheVersion, [int64]$fastCacheInfo.Length, $fastCacheInfo.LastWriteTimeUtc.Ticks, [bool]$CacheOnly
     }
     catch {}
 }
-if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $fastMemoryKey -and $script:CleanerMlRulesMemoryCache.ContainsKey($fastMemoryKey)) {
-    return (Select-WmtCleanerMlUsableRules -Rules $script:CleanerMlRulesMemoryCache[$fastMemoryKey])
+if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $fastMemoryKey -and $cacheRef -and $cacheRef.ContainsKey($fastMemoryKey)) {
+    return (Select-WmtCleanerMlUsableRules -Rules $cacheRef[$fastMemoryKey])
 }
 
-if (-not $Download -and -not $CacheOnly -and (Test-WmtCleanerLocalCacheFresh -CachePath $cachePath -MetaPath $cacheMetaPath -CacheVersion $cacheVersion)) {
+if (-not $Download -and -not $CacheOnly -and (Test-WmtCleanerLocalCacheFresh -CachePath $CachePath -MetaPath $CacheMetaPath -CacheVersion $CacheVersion)) {
     try {
-        $fastRules = @(Read-WmtJsonRuleCache -Path $cachePath)
+        $fastRules = @(Read-WmtJsonRuleCache -Path $CachePath)
         if ($fastRules.Count -gt 0) {
             $fastRules = @(Select-WmtCleanerMlUsableRules -Rules $fastRules)
-            if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $fastMemoryKey) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $script:CleanerMlRulesMemoryCache -Key $fastMemoryKey -Rules $fastRules }
+            if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $fastMemoryKey -and $cacheRef) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $cacheRef -Key $fastMemoryKey -Rules $fastRules }
             return $fastRules
         }
     }
     catch {}
 }
 
-# Remove the legacy bleachbit-master download tree left by older WMT builds.
-# The current upstream BleachBit cleaners are stored under bleachbit-builtin-master.
-$oldBleachbitRoot = Join-Path $dataPath "bleachbit_cleanerml\bleachbit-master"
-if (Test-Path -LiteralPath $oldBleachbitRoot) {
-    try { Remove-Item -LiteralPath $oldBleachbitRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+if ($Download -and -not $SkipDownloads) { [void](Update-WmtBleachBitCleanerMlFiles -Source $Source) }
+if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and -not $cacheRef) {
+    if ([string]::Equals($Source, "BleachBit", [System.StringComparison]::OrdinalIgnoreCase)) { $script:BleachBitRulesMemoryCache = @{}; $cacheRef = $script:BleachBitRulesMemoryCache }
+    else { $script:CleanerMlRulesMemoryCache = @{}; $cacheRef = $script:CleanerMlRulesMemoryCache }
 }
 
-if ($Download -and -not $SkipDownloads) { [void](Update-WmtBleachBitCleanerMlFiles) }
-if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and -not $script:CleanerMlRulesMemoryCache) { $script:CleanerMlRulesMemoryCache = @{} }
-
-$xmlFiles = @(Get-WmtBleachBitCleanerXmlFiles -IncludePending:$IncludePending)
+$xmlFiles = @(Get-WmtBleachBitCleanerXmlFiles -Source $Source -IncludePending:$IncludePending)
 $sourceSignature = Get-WmtCleanerMlSourceSignature -XmlFiles $xmlFiles
 $memoryKey = if ($sourceSignature.FileCount -gt 0) {
-    "{0}|{1}|{2}|{3}" -f $cacheVersion, [int]$sourceSignature.FileCount, [int64]$sourceSignature.TotalLength, [int64]$sourceSignature.LatestWriteUtcTicks
+    "{0}|{1}|{2}|{3}" -f $CacheVersion, [int]$sourceSignature.FileCount, [int64]$sourceSignature.TotalLength, [int64]$sourceSignature.LatestWriteUtcTicks
 }
-elseif (Test-Path $cachePath) {
-    $cacheInfo = Get-Item -LiteralPath $cachePath -ErrorAction SilentlyContinue
+elseif (Test-Path $CachePath) {
+    $cacheInfo = Get-Item -LiteralPath $CachePath -ErrorAction SilentlyContinue
     if ($cacheInfo) { "cache-only|{0}|{1}" -f [int64]$cacheInfo.Length, $cacheInfo.LastWriteTimeUtc.Ticks } else { "" }
 }
 else { "" }
 
-if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and -not $Download -and $memoryKey -and $script:CleanerMlRulesMemoryCache -and $script:CleanerMlRulesMemoryCache.ContainsKey($memoryKey)) {
-    return (Select-WmtCleanerMlUsableRules -Rules $script:CleanerMlRulesMemoryCache[$memoryKey])
+if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and -not $Download -and $memoryKey -and $cacheRef -and $cacheRef.ContainsKey($memoryKey)) {
+    return (Select-WmtCleanerMlUsableRules -Rules $cacheRef[$memoryKey])
 }
 
 # --- CACHE ONLY MODE ---
-if ($CacheOnly -and (Test-Path $cachePath)) {
+if ($CacheOnly -and (Test-Path $CachePath)) {
     try {
-        $cachedRules = @(Read-WmtJsonRuleCache -Path $cachePath)
+        $cachedRules = @(Read-WmtJsonRuleCache -Path $CachePath)
         if ($cachedRules.Count -gt 0) {
             $cachedRules = @(Select-WmtCleanerMlUsableRules -Rules $cachedRules)
-            if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $memoryKey) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $script:CleanerMlRulesMemoryCache -Key $memoryKey -Rules $cachedRules }
+            if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $memoryKey -and $cacheRef) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $cacheRef -Key $memoryKey -Rules $cachedRules }
             return $cachedRules
         }
     }
-    catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML cache-only load error: $($_.Exception.Message)" } }
+    catch { if ($script:WmtDebug) { Write-GuiLog "Cleaner rules ($Source) cache-only load error: $($_.Exception.Message)" } }
 }
 
 $forceRebuild = $false
-if (Test-Path $cachePath) {
+if (Test-Path $CachePath) {
     try {
         if ($sourceSignature.FileCount -gt 0) {
-            $cacheInfo = Get-Item -LiteralPath $cachePath -ErrorAction Stop
+            $cacheInfo = Get-Item -LiteralPath $CachePath -ErrorAction Stop
             $meta = $null
-            if (Test-Path $cacheMetaPath) {
-                $meta = Read-WmtSharedTextFile -Path $cacheMetaPath | ConvertFrom-Json -ErrorAction Stop
+            if (Test-Path $CacheMetaPath) {
+                $meta = Read-WmtSharedTextFile -Path $CacheMetaPath | ConvertFrom-Json -ErrorAction Stop
             }
 
             if ($meta) {
-                if (-not (Test-WmtCleanerMlCacheMetaMatch -Meta $meta -SourceSignature $sourceSignature -CacheVersion $cacheVersion)) {
+                if (-not (Test-WmtCleanerMlCacheMetaMatch -Meta $meta -SourceSignature $sourceSignature -CacheVersion $CacheVersion)) {
                     $forceRebuild = $true
                 }
                 # Source files were deleted since last cache build
@@ -25166,25 +25492,25 @@ if (Test-Path $cachePath) {
         }
         else {
             # No source XML files found — check if cache was built from files that no longer exist
-            if (Test-Path $cacheMetaPath) {
-                $meta = Read-WmtSharedTextFile -Path $cacheMetaPath | ConvertFrom-Json -ErrorAction Stop
-                if ([int]$meta.CacheVersion -ne $cacheVersion) { $forceRebuild = $true }
+            if (Test-Path $CacheMetaPath) {
+                $meta = Read-WmtSharedTextFile -Path $CacheMetaPath | ConvertFrom-Json -ErrorAction Stop
+                if ([int]$meta.CacheVersion -ne $CacheVersion) { $forceRebuild = $true }
                 elseif ([int]$meta.FileCount -gt 0) { $forceRebuild = $true }
             }
         }
     }
-    catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML cache validation error: $($_.Exception.Message)" }; $forceRebuild = ($sourceSignature.FileCount -gt 0) }
+    catch { if ($script:WmtDebug) { Write-GuiLog "Cleaner rules ($Source) cache validation error: $($_.Exception.Message)" }; $forceRebuild = ($sourceSignature.FileCount -gt 0) }
 }
 
-if (-not $forceRebuild -and (Test-Path $cachePath)) {
+if (-not $forceRebuild -and (Test-Path $CachePath)) {
     try {
-        $cachedRules = @(Read-WmtJsonRuleCache -Path $cachePath)
+        $cachedRules = @(Read-WmtJsonRuleCache -Path $CachePath)
         if ($cachedRules.Count -gt 0) {
             $cachedRules = @(Select-WmtCleanerMlUsableRules -Rules $cachedRules)
-            if (($sourceSignature.FileCount -gt 0) -and -not (Test-Path $cacheMetaPath)) {
+            if (($sourceSignature.FileCount -gt 0) -and -not (Test-Path $CacheMetaPath)) {
                 try {
-                    Set-WmtJsonCacheFile -Path $cacheMetaPath -InputObject ([PSCustomObject]@{
-                        CacheVersion        = $cacheVersion
+                    Set-WmtJsonCacheFile -Path $CacheMetaPath -InputObject ([PSCustomObject]@{
+                        CacheVersion        = $CacheVersion
                         FileCount           = [int]$sourceSignature.FileCount
                         TotalLength         = [int64]$sourceSignature.TotalLength
                         LatestWriteUtcTicks = [int64]$sourceSignature.LatestWriteUtcTicks
@@ -25194,19 +25520,19 @@ if (-not $forceRebuild -and (Test-Path $cachePath)) {
                 }
                 catch {}
             }
-            Set-WmtCleanerLocalRefreshStamp -MetaPath $cacheMetaPath
-            if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $memoryKey) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $script:CleanerMlRulesMemoryCache -Key $memoryKey -Rules $cachedRules }
+            Set-WmtCleanerLocalRefreshStamp -MetaPath $CacheMetaPath
+            if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $memoryKey -and $cacheRef) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $cacheRef -Key $memoryKey -Rules $cachedRules }
             return $cachedRules
         }
     }
-    catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML cache load error: $($_.Exception.Message)" } }
+    catch { if ($script:WmtDebug) { Write-GuiLog "Cleaner rules ($Source) cache load error: $($_.Exception.Message)" } }
 }
 
 if ($xmlFiles.Count -eq 0) { return @() }
 
 $allRules = New-Object System.Collections.Generic.List[object]
 foreach ($file in $xmlFiles) {
-    foreach ($rule in @(ConvertFrom-WmtCleanerMlFile -Path $file.FullName)) {
+    foreach ($rule in @(ConvertFrom-WmtCleanerMlFile -Path $file.FullName -Source $Source)) {
         [void]$allRules.Add($rule)
     }
 }
@@ -25214,21 +25540,71 @@ foreach ($file in $xmlFiles) {
 $final = @($allRules.ToArray() | Group-Object ID | ForEach-Object { $_.Group[0] } | Sort-Object Section, AppGroup, Name)
 
 try {
-    Set-WmtJsonCacheFile -Path $cachePath -InputObject $final -Depth 7
-    Set-WmtJsonCacheFile -Path $cacheMetaPath -InputObject ([PSCustomObject]@{
-        CacheVersion        = $cacheVersion
+    Set-WmtJsonCacheFile -Path $CachePath -InputObject $final -Depth 7
+    Set-WmtJsonCacheFile -Path $CacheMetaPath -InputObject ([PSCustomObject]@{
+        CacheVersion        = $CacheVersion
         FileCount           = [int]$sourceSignature.FileCount
         TotalLength         = [int64]$sourceSignature.TotalLength
         LatestWriteUtcTicks = [int64]$sourceSignature.LatestWriteUtcTicks
         LastLocalRefreshUtc = [DateTime]::UtcNow.ToString("o")
         Files               = @($sourceSignature.Files)
     }) -Depth 5
-    $memoryKey = "{0}|{1}|{2}|{3}" -f $cacheVersion, [int]$sourceSignature.FileCount, [int64]$sourceSignature.TotalLength, [int64]$sourceSignature.LatestWriteUtcTicks
+    $memoryKey = "{0}|{1}|{2}|{3}" -f $CacheVersion, [int]$sourceSignature.FileCount, [int64]$sourceSignature.TotalLength, [int64]$sourceSignature.LatestWriteUtcTicks
 }
-catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML cache write error: $($_.Exception.Message)" } }
+catch { if ($script:WmtDebug) { Write-GuiLog "Cleaner rules ($Source) cache write error: $($_.Exception.Message)" } }
 
-if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $memoryKey) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $script:CleanerMlRulesMemoryCache -Key $memoryKey -Rules $final }
+if ((Test-WmtCleanerRuleMemoryCacheEnabled) -and $memoryKey -and $cacheRef) { Set-WmtCleanerRulesMemoryCacheEntry -Cache $cacheRef -Key $memoryKey -Rules $final }
 return $final
+}
+
+function Get-BleachBitCleanerMlRules {
+param(
+    [switch]$Download,
+    [switch]$IncludePending,
+    [switch]$SkipDownloads,
+    [switch]$CacheOnly,
+    [ValidateSet("All", "BleachBit", "CleanerML")]
+    [string]$Source = "All"
+)
+
+$dataPath = Get-DataPath
+
+# Remove the legacy bleachbit-master download tree left by older WMT builds.
+# The current upstream BleachBit cleaners are stored under bleachbit-builtin-master.
+$oldBleachbitRoot = Join-Path $dataPath "bleachbit_cleanerml\bleachbit-master"
+if (Test-Path -LiteralPath $oldBleachbitRoot) {
+    try { Remove-Item -LiteralPath $oldBleachbitRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+}
+
+$sourceList = [System.Collections.Generic.List[string]]::new()
+if ($Source -eq "All") {
+    # BleachBit is loaded first so its cleaner IDs win on cross-source collisions.
+    [void]$sourceList.Add("BleachBit")
+    [void]$sourceList.Add("CleanerML")
+}
+else { [void]$sourceList.Add($Source) }
+
+$allRules = New-Object System.Collections.Generic.List[object]
+$seenIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+foreach ($src in $sourceList) {
+    $cacheVersion = if ($src -eq "BleachBit") { 1 } else { if ($IncludePending) { 11 } else { 10 } }
+    $srcRules = Get-WmtCleanerMlRulesForOneSource -Source $src `
+        -CachePath (Join-Path $dataPath (if ($src -eq "BleachBit") { "bleachbit_cache.json" } else { "cleanerml_cache.json" })) `
+        -CacheMetaPath (Join-Path $dataPath (if ($src -eq "BleachBit") { "bleachbit_cache.meta.json" } else { "cleanerml_cache.meta.json" })) `
+        -CacheVersion $cacheVersion `
+        -IncludePending:$IncludePending `
+        -Download:$Download `
+        -SkipDownloads:$SkipDownloads `
+        -CacheOnly:$CacheOnly
+    foreach ($rule in @($srcRules)) {
+        $ruleId = [string](Get-WmtCleanupObjectValue -InputObject $rule -Name "ID" -Default "")
+        if (-not [string]::IsNullOrWhiteSpace($ruleId) -and -not $seenIds.Add($ruleId)) { continue }
+        [void]$allRules.Add($rule)
+    }
+}
+
+return @($allRules.ToArray() | Sort-Object Section, AppGroup, Name)
 }
 
 function Get-Winapp2Rules {
@@ -25891,13 +26267,23 @@ $dataPath = Get-DataPath
 
 $cleanerMlRoot = Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master"
 $cleanerMlBuiltinRoot = Join-Path $dataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners"
+$bleachbitBuiltinRoot = Join-Path $dataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners"
+& $processSource "BleachBit" {
+    param($download)
+    $downloadBleachBit = [bool]$download
+    if (-not $skipDownloads -and -not $cacheOnly -and (Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath -Source "BleachBit")) {
+        $downloadBleachBit = $true
+    }
+    [void]@(Get-BleachBitCleanerMlRules -Source "BleachBit" -Download:$downloadBleachBit -SkipDownloads:$skipDownloads -CacheOnly:$cacheOnly)
+} $bleachbitBuiltinRoot ([bool]$settings.LoadBleachBit)
+
 & $processSource "CleanerML" {
     param($download)
     $downloadCleanerMl = [bool]$download
-    if (-not $skipDownloads -and -not $cacheOnly -and (Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath)) {
+    if (-not $skipDownloads -and -not $cacheOnly -and (Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath -Source "CleanerML")) {
         $downloadCleanerMl = $true
     }
-    [void]@(Get-BleachBitCleanerMlRules -Download:$downloadCleanerMl -IncludePending:([bool]$settings.LoadCleanerMLPending) -SkipDownloads:$skipDownloads -CacheOnly:$cacheOnly)
+    [void]@(Get-BleachBitCleanerMlRules -Source "CleanerML" -Download:$downloadCleanerMl -IncludePending:([bool]$settings.LoadCleanerMLPending) -SkipDownloads:$skipDownloads -CacheOnly:$cacheOnly)
 } $cleanerMlRoot ([bool]$settings.LoadCleanerML) $cleanerMlBuiltinRoot
 
 return [PSCustomObject]@{
@@ -25925,12 +26311,14 @@ try {
     $dataPath = Get-DataPath
     if ([bool]$settings.LoadWinapp2 -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "winapp2_cache.json") -MetaPath (Join-Path $dataPath "winapp2_cache.meta.json") -CacheVersion 2)) { return }
     if ([bool]$settings.LoadWinapp3 -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "winapp3_cache.json") -MetaPath (Join-Path $dataPath "winapp3_cache.meta.json") -CacheVersion 1)) { return }
-    $cleanerMlVersion = if ([bool]$settings.LoadCleanerMLPending) { 9 } else { 8 }
+    $cleanerMlVersion = if ([bool]$settings.LoadCleanerMLPending) { 11 } else { 10 }
     if ([bool]$settings.LoadCleanerML -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "cleanerml_cache.json") -MetaPath (Join-Path $dataPath "cleanerml_cache.meta.json") -CacheVersion $cleanerMlVersion)) { return }
+    if ([bool]$settings.LoadBleachBit -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "bleachbit_cache.json") -MetaPath (Join-Path $dataPath "bleachbit_cache.meta.json") -CacheVersion 1)) { return }
 
     if ([bool]$settings.LoadWinapp2) { [void]@(Get-Winapp2Rules) }
     if ([bool]$settings.LoadWinapp3) { [void]@(Get-Winapp3Rules) }
-    if ([bool]$settings.LoadCleanerML) { [void]@(Get-BleachBitCleanerMlRules -IncludePending:([bool]$settings.LoadCleanerMLPending)) }
+    if ([bool]$settings.LoadBleachBit) { [void]@(Get-BleachBitCleanerMlRules -Source "BleachBit") }
+    if ([bool]$settings.LoadCleanerML) { [void]@(Get-BleachBitCleanerMlRules -Source "CleanerML" -IncludePending:([bool]$settings.LoadCleanerMLPending)) }
 }
 catch { if ($script:WmtDebug) { Write-GuiLog "Cleaner definition warmup warning: $($_.Exception.Message)" } }
 }
@@ -25988,11 +26376,21 @@ if ([bool]$settings.LoadWinapp3) {
     }
 }
 
+if ([bool]$settings.LoadBleachBit) {
+    $hasLocal = ((Get-WmtBleachBitCleanerXmlDirectories -Source "BleachBit").Count -gt 0)
+    $bleachBitUpstreamMissing = Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath -Source "BleachBit"
+    $download = (-not $skipDownloads) -and (-not $cacheOnly) -and ((-not $hasLocal) -or $bleachBitUpstreamMissing -or (Test-WmtCleanerRemoteRefreshDue -Source "BleachBit" -Minutes $remoteMinutes))
+    foreach ($rule in @(Get-BleachBitCleanerMlRules -Source "BleachBit" -Download:$download -SkipDownloads:$skipDownloads -CacheOnly:$cacheOnly)) {
+        $key = if ($rule.PSObject.Properties["Key"] -and $rule.Key) { [string]$rule.Key } else { [string]$rule.ID }
+        if (Test-WmtSavedCleanerSelectionEnabled -State $saved -Key $key) { [void]$selected.Add($rule) }
+    }
+}
+
 if ([bool]$settings.LoadCleanerML) {
-    $hasLocal = ((Get-WmtBleachBitCleanerXmlDirectories).Count -gt 0)
-    $cleanerMlUpstreamMissing = Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath
+    $hasLocal = ((Get-WmtBleachBitCleanerXmlDirectories -Source "CleanerML").Count -gt 0)
+    $cleanerMlUpstreamMissing = Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath -Source "CleanerML"
     $download = (-not $skipDownloads) -and (-not $cacheOnly) -and ((-not $hasLocal) -or $cleanerMlUpstreamMissing -or (Test-WmtCleanerRemoteRefreshDue -Source "CleanerML" -Minutes $remoteMinutes))
-    foreach ($rule in @(Get-BleachBitCleanerMlRules -Download:$download -IncludePending:([bool]$settings.LoadCleanerMLPending) -SkipDownloads:$skipDownloads -CacheOnly:$cacheOnly)) {
+    foreach ($rule in @(Get-BleachBitCleanerMlRules -Source "CleanerML" -Download:$download -IncludePending:([bool]$settings.LoadCleanerMLPending) -SkipDownloads:$skipDownloads -CacheOnly:$cacheOnly)) {
         $key = if ($rule.PSObject.Properties["Key"] -and $rule.Key) { [string]$rule.Key } else { [string]$rule.ID }
         if (Test-WmtSavedCleanerSelectionEnabled -State $saved -Key $key) { [void]$selected.Add($rule) }
     }
@@ -26010,6 +26408,7 @@ $savedStates = Get-WmtSettingsMapMember -Settings $currentSettings -Name "TempCl
 if ($currentSettings -is [System.Collections.IDictionary]) { $currentSettings["TempCleanup"] = $savedStates }
 else { $currentSettings.TempCleanup = $savedStates }
 $isWinapp2Enabled = [bool]$currentSettings.LoadWinapp2
+$isBleachBitEnabled = [bool]$currentSettings.LoadBleachBit
 $isCleanerMlEnabled = [bool]$currentSettings.LoadCleanerML
 $isCleanerMlPendingEnabled = [bool]$currentSettings.LoadCleanerMLPending
 $isWinapp3Enabled = [bool]$currentSettings.LoadWinapp3
@@ -26060,7 +26459,8 @@ $isCacheOnly = [bool]$currentSettings.CacheOnly
             <WrapPanel VerticalAlignment="Center">
                 <Button Name="chkToggleWinapp2" Content="Winapp2.ini" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextPrimary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="12" ToolTip="Load rules from Winapp2.ini community database"/>
                 <Button Name="chkToggleWinapp3" Content="Winapp3.ini" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="11" ToolTip="Experimental rules from the Winapp3 beta INI"/>
-                <Button Name="chkToggleCleanerML" Content="CleanerML" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextPrimary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="12" ToolTip="Load rules from BleachBit CleanerML definitions"/>
+                <Button Name="chkToggleBleachBit" Content="BleachBit" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextPrimary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="12" ToolTip="Load rules from BleachBit cleaner definitions"/>
+                <Button Name="chkToggleCleanerML" Content="CleanerML" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextPrimary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="12" ToolTip="Load rules from CleanerML definitions"/>
                 <Button Name="chkToggleCleanerMLPending" Content="Pending (Beta)" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="11" ToolTip="Unverified CleanerML rules from the pending folder"/>
                 <Button Name="chkSkipDownloads" Content="Skip Downloads" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="11" ToolTip="Don't download or update rule files. Use only what's cached locally."/>
                 <Button Name="chkCacheOnly" Content="Cache Only" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="11" ToolTip="Skip cache validation and parsing. Instantly load from existing cache file."/>
@@ -26179,6 +26579,7 @@ $dialog.Add_Closed({
     }.GetNewClosure())
 
 $chkToggleWinapp2 = $dialog.FindName("chkToggleWinapp2")
+$chkToggleBleachBit = $dialog.FindName("chkToggleBleachBit")
 $chkToggleCleanerML = $dialog.FindName("chkToggleCleanerML")
 $chkToggleCleanerMLPending = $dialog.FindName("chkToggleCleanerMLPending")
 $chkToggleWinapp3 = $dialog.FindName("chkToggleWinapp3")
@@ -26215,7 +26616,7 @@ try {
     </Border>
 </ControlTemplate>
 '@)
-    foreach ($btn in @($chkToggleWinapp2, $chkToggleWinapp3, $chkToggleCleanerML, $chkToggleCleanerMLPending, $chkSkipDownloads, $chkCacheOnly, $btnShowEnabled)) {
+    foreach ($btn in @($chkToggleWinapp2, $chkToggleBleachBit, $chkToggleCleanerML, $chkToggleWinapp3, $chkToggleCleanerMLPending, $chkSkipDownloads, $chkCacheOnly, $btnShowEnabled)) {
         if ($btn) { $btn.Template = $toggleTemplate }
     }
 } catch {}
@@ -26229,6 +26630,7 @@ if ($lblCleanerFreshness) { $lblCleanerFreshness.Text = Get-WmtCleanerSourceStat
 
 $toggleState = @{
     Winapp2          = [bool]$isWinapp2Enabled
+    BleachBit        = [bool]$isBleachBitEnabled
     CleanerML        = [bool]$isCleanerMlEnabled
     CleanerMLPending = [bool]$isCleanerMlPendingEnabled
     Winapp3          = [bool]$isWinapp3Enabled
@@ -26259,6 +26661,7 @@ $setCleanerToggle = {
 }
 
 & $setCleanerToggle $chkToggleWinapp2 $toggleState.Winapp2
+& $setCleanerToggle $chkToggleBleachBit $toggleState.BleachBit
 & $setCleanerToggle $chkToggleCleanerML $toggleState.CleanerML
 & $setCleanerToggle $chkToggleCleanerMLPending $toggleState.CleanerMLPending
 & $setCleanerToggle $chkToggleWinapp3 $toggleState.Winapp3
@@ -26629,6 +27032,10 @@ $RenderAllRules = {
                 $chk.Content = "$displayName (winapp3.ini)"
                 $chk.Foreground = $brushWarning
             }
+            elseif ($item.IsBleachBit) {
+                $chk.Content = "$displayName (BleachBit)"
+                $chk.Foreground = $brushAccent
+            }
             elseif ($item.IsCleanerML) {
                 $chk.Content = "$displayName (CleanerML)"
                 $chk.Foreground = $brushAccent
@@ -26742,6 +27149,7 @@ if ($lstRules) {
 
 $externalRuleState = @{
     Winapp2   = @()
+    BleachBit = @()
     Winapp3   = @()
     CleanerML = @()
 }
@@ -26749,6 +27157,7 @@ $externalRuleState = @{
 $renderCurrentCleanerRules = {
     $combined = @($internalRules)
     if ($externalRuleState.Winapp2) { $combined += @($externalRuleState.Winapp2) }
+    if ($externalRuleState.BleachBit) { $combined += @($externalRuleState.BleachBit) }
     if ($externalRuleState.Winapp3) { $combined += @($externalRuleState.Winapp3) }
     if ($externalRuleState.CleanerML) { $combined += @($externalRuleState.CleanerML) }
     # Flatten the array explicitly before passing it to the renderer
@@ -26841,14 +27250,16 @@ $persistCleanerSelectionState = {
 $loadExternalCleanerRules = {
     param(
         [switch]$ForceWinapp2Download,
+        [switch]$ForceBleachBitDownload,
         [switch]$ForceWinapp3Download,
         [switch]$ForceCleanerMlDownload,
         [switch]$Winapp2Only,
+        [switch]$BleachBitOnly,
         [switch]$Winapp3Only,
         [switch]$CleanerMlOnly
     )
 
-    $loadAllSources = -not ($Winapp2Only -or $Winapp3Only -or $CleanerMlOnly)
+    $loadAllSources = -not ($Winapp2Only -or $BleachBitOnly -or $Winapp3Only -or $CleanerMlOnly)
     $refreshInProgress = $false
     $refreshInProgress = Test-WmtCleanerRefreshActive
     $lblStatus.Text = if ($refreshInProgress) { "Loading cached cleaner rules while definitions refresh..." } else { "Loading cleaner rules..." }
@@ -26891,17 +27302,34 @@ $loadExternalCleanerRules = {
         }
         }
 
+        if ($loadAllSources -or $BleachBitOnly) {
+        if ($toggleState.BleachBit) {
+            $lblStatus.Text = "Loading BleachBit rules..."
+            Invoke-WmtDispatcherPump -Dispatcher $dialog.Dispatcher
+            $hasLocalBleachBit = ((Get-WmtBleachBitCleanerXmlDirectories -Source "BleachBit").Count -gt 0)
+            $bleachBitDataPath = Get-DataPath
+            $bleachBitUpstreamMissing = Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $bleachBitDataPath -Source "BleachBit"
+            $cachePath = Join-Path $bleachBitDataPath "bleachbit_cache.json"
+            $remoteMinutes = Get-WmtCleanerRemoteCheckMinutes -Settings $currentSettings
+            $shouldDownloadBleachBit = (-not $skipDl) -and (-not $effectiveCacheOnly) -and ($ForceBleachBitDownload -or $bleachBitUpstreamMissing -or ((-not $hasLocalBleachBit) -and (-not (Test-Path $cachePath))) -or (Test-WmtCleanerRemoteRefreshDue -Source "BleachBit" -Minutes $remoteMinutes))
+            $externalRuleState.BleachBit = @(Get-BleachBitCleanerMlRules -Source "BleachBit" -Download:$shouldDownloadBleachBit -SkipDownloads:$skipDl -CacheOnly:$effectiveCacheOnly)
+        }
+        else {
+            $externalRuleState.BleachBit = @()
+        }
+        }
+
         if ($loadAllSources -or $CleanerMlOnly) {
         if ($toggleState.CleanerML) {
             $lblStatus.Text = "Loading BleachBit CleanerML..."
             Invoke-WmtDispatcherPump -Dispatcher $dialog.Dispatcher
-            $hasLocalCleanerMl = ((Get-WmtBleachBitCleanerXmlDirectories).Count -gt 0)
+            $hasLocalCleanerMl = ((Get-WmtBleachBitCleanerXmlDirectories -Source "CleanerML").Count -gt 0)
             $cleanerMlDataPath = Get-DataPath
-            $cleanerMlUpstreamMissing = Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $cleanerMlDataPath
+            $cleanerMlUpstreamMissing = Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $cleanerMlDataPath -Source "CleanerML"
             $cachePath = Join-Path $cleanerMlDataPath "cleanerml_cache.json"
             $remoteMinutes = Get-WmtCleanerRemoteCheckMinutes -Settings $currentSettings
             $shouldDownloadCleanerMl = (-not $skipDl) -and (-not $effectiveCacheOnly) -and ($ForceCleanerMlDownload -or $cleanerMlUpstreamMissing -or ((-not $hasLocalCleanerMl) -and (-not (Test-Path $cachePath))) -or (Test-WmtCleanerRemoteRefreshDue -Source "CleanerML" -Minutes $remoteMinutes))
-            $externalRuleState.CleanerML = @(Get-BleachBitCleanerMlRules -Download:$shouldDownloadCleanerMl -IncludePending:$toggleState.CleanerMLPending -SkipDownloads:$skipDl -CacheOnly:$effectiveCacheOnly)
+            $externalRuleState.CleanerML = @(Get-BleachBitCleanerMlRules -Source "CleanerML" -Download:$shouldDownloadCleanerMl -IncludePending:$toggleState.CleanerMLPending -SkipDownloads:$skipDl -CacheOnly:$effectiveCacheOnly)
         }
         else {
             $externalRuleState.CleanerML = @()
@@ -26922,7 +27350,7 @@ $loadExternalCleanerRules = {
 
 $communityLoadState = @{ Started = $false; LoadedAtUtc = $null }
 $loadCommunityRulesIfEnabled = {
-    if ($communityLoadState.Started -or (-not $toggleState.Winapp2 -and -not $toggleState.Winapp3 -and -not $toggleState.CleanerML)) { return }
+    if ($communityLoadState.Started -or (-not $toggleState.Winapp2 -and -not $toggleState.BleachBit -and -not $toggleState.Winapp3 -and -not $toggleState.CleanerML)) { return }
     $communityLoadState.Started = $true
     $communityLoadState.LoadedAtUtc = [DateTime]::UtcNow
     & $loadExternalCleanerRules
@@ -26967,6 +27395,22 @@ if ($chkToggleWinapp2) { $chkToggleWinapp2.Add_Click({
         $iniPath = Join-Path (Get-DataPath) "winapp2.ini"
         $forceDownload = $toggleState.Winapp2 -and (-not (Test-Path $iniPath))
         & $loadExternalCleanerRules -Winapp2Only -ForceWinapp2Download:$forceDownload
+    }.GetNewClosure()) }
+
+if ($chkToggleBleachBit) { $chkToggleBleachBit.Add_Click({
+        $toggleState.BleachBit = -not $toggleState.BleachBit
+        $currentSettings.LoadBleachBit = $toggleState.BleachBit
+        if (-not (Save-WmtSettings -Settings $currentSettings)) {
+            $toggleState.BleachBit = -not $toggleState.BleachBit
+            $currentSettings.LoadBleachBit = $toggleState.BleachBit
+            & $setCleanerToggle $chkToggleBleachBit $toggleState.BleachBit
+            $lblStatus.Text = "Could not save BleachBit setting. The previous value was restored."
+            return
+        }
+        & $setCleanerToggle $chkToggleBleachBit $toggleState.BleachBit
+        $cachePath = Join-Path (Get-DataPath) "bleachbit_cache.json"
+        $forceDownload = $toggleState.BleachBit -and ((Get-WmtBleachBitCleanerXmlDirectories -Source "BleachBit").Count -eq 0) -and (-not (Test-Path $cachePath))
+        & $loadExternalCleanerRules -BleachBitOnly -ForceBleachBitDownload:$forceDownload
     }.GetNewClosure()) }
 
 if ($chkToggleCleanerML) { $chkToggleCleanerML.Add_Click({
@@ -27066,7 +27510,7 @@ if ($btnApplyCleanerIntervals) { $btnApplyCleanerIntervals.Add_Click({
         $currentSettings.CleanerRemoteCheckMinutes = $remoteMinutes
         $currentSettings.CleanerAutoCleanMinutes = $autoMinutes
         $currentSettings.LoadWinapp2 = $toggleState.Winapp2
-        $currentSettings.LoadWinapp3 = $toggleState.Winapp3
+        $currentSettings.LoadBleachBit = $toggleState.BleachBit
         $currentSettings.LoadCleanerML = $toggleState.CleanerML
         $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
         $currentSettings.SkipRuleDownloads = $toggleState.SkipDownloads
@@ -27095,7 +27539,7 @@ if ($btnRefreshCleanerSources) { $btnRefreshCleanerSources.Add_Click({
             Show-WmtMessageBox -Owner $dialog -Message "Disable Skip Downloads and Cache Only before refreshing upstream cleaner lists." -Title "Refresh Cleaner Lists" -Image Information | Out-Null
             return
         }
-        & $loadExternalCleanerRules -ForceWinapp2Download -ForceWinapp3Download -ForceCleanerMlDownload
+        & $loadExternalCleanerRules -ForceWinapp2Download -ForceBleachBitDownload -ForceWinapp3Download -ForceCleanerMlDownload
     }.GetNewClosure()) }
 
 $searchDelayTimer = [System.Windows.Threading.DispatcherTimer]::new()
@@ -28788,6 +29232,11 @@ function Invoke-CleanerMlTruncate {
         try {
             $size = $target.Length
             if (-not $isAnalyze) {
+                $protectionInfo = Get-WmtCleanupProtectionInfo -Path $target.FullName -ItemInfo $target
+                if ($protectionInfo.IsProtected) {
+                    Write-GuiLog "CleanerML truncate: skipped protected/in-use file $($target.FullName): $($protectionInfo.Reason)"
+                    continue
+                }
                 [System.IO.File]::SetAttributes($target.FullName, [System.IO.FileAttributes]::Normal)
                 [System.IO.File]::WriteAllText($target.FullName, [string]::Empty)
             }
@@ -28869,6 +29318,11 @@ function Invoke-CleanerMlSqliteVacuum {
         try {
             $size = $target.Length
             if (-not $isAnalyze) {
+                $protectionInfo = Get-WmtCleanupProtectionInfo -Path $target.FullName -ItemInfo $target
+                if ($protectionInfo.IsProtected) {
+                    Write-GuiLog "CleanerML sqlite.vacuum: skipped protected/in-use database $($target.FullName): $($protectionInfo.Reason)"
+                    continue
+                }
                 $vacuumResult = Invoke-WmtCleanupBackgroundWorker -ScriptBlock {
                     param($DatabasePath, $BaseDirectory)
 
@@ -28973,11 +29427,27 @@ function Invoke-CleanerMlWinreg {
     try {
         if (Test-Path -LiteralPath $regPath -ErrorAction SilentlyContinue) {
             if (-not $isAnalyze) {
+                # Back up the registry target to a .reg file before any
+                # destructive mutation so the deletion can be restored.
+                $backupDir = Join-Path (Get-DataPath) "RegistryBackups"
+                try { [void][System.IO.Directory]::CreateDirectory($backupDir) } catch {}
+                $backupFile = Join-Path $backupDir ("WMT_Winreg_{0:yyyyMMdd_HHmmss_fff}.reg" -f [DateTime]::UtcNow)
+                $backupResult = Backup-RegKey -ItemObj ([pscustomobject]@{ RegPath = $regPath }) -FilePath $backupFile
+                if ($backupResult -and $backupResult.Success -and $backupResult.Written) {
+                    Write-GuiLog "CleanerML winreg: backed up $regPath to $($backupFile)"
+                }
+                else {
+                    $detail = if ($backupResult) { $backupResult.Detail } else { "unknown" }
+                    Write-GuiLog "CleanerML winreg: could not back up $regPath before deletion: $detail"
+                }
+
                 Remove-Item -LiteralPath $regPath -Recurse -Force -ErrorAction Stop
                 Write-GuiLog "CleanerML winreg: removed $regPath"
                 $stats.Deleted++
             }
             else {
+                # Analyze is read-only: preview the registry target, never export
+                # or delete anything beyond the analysis itself.
                 $previewList.Add([PSCustomObject]@{
                         RuleName         = $RuleName
                         FilePath         = $regPath
@@ -29057,6 +29527,272 @@ function Invoke-CleanerMlProcess {
         }
     }
     catch { if ($script:WmtDebug) { Write-GuiLog "Process action error ($cmd): $($_.Exception.Message)" } }
+}
+
+# --- process.terminate: kill an executable by name (manual only, never in Analyze/Automatic) ---
+function Invoke-CleanerMlProcessTerminate {
+    param(
+        $Action,
+        [string]$RuleName
+    )
+
+    $name = [string]$Action.Name
+    $sameUser = [string]$Action.SameUser -ne "false"
+    if ([string]::IsNullOrWhiteSpace($name)) { return }
+
+    try {
+        Write-GuiLog "CleanerML process.terminate ($RuleName): $name (sameUser=$sameUser)"
+        if ($isAnalyze) {
+            $previewList.Add([PSCustomObject]@{
+                    RuleName         = $RuleName
+                    FilePath         = $name
+                    EntryType        = "Action"
+                    RawBytes         = 0
+                    IsProtected      = $false
+                    ProtectionReason = "External process terminate; not executed during analysis"
+                })
+            $stats.Deleted++
+            return
+        }
+        if ($Automatic) {
+            Write-GuiLog "CleanerML process.terminate skipped during automatic cleanup ($RuleName): $name"
+            return
+        }
+        $killed = 0
+        foreach ($proc in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+            try { $proc.Kill(); $killed++ } catch {}
+        }
+        Write-GuiLog "CleanerML process.terminate ($RuleName): terminated $killed process(es) named $name"
+        $stats.Deleted++
+    }
+    catch { if ($script:WmtDebug) { Write-GuiLog "Process.terminate error ($name): $($_.Exception.Message)" } }
+}
+
+# --- ini: remove a parameter from a section of a UTF-8 INI file, preserving BOM ---
+function Invoke-CleanerMlIni {
+    param(
+        $Rule,
+        [string]$RuleName
+    )
+
+    $path = [Environment]::ExpandEnvironmentVariables([string]$Rule.Path) -replace '/', '\'
+    $section = [string]$Rule.Section
+    $parameter = [string]$Rule.Parameter
+    if ([string]::IsNullOrWhiteSpace($path) -or [string]::IsNullOrWhiteSpace($section) -or [string]::IsNullOrWhiteSpace($parameter)) { return }
+    if (-not (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue)) { return }
+
+    if (-not $isAnalyze) {
+        $itemInfo = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        $prot = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $itemInfo
+        if ($prot.IsProtected) {
+            Write-GuiLog "CleanerML ini: skipped protected file ${path}: $($prot.Reason)"
+            return
+        }
+        $bom = $false
+        try {
+            $head = [System.IO.File]::ReadAllBytes($path)
+            if ($head.Length -ge 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF) { $bom = $true }
+        }
+        catch {}
+        $lines = @(Get-Content -LiteralPath $path -Encoding UTF8 -ErrorAction SilentlyContinue)
+        $inSection = $false
+        $kept = [System.Collections.Generic.List[string]]::new()
+        foreach ($line in $lines) {
+            $trim = $line.Trim()
+            if ($trim -match '^\[(.+)\]\s*$') {
+                $inSection = [string]::Equals($Matches[1], $section, [System.StringComparison]::OrdinalIgnoreCase)
+                [void]$kept.Add($line)
+                continue
+            }
+            if ($inSection -and $trim -match '^([^=]+)=\s*(.*)$') {
+                if ([string]::Equals($Matches[1].Trim(), $parameter, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            }
+            [void]$kept.Add($line)
+        }
+        [System.IO.File]::WriteAllText($path, ($kept -join [Environment]::NewLine), (New-Object System.Text.UTF8Encoding $bom))
+        Write-GuiLog "CleanerML ini: removed $parameter from section $section in $path"
+        $stats.Deleted++
+    }
+    else {
+        $previewList.Add([PSCustomObject]@{
+                RuleName         = $RuleName
+                FilePath         = $path
+                RawBytes         = 0
+                IsProtected      = $false
+                ProtectionReason = "INI section/parameter; not executed during analysis"
+            })
+        $stats.Deleted++
+    }
+}
+
+# --- json: delete an address path from a UTF-8 JSON file ---
+function Invoke-CleanerMlJson {
+    param(
+        $Rule,
+        [string]$RuleName
+    )
+
+    $path = [Environment]::ExpandEnvironmentVariables([string]$Rule.Path) -replace '/', '\'
+    $address = [string]$Rule.Address
+    if ([string]::IsNullOrWhiteSpace($path) -or [string]::IsNullOrWhiteSpace($address)) { return }
+    if (-not (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue)) { return }
+
+    if (-not $isAnalyze) {
+        $itemInfo = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        $prot = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $itemInfo
+        if ($prot.IsProtected) {
+            Write-GuiLog "CleanerML json: skipped protected file ${path}: $($prot.Reason)"
+            return
+        }
+        try {
+            $json = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            $doc = $json | ConvertFrom-Json -ErrorAction Stop
+            $removed = Remove-WmtJsonAddress -Target $doc -Address $address
+            if ($removed) {
+                $out = $doc | ConvertTo-Json -Depth 10
+                [System.IO.File]::WriteAllText($path, $out, (New-Object System.Text.UTF8Encoding $false))
+                Write-GuiLog "CleanerML json: removed address $address from $path"
+                $stats.Deleted++
+            }
+        }
+        catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML json error ($path): $($_.Exception.Message)" } }
+    }
+    else {
+        $previewList.Add([PSCustomObject]@{
+                RuleName         = $RuleName
+                FilePath         = $path
+                RawBytes         = 0
+                IsProtected      = $false
+                ProtectionReason = "JSON address; not executed during analysis"
+            })
+        $stats.Deleted++
+    }
+}
+
+# --- json address helper: navigate a '/' address path and remove matching nodes ---
+# A trailing '*' wildcard removes all matching children of the parent node.
+function Remove-WmtJsonAddress {
+    param(
+        $Target,
+        [string]$Address
+    )
+
+    if ($null -eq $Target -or [string]::IsNullOrWhiteSpace($Address)) { return $false }
+    $segments = $Address -split '/'
+    $node = $Target
+    $removed = $false
+    for ($i = 0; $i -lt $segments.Count; $i++) {
+        $seg = $segments[$i]
+        if ([string]::IsNullOrWhiteSpace($seg)) { continue }
+        $isLast = ($i -eq $segments.Count - 1)
+        $wildcard = $seg -eq '*'
+        if ($node -isnot [System.Collections.IDictionary] -and $node -isnot [System.Management.Automation.PSCustomObject]) { return $removed }
+        if ($wildcard) {
+            if (-not $isLast) { return $removed }
+            $props = @()
+            try { $props = @($node.PSObject.Properties) } catch {}
+            foreach ($prop in $props) {
+                try { $node.PSObject.Properties.Remove($prop.Name); $removed = $true } catch {}
+            }
+            return $removed
+        }
+        if ($isLast) {
+            try {
+                if ($node.PSObject.Properties[$seg] -ne $null) {
+                    $node.PSObject.Properties.Remove($seg)
+                    $removed = $true
+                }
+            }
+            catch {}
+            return $removed
+        }
+        $child = $node.PSObject.Properties[$seg]
+        if ($null -eq $child) { return $removed }
+        $node = $child.Value
+    }
+    return $removed
+}
+
+# --- cookie: delete a cookie database/file unless protected ---
+function Invoke-CleanerMlCookie {
+    param(
+        $Rule,
+        [string]$RuleName
+    )
+
+    $path = [Environment]::ExpandEnvironmentVariables([string]$Rule.Path) -replace '/', '\'
+    if ([string]::IsNullOrWhiteSpace($path)) { return }
+    if (-not (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue)) { return }
+
+    if (-not $isAnalyze) {
+        $itemInfo = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        $prot = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $itemInfo
+        if ($prot.IsProtected) {
+            Write-GuiLog "CleanerML cookie: skipped protected file ${path}: $($prot.Reason)"
+            return
+        }
+        try {
+            Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+            Write-GuiLog "CleanerML cookie: removed $path"
+            $stats.Deleted++
+        }
+        catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML cookie error ($path): $($_.Exception.Message)" } }
+    }
+    else {
+        $previewList.Add([PSCustomObject]@{
+                RuleName         = $RuleName
+                FilePath         = $path
+                RawBytes         = 0
+                IsProtected      = $false
+                ProtectionReason = "Cookie database/file; not executed during analysis"
+            })
+        $stats.Deleted++
+    }
+}
+
+# --- office_registrymodifications: remove OpenOffice history <item> elements ---
+function Invoke-CleanerMlOfficeRegistryModifications {
+    param(
+        $Rule,
+        [string]$RuleName
+    )
+
+    $path = [Environment]::ExpandEnvironmentVariables([string]$Rule.Path) -replace '/', '\'
+    if ([string]::IsNullOrWhiteSpace($path)) { return }
+    if (-not (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue)) { return }
+
+    if (-not $isAnalyze) {
+        $itemInfo = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        $prot = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $itemInfo
+        if ($prot.IsProtected) {
+            Write-GuiLog "CleanerML office_registrymodifications: skipped protected file ${path}: $($prot.Reason)"
+            return
+        }
+        try {
+            $xml = [xml](Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)
+            $removed = 0
+            foreach ($item in @($xml.SelectNodes("//item"))) {
+                [void]$item.ParentNode.RemoveChild($item)
+                $removed++
+            }
+            if ($removed -gt 0) {
+                $xml.Save($path)
+                Write-GuiLog "CleanerML office_registrymodifications: removed $removed item(s) from $path"
+            }
+            $stats.Deleted++
+        }
+        catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML office_registrymodifications error ($path): $($_.Exception.Message)" } }
+    }
+    else {
+        $previewList.Add([PSCustomObject]@{
+                RuleName         = $RuleName
+                FilePath         = $path
+                RawBytes         = 0
+                IsProtected      = $false
+                ProtectionReason = "OpenOffice history modification; not executed during analysis"
+            })
+        $stats.Deleted++
+    }
 }
 
 function Test-WmtCleanerMlProcessGuard {
@@ -29969,17 +30705,47 @@ try {
                 # Execute process actions first (e.g. net stop wuauserv before deleting files)
                 $cmProcessActions = @(Get-WmtCleanupObjectValue -InputObject $item -Name "ProcessActions" -Default @())
                 foreach ($procAction in $cmProcessActions) {
-                    Invoke-CleanerMlProcess -Action $procAction -RuleName $itemName
+                    $procCmd = [string](Get-WmtCleanupObjectValue -InputObject $procAction -Name "Command" -Default "process")
+                    if ($procCmd -eq "process.terminate") {
+                        Invoke-CleanerMlProcessTerminate -Action $procAction -RuleName $itemName
+                    }
+                    else {
+                        Invoke-CleanerMlProcess -Action $procAction -RuleName $itemName
+                    }
                 }
 
-                # Execute path-based actions by command type
+                # Execute path-based actions by command type. Unknown or
+                # unsupported commands are never silently deleted.
                 foreach ($rule in $itemPaths) {
                     $ruleCmd = [string](Get-WmtCleanupObjectValue -InputObject $rule -Name "Command" -Default "delete")
+                    $ruleSkipped = [bool](Get-WmtCleanupObjectValue -InputObject $rule -Name "Skipped" -Default $false)
                     switch ($ruleCmd) {
-                        "truncate"      { Invoke-CleanerMlTruncate -Rule $rule -RuleName $itemName }
-                        "sqlite.vacuum" { Invoke-CleanerMlSqliteVacuum -Rule $rule -RuleName $itemName }
-                        "winreg"        { Invoke-CleanerMlWinreg -Rule $rule -RuleName $itemName }
-                        default          { Invoke-CleanerMlClean -Rule $rule -RuleName $itemName }
+                        "truncate"              { Invoke-CleanerMlTruncate -Rule $rule -RuleName $itemName }
+                        "sqlite.vacuum"         { Invoke-CleanerMlSqliteVacuum -Rule $rule -RuleName $itemName }
+                        "winreg"                { Invoke-CleanerMlWinreg -Rule $rule -RuleName $itemName }
+                        "ini"                   { Invoke-CleanerMlIni -Rule $rule -RuleName $itemName }
+                        "json"                  { Invoke-CleanerMlJson -Rule $rule -RuleName $itemName }
+                        "cookie"                { Invoke-CleanerMlCookie -Rule $rule -RuleName $itemName }
+                        "office_registrymodifications" { Invoke-CleanerMlOfficeRegistryModifications -Rule $rule -RuleName $itemName }
+                        default {
+                            if ($ruleSkipped) {
+                                # Visibly report skipped/unsupported actions; never execute them.
+                                if ($isAnalyze) {
+                                    $rulePath = [string](Get-WmtCleanupObjectValue -InputObject $rule -Name "Path" -Default "")
+                                    $previewList.Add([PSCustomObject]@{
+                                            RuleName         = $itemName
+                                            FilePath         = $rulePath
+                                            EntryType        = "Action"
+                                            RawBytes         = 0
+                                            IsProtected      = $false
+                                            ProtectionReason = "Skipped/unsupported action: $ruleCmd"
+                                        })
+                                }
+                            }
+                            else {
+                                Write-GuiLog "CleanerML: unsupported command '$ruleCmd' for rule $itemName; no action taken."
+                            }
+                        }
                     }
                 }
             }
@@ -77968,7 +78734,7 @@ return [System.Diagnostics.Process]::Start($psi)
 
 function Test-WmtCleanerDefinitionMaintenanceDue {
 $settings = Get-WmtSettings
-if (-not ([bool]$settings.LoadWinapp2 -or [bool]$settings.LoadWinapp3 -or [bool]$settings.LoadCleanerML)) { return $false }
+if (-not ([bool]$settings.LoadWinapp2 -or [bool]$settings.LoadWinapp3 -or [bool]$settings.LoadBleachBit -or [bool]$settings.LoadCleanerML)) { return $false }
 
 $dataPath = Get-DataPath
 $localMinutes = Get-WmtCleanerLocalRefreshMinutes -Settings $settings
@@ -77993,21 +78759,31 @@ if ([bool]$settings.LoadWinapp3) {
         CacheVersion = 1
     }
 }
+if ([bool]$settings.LoadBleachBit) {
+    $checks += [PSCustomObject]@{
+        Source = "BleachBit"
+        SourcePath = Join-Path $dataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners"
+        CachePath = Join-Path $dataPath "bleachbit_cache.json"
+        MetaPath = Join-Path $dataPath "bleachbit_cache.meta.json"
+        CacheVersion = 1
+    }
+}
 if ([bool]$settings.LoadCleanerML) {
+    $cleanerMlVersion = if ([bool]$settings.LoadCleanerMLPending) { 11 } else { 10 }
     $checks += [PSCustomObject]@{
         Source = "CleanerML"
-        SourcePath = Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master"
+        SourcePath = Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master\release"
         CachePath = Join-Path $dataPath "cleanerml_cache.json"
         MetaPath = Join-Path $dataPath "cleanerml_cache.meta.json"
-        CacheVersion = if ([bool]$settings.LoadCleanerMLPending) { 9 } else { 8 }
+        CacheVersion = $cleanerMlVersion
     }
 }
 
 foreach ($check in $checks) {
     if (-not (Test-WmtCleanerLocalCacheFresh -CachePath $check.CachePath -MetaPath $check.MetaPath -Minutes $localMinutes -CacheVersion ([int]$check.CacheVersion))) { return $true }
     if ($remoteMinutes -gt 0 -and (Test-WmtCleanerRemoteRefreshDue -Source $check.Source -Minutes $remoteMinutes)) { return $true }
-    if ($check.Source -eq "CleanerML") {
-        if (Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath) { return $true }
+    if ($check.Source -in @("BleachBit", "CleanerML")) {
+        if (Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $dataPath -Source $check.Source) { return $true }
     }
     elseif (-not (Test-Path -LiteralPath $check.SourcePath)) { return $true }
 }
@@ -78141,7 +78917,7 @@ Stop-WmtCleanerDefinitionRefreshTimer
 if (Get-WmtDisableBackgroundJobs) { return }
 
 $settings = Get-WmtSettings
-if (-not ([bool]$settings.LoadWinapp2 -or [bool]$settings.LoadWinapp3 -or [bool]$settings.LoadCleanerML)) { return }
+if (-not ([bool]$settings.LoadWinapp2 -or [bool]$settings.LoadWinapp3 -or [bool]$settings.LoadBleachBit -or [bool]$settings.LoadCleanerML)) { return }
 
 $intervals = [System.Collections.Generic.List[int]]::new()
 [void]$intervals.Add((Get-WmtCleanerLocalRefreshMinutes -Settings $settings))
