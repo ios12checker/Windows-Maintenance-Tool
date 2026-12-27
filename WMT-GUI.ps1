@@ -29698,7 +29698,7 @@ function Remove-WmtJsonAddress {
         }
         if ($isLast) {
             try {
-                if ($node.PSObject.Properties[$seg] -ne $null) {
+                if ($null -ne $node.PSObject.Properties[$seg]) {
                     $node.PSObject.Properties.Remove($seg)
                     $removed = $true
                 }
@@ -63531,7 +63531,7 @@ try {
     Add-WmtCachedType -TypeDefinition $script:WmtQuickFindSource -CacheTag 'quickfind-accel' -ErrorAction Stop | Out-Null
 }
 catch { }
-$script:WmtQuickFindAccelReady = ('Wmt.QuickFind.Search' -as [type]) -ne $null
+$script:WmtQuickFindAccelReady = $null -ne ('Wmt.QuickFind.Search' -as [type])
 }
 function ConvertTo-WmtQuickFindTokens {
     param([string]$Text)
@@ -65748,7 +65748,7 @@ try {
     Add-WmtCachedType -TypeDefinition $script:WmtUpdateInventorySource -CacheTag 'update-inventory-accel' -ErrorAction Stop | Out-Null
 }
 catch { }
-$script:WmtUpdateInventoryAccelReady = ('Wmt.Update.InstalledApps' -as [type]) -ne $null
+$script:WmtUpdateInventoryAccelReady = $null -ne ('Wmt.Update.InstalledApps' -as [type])
 }
 function Get-WmtUpdateInstalledApplicationEntries {
 # Prefer the compiled registry reader: it enumerates the same three Uninstall
@@ -66706,7 +66706,7 @@ try {
     Add-WmtCachedType -TypeDefinition $script:WmtProcessSnapshotSource -CacheTag 'process-snapshot-accel' -ErrorAction Stop | Out-Null
 }
 catch { }
-$script:WmtProcessSnapshotAccelReady = ('Wmt.Process.Snapshot' -as [type]) -ne $null
+$script:WmtProcessSnapshotAccelReady = $null -ne ('Wmt.Process.Snapshot' -as [type])
 }
 function Get-WmtUpdateProcessSnapshot {
 # A failed snapshot is not an empty process list. Let the preflight fail
@@ -85824,7 +85824,7 @@ if ($selectedName) {
 }
 }
 
-function Refresh-FirewallListItem {
+function Update-FirewallListItem {
     # Targeted single-row refresh: remove+reinsert re-realizes only this row's
     # container. Items.Refresh() re-renders every realized row, which hitched
     # scrolling when a rule click's detail load landed mid-scroll.
@@ -85884,7 +85884,7 @@ $name = [string]$Rule.Name
 if (-not $script:FirewallDetailCache) { $script:FirewallDetailCache = @{} }
 if ($script:FirewallDetailCache.ContainsKey($name)) {
     Set-FirewallRuleDetails -Rule $Rule -Details $script:FirewallDetailCache[$name]
-    Refresh-FirewallListItem $Rule
+    Update-FirewallListItem $Rule
     return
 }
 
@@ -85930,7 +85930,7 @@ $script:FirewallDetailJob = [PSCustomObject]@{ Name = $name; PowerShell = $ps; A
 Set-FirewallRuleProperty -Rule $Rule -Name "Protocol" -Value "..."
 Set-FirewallRuleProperty -Rule $Rule -Name "LocalPort" -Value "..."
 Set-FirewallRuleProperty -Rule $Rule -Name "DetailsLoading" -Value $true
-Refresh-FirewallListItem $Rule
+Update-FirewallListItem $Rule
 $script:FirewallDetailTimer = $null
 Register-WmtUiPollOperation -Name "FirewallDetailLoad" -IntervalMs 150 -TestComplete { $false } -OnTick {
         if (-not $script:FirewallDetailJob -or -not $script:FirewallDetailJob.Async.IsCompleted) { return }
@@ -85960,8 +85960,8 @@ Register-WmtUiPollOperation -Name "FirewallDetailLoad" -IntervalMs 150 -TestComp
                 Update-FirewallListView
             }
             elseif ($lstFw) {
-                if ($target.Count -gt 0) { Refresh-FirewallListItem $target[0] }
-                elseif ($lstFw.SelectedItem) { Refresh-FirewallListItem $lstFw.SelectedItem }
+                if ($target.Count -gt 0) { Update-FirewallListItem $target[0] }
+                elseif ($lstFw.SelectedItem) { Update-FirewallListItem $lstFw.SelectedItem }
             }
         }
         catch {
@@ -85987,7 +85987,7 @@ $name = [string]$Rule.Name
 if (-not $script:FirewallDetailCache) { $script:FirewallDetailCache = @{} }
 if ($script:FirewallDetailCache.ContainsKey($name)) {
     Set-FirewallRuleDetails -Rule $Rule -Details $script:FirewallDetailCache[$name]
-    Refresh-FirewallListItem $Rule
+    Update-FirewallListItem $Rule
     return
 }
 
@@ -86003,7 +86003,7 @@ if ($Synchronous) {
         Set-FirewallRuleProperty -Rule $Rule -Name "DetailsLoading" -Value $false
         Write-GuiLog "[Firewall] Failed to load selected rule details: $($details.Error)"
     }
-    Refresh-FirewallListItem $Rule
+    Update-FirewallListItem $Rule
     Set-FirewallStatus "" -Visible $false
     return
 }
@@ -86790,7 +86790,7 @@ function Start-WmtDriverAccel {
         Add-WmtCachedType -TypeDefinition $script:WmtDriverAccelSource -CacheTag 'driver-accel' -ErrorAction Stop | Out-Null
     }
     catch { }
-    $script:DriverAccelReady = ('Wmt.Drivers.WmtInfParser' -as [type]) -ne $null
+    $script:DriverAccelReady = $null -ne ('Wmt.Drivers.WmtInfParser' -as [type])
 }
 function Get-DriverFilterPredicate {
     # Compiled Predicate<object> for the driver list when the C# acceleration
