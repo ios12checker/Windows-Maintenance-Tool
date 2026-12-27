@@ -29686,6 +29686,20 @@ function Remove-WmtJsonAddress {
         if ([string]::IsNullOrWhiteSpace($seg)) { continue }
         $isLast = ($i -eq $segments.Count - 1)
         $wildcard = $seg -eq '*'
+        # Navigate through arrays/lists using a numeric index (e.g. items/0/name).
+        if ($node -is [System.Collections.IList] -and $node -isnot [string]) {
+            if (-not ([int]::TryParse($seg, [ref][int]0))) { return $removed }
+            $index = [int]$seg
+            if ($index -lt 0 -or $index -ge $node.Count) { return $removed }
+            if ($isLast) {
+                # Removing an array element without a parent reference is not
+                # supported; safe degradation — no removal attempted.
+                return $removed
+            }
+            $node = $node[$index]
+            continue
+        }
+
         if ($node -isnot [System.Collections.IDictionary] -and $node -isnot [System.Management.Automation.PSCustomObject]) { return $removed }
         if ($wildcard) {
             if (-not $isLast) { return $removed }
@@ -30375,7 +30389,7 @@ function Invoke-WmtOutOfProcessAnalyze {
 
             $command = ""
             try { $command = [string]$Task.Command } catch {}
-            if ($command -eq "process") { return }
+            if ($command -eq "process" -or $command -eq "process.terminate") { return }
             if ($command -eq "winreg") {
                 Invoke-WorkerCleanerMlWinreg -Task $Task
                 return
