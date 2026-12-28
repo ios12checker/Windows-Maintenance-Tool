@@ -1,6 +1,6 @@
 # Windows Maintenance Tool
 
-![Version](https://img.shields.io/badge/version-v6.12-green)
+![Version](https://img.shields.io/badge/version-v7.0-green)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
@@ -84,7 +84,8 @@ Alternatively, with internet access, `gh attestation verify .\WindowsMaintenance
 
 ## Screenshot
 
-<img width="1902" height="1024" alt="Screenshot of the credits page." src="https://github.com/user-attachments/assets/d26382d7-a218-456c-86f0-a53209e51a72" />
+<img width="1266" height="813" alt="image" src="https://github.com/user-attachments/assets/c1827f66-3742-4a1b-8d01-7217b07f90d7" />
+
 
 
 ## Core Features
