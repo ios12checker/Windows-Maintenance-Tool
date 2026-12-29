@@ -77432,243 +77432,6 @@ $updateProviderStatuses = {
         }
     }
 }.GetNewClosure()
-$startProviderAction = {
-    param([string]$ProviderKey)
-
-    $provider = @($providerDefinitions | Where-Object { $_.Key -eq $ProviderKey } | Select-Object -First 1)
-    if (-not $provider) { return }
-    if (@($providerActionMonitors.Values | Where-Object { $_.ProviderKey -eq $ProviderKey }).Count -gt 0) {
-        Write-GuiLog "[$($provider.DisplayName)] A provider action is already running."
-        return
-    }
-
-    $installed = if ($providerInstallState.ContainsKey($ProviderKey)) { [bool]$providerInstallState[$ProviderKey] } else { [bool](& $testProviderInstalled -Provider $provider) }
-    $action = if (($ProviderKey -eq "steam" -or $ProviderKey -eq "windowsupdate") -and $installed) { "Open" } elseif ($installed) { "Repair" } else { "Install" }
-    $message = if ($ProviderKey -eq "steam" -and $action -eq "Open") {
-        "Open Steam Downloads?`r`n`r`nThis starts Steam so its own updater can process pending game updates."
-    }
-    elseif ($ProviderKey -eq "windowsupdate" -and $action -eq "Open") {
-        "Open Windows Update optional updates?`r`n`r`nWMT scans Windows Update from the Updates page when this provider is enabled."
-    }
-    else {
-        "$action $($provider.DisplayName)?`r`n`r`nThis opens a PowerShell window and may download provider files from the internet."
-    }
-    if ((Show-WmtMessageBox -Owner $win -Message $message -Title "$action Provider" -Button YesNo -Image Question) -ne [System.Windows.MessageBoxResult]::Yes) {
-        return
-    }
-
-    $scriptText = & $getProviderActionScript -ProviderKey $ProviderKey -Action $action
-    if ([string]::IsNullOrWhiteSpace($scriptText)) {
-        Show-WmtMessageBox -Owner $win -Message "No $action action is configured for $($provider.DisplayName)." -Title "Provider Action" -Button OK -Image Warning | Out-Null
-        return
-    }
-
-    $buttonCtrl = & $getWinCtrl $provider.Button
-    $labelCtrl = & $getWinCtrl $provider.Label
-    foreach ($providerDef in $providerDefinitions) {
-        $otherButton = & $getWinCtrl $providerDef.Button
-        if ($otherButton) { $otherButton.IsEnabled = $false }
-    }
-    if ($buttonCtrl) { $buttonCtrl.Content = "Running" }
-    if ($labelCtrl) {
-        $labelCtrl.Text = "$action running..."
-        Set-WmtThemedBrush -Object $labelCtrl -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ColorOrKey "Accent"
-    }
-
-    $tempScriptPath = Join-Path $env:TEMP ("WMT_Provider_{0}_{1}.ps1" -f $ProviderKey, ([Guid]::NewGuid().ToString("N")))
-    try {
-        Set-Content -Path $tempScriptPath -Value $scriptText -Encoding UTF8 -Force
-        Write-GuiLog "[$($provider.DisplayName)] $action started."
-        $providerWindowStyle = if ($ProviderKey -eq "steam") { "Hidden" } else { "Normal" }
-        $proc = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$tempScriptPath`"" -WindowStyle $providerWindowStyle -PassThru
-    }
-    catch {
-        Write-GuiLog "[$($provider.DisplayName)] $action failed to start: $($_.Exception.Message)"
-        try { Remove-Item -LiteralPath $tempScriptPath -Force -ErrorAction SilentlyContinue } catch {}
-        & $updateProviderStatuses -UseCache
-        foreach ($prov in $providerDefinitions) {
-            & $updateProviderToggleState -ProviderKey ([string]$prov.Key)
-        }
-        return
-    }
-
-    $monitorKey = "$ProviderKey-$([Guid]::NewGuid().ToString("N"))"
-    $timer = New-Object System.Windows.Threading.DispatcherTimer
-    $timer.Interval = [TimeSpan]::FromSeconds(1)
-    $monitorState = [PSCustomObject]@{
-        Key            = $monitorKey
-        Timer          = $timer
-        Process        = $proc
-        TempScriptPath = $tempScriptPath
-        ProviderKey    = $ProviderKey
-        ProviderName   = [string]$provider.DisplayName
-        Action         = [string]$action
-        Monitors       = $providerActionMonitors
-        UpdateStatuses = $updateProviderStatuses
-        ProviderInfo   = $provider
-        TestInstalled  = $testProviderInstalled
-        ProbeScript    = $sharedProviderProbeScript
-        ProbeAliasCommands = $sharedProviderAliasProbeCommands
-        StatusCache    = $providerActionStatusCache
-        ExitObserved   = $false
-        ExitCode       = 1
-        CompletionLogged = $false
-        RefreshCompleted = $false
-        DetectionPs = $null
-        DetectionInvocation = $null
-        DetectionStartedUtc = [DateTime]::MinValue
-        TempRemoved    = $false
-        LastErrorLogUtc = [DateTime]::MinValue
-    }
-    # DispatcherTimer has no Tag property. Capture this operation's state
-    # explicitly so reopening Settings cannot redirect an older callback.
-    $timer.Add_Tick({
-        param($s)
-        $state = $monitorState
-        try {
-            if (-not $state.ExitObserved) {
-                if (-not $state.Process) { throw "Provider process handle is unavailable." }
-                $exited = $false
-                try {
-                    try { $state.Process.Refresh() } catch {}
-                    $exited = [bool]$state.Process.HasExited
-                }
-                catch {
-                    # An observation exception does not mean the installer exited.
-                    throw "Could not determine whether provider installer exited: $($_.Exception.Message)"
-                }
-                if (-not $exited) { return }
-                $state.ExitObserved = $true
-                try { $state.ExitCode = [int]$state.Process.ExitCode } catch {}
-            }
-
-            if (-not $state.CompletionLogged) {
-                if ($state.ExitCode -eq 0) {
-                    Write-GuiLog "[$($state.ProviderName)] $($state.Action) completed."
-                }
-                else {
-                    Write-GuiLog "[$($state.ProviderName)] $($state.Action) exited with code $($state.ExitCode)."
-                }
-                $state.CompletionLogged = $true
-            }
-
-            if (-not $state.RefreshCompleted) {
-                # Refresh the provider's real installed state even with Settings closed.
-                # The status cache is independent of the old dialog's WPF controls.
-                if (-not $state.DetectionPs) {
-                    # Background runspace keeps Get-Command, registry and disk checks off WPF.
-                    # This is the same shared probe the panel and the scan use.
-                    $detector = [PowerShell]::Create()
-                    try {
-                        $detectionCommand = $detector.AddScript($state.ProbeScript.ToString())
-                        [void]$detectionCommand.AddArgument(@($state.ProviderInfo))
-                        [void]$detectionCommand.AddArgument([string[]]@($state.ProbeAliasCommands))
-                        [void]$detectionCommand.AddArgument([string](Get-WmtProviderPathText))
-                        $state.DetectionInvocation = $detector.BeginInvoke()
-                        $state.DetectionPs = $detector
-                        $state.DetectionStartedUtc = [DateTime]::UtcNow
-                    }
-                    catch {
-                        try { $detector.Dispose() } catch {}
-                        throw
-                    }
-                    return
-                }
-                if (-not $state.DetectionInvocation.IsCompleted) {
-                    # Get-Command/registry/network-path checks can stall indefinitely.
-                    # Do not strand the provider monitor or leave its buttons disabled.
-                    if ($state.DetectionStartedUtc -eq [DateTime]::MinValue -or
-                        ([DateTime]::UtcNow - $state.DetectionStartedUtc).TotalSeconds -lt 20) { return }
-                    $detectorToStop = $state.DetectionPs
-                    $invocationToStop = $state.DetectionInvocation
-                    $state.DetectionPs = $null
-                    $state.DetectionInvocation = $null
-                    $state.RefreshCompleted = $true
-                    try { Write-GuiLog "[$($state.ProviderName)] Installed-state detection timed out; preserving last known status." } catch {}
-                    if ($detectorToStop) {
-                        try {
-                            Stop-WmtPowerShellInvocationAsync -PowerShell $detectorToStop -Invocation $invocationToStop -Name "Provider detection $($state.ProviderName)"
-                        }
-                        catch {
-                            try { Write-GuiLog "[$($state.ProviderName)] Background detection cancellation warning: $($_.Exception.Message)" } catch {}
-                        }
-                    }
-                    if ($state.UpdateStatuses) {
-                        try { & $state.UpdateStatuses -UseCache }
-                        catch { try { Write-GuiLog "[$($state.ProviderName)] Could not restore cached provider controls: $($_.Exception.Message)" } catch {} }
-                    }
-                    return
-                }
-                # EndInvoke is single-use. Dispose and clear the handles even on
-                # a terminating detection error; otherwise every timer tick retries
-                # EndInvoke on the same failed/completed invocation.
-                $detectionFailed = $false
-                $installed = $false
-                try {
-                    $detectionResult = @($state.DetectionPs.EndInvoke($state.DetectionInvocation)) | Select-Object -Last 1
-                    if (-not $detectionResult) { throw "The installed-state probe returned no result." }
-                    $installed = [bool]$detectionResult.Installed
-                }
-                catch {
-                    $detectionFailed = $true
-                    Write-GuiLog "[$($state.ProviderName)] Installed-state check failed: $($_.Exception.Message)"
-                }
-                finally {
-                    try { $state.DetectionPs.Dispose() } catch {}
-                    $state.DetectionPs = $null
-                    $state.DetectionInvocation = $null
-                }
-                if (-not $detectionFailed) {
-                    $state.StatusCache[$state.ProviderKey] = [PSCustomObject]@{
-                        Installed = $installed
-                        CheckedUtc = [DateTime]::UtcNow
-                        ExitCode = $state.ExitCode
-                    }
-                    try {
-                        [void](Set-WmtProviderStatusCacheEntry `
-                            -ProviderKey $state.ProviderKey `
-                            -Installed $installed)
-                    }
-                    catch {}
-                }
-                # Failure is not proof of absence. Retain the existing cache/status
-                # and avoid writing a fresh "not installed" result on an exception.
-                $state.RefreshCompleted = $true
-                # A failed probe is not proof of absence; restore all action buttons from cached state.
-                if ($state.UpdateStatuses) {
-                    try { & $state.UpdateStatuses -UseCache }
-                    catch { try { Write-GuiLog "[$($state.ProviderName)] Could not refresh provider controls: $($_.Exception.Message)" } catch {} }
-                }
-            }
-
-            if (-not $state.TempRemoved) {
-                # Temporary-file cleanup must never prevent an exited provider from finalizing.
-                try {
-                    if ($state.TempScriptPath -and (Test-Path -LiteralPath $state.TempScriptPath -PathType Leaf)) {
-                        Remove-Item -LiteralPath $state.TempScriptPath -Force -ErrorAction Stop
-                    }
-                }
-                catch { try { Write-GuiLog "[$($state.ProviderName)] Temporary installer cleanup warning: $($_.Exception.Message)" } catch {} }
-                finally { $state.TempRemoved = $true }
-            }
-
-            # Release the process handle only after confirmed exit and bookkeeping.
-            if ($state.Process) { try { $state.Process.Dispose() } catch {} }
-            $state.Process = $null
-            $s.Stop()
-            [void]$state.Monitors.Remove($state.Key)
-        }
-        catch {
-            if (([DateTime]::UtcNow - $state.LastErrorLogUtc).TotalSeconds -ge 10) {
-                $state.LastErrorLogUtc = [DateTime]::UtcNow
-                try { Write-GuiLog "[$($state.ProviderName)] Provider monitor warning (retrying): $($_.Exception.Message)" } catch {}
-            }
-            # Preserve the timer/Process and retry rather than orphaning the installer.
-        }
-    }.GetNewClosure())
-    $providerActionMonitors[$monitorKey] = $monitorState
-    $timer.Start()
-}.GetNewClosure()
 
 $win.Add_Closed({
     # Keep DispatcherTimers and Process handles alive until each provider exits.
@@ -77980,6 +77743,245 @@ $updateProviderToggleState = {
             $nameCtrl.ToolTip = "$dispName is disabled. Check the box on the left to enable it."
         }
     }
+}.GetNewClosure()
+
+# Keep after $updateProviderToggleState so this closure captures it at creation time.
+$startProviderAction = {
+    param([string]$ProviderKey)
+
+    $provider = @($providerDefinitions | Where-Object { $_.Key -eq $ProviderKey } | Select-Object -First 1)
+    if (-not $provider) { return }
+    if (@($providerActionMonitors.Values | Where-Object { $_.ProviderKey -eq $ProviderKey }).Count -gt 0) {
+        Write-GuiLog "[$($provider.DisplayName)] A provider action is already running."
+        return
+    }
+
+    $installed = if ($providerInstallState.ContainsKey($ProviderKey)) { [bool]$providerInstallState[$ProviderKey] } else { [bool](& $testProviderInstalled -Provider $provider) }
+    $action = if (($ProviderKey -eq "steam" -or $ProviderKey -eq "windowsupdate") -and $installed) { "Open" } elseif ($installed) { "Repair" } else { "Install" }
+    $message = if ($ProviderKey -eq "steam" -and $action -eq "Open") {
+        "Open Steam Downloads?`r`n`r`nThis starts Steam so its own updater can process pending game updates."
+    }
+    elseif ($ProviderKey -eq "windowsupdate" -and $action -eq "Open") {
+        "Open Windows Update optional updates?`r`n`r`nWMT scans Windows Update from the Updates page when this provider is enabled."
+    }
+    else {
+        "$action $($provider.DisplayName)?`r`n`r`nThis opens a PowerShell window and may download provider files from the internet."
+    }
+    if ((Show-WmtMessageBox -Owner $win -Message $message -Title "$action Provider" -Button YesNo -Image Question) -ne [System.Windows.MessageBoxResult]::Yes) {
+        return
+    }
+
+    $scriptText = & $getProviderActionScript -ProviderKey $ProviderKey -Action $action
+    if ([string]::IsNullOrWhiteSpace($scriptText)) {
+        Show-WmtMessageBox -Owner $win -Message "No $action action is configured for $($provider.DisplayName)." -Title "Provider Action" -Button OK -Image Warning | Out-Null
+        return
+    }
+
+    $buttonCtrl = & $getWinCtrl $provider.Button
+    $labelCtrl = & $getWinCtrl $provider.Label
+    foreach ($providerDef in $providerDefinitions) {
+        $otherButton = & $getWinCtrl $providerDef.Button
+        if ($otherButton) { $otherButton.IsEnabled = $false }
+    }
+    if ($buttonCtrl) { $buttonCtrl.Content = "Running" }
+    if ($labelCtrl) {
+        $labelCtrl.Text = "$action running..."
+        Set-WmtThemedBrush -Object $labelCtrl -Property ([System.Windows.Controls.TextBlock]::ForegroundProperty) -ColorOrKey "Accent"
+    }
+
+    $tempScriptPath = Join-Path $env:TEMP ("WMT_Provider_{0}_{1}.ps1" -f $ProviderKey, ([Guid]::NewGuid().ToString("N")))
+    try {
+        Set-Content -Path $tempScriptPath -Value $scriptText -Encoding UTF8 -Force
+        Write-GuiLog "[$($provider.DisplayName)] $action started."
+        $providerWindowStyle = if ($ProviderKey -eq "steam") { "Hidden" } else { "Normal" }
+        $proc = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$tempScriptPath`"" -WindowStyle $providerWindowStyle -PassThru
+    }
+    catch {
+        Write-GuiLog "[$($provider.DisplayName)] $action failed to start: $($_.Exception.Message)"
+        try { Remove-Item -LiteralPath $tempScriptPath -Force -ErrorAction SilentlyContinue } catch {}
+        & $updateProviderStatuses -UseCache
+        foreach ($prov in $providerDefinitions) {
+            & $updateProviderToggleState -ProviderKey ([string]$prov.Key)
+        }
+        return
+    }
+
+    $monitorKey = "$ProviderKey-$([Guid]::NewGuid().ToString("N"))"
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromSeconds(1)
+    $monitorState = [PSCustomObject]@{
+        Key            = $monitorKey
+        Timer          = $timer
+        Process        = $proc
+        TempScriptPath = $tempScriptPath
+        ProviderKey    = $ProviderKey
+        ProviderName   = [string]$provider.DisplayName
+        Action         = [string]$action
+        Monitors       = $providerActionMonitors
+        UpdateStatuses = $updateProviderStatuses
+        ProviderInfo   = $provider
+        TestInstalled  = $testProviderInstalled
+        ProbeScript    = $sharedProviderProbeScript
+        ProbeAliasCommands = $sharedProviderAliasProbeCommands
+        StatusCache    = $providerActionStatusCache
+        ExitObserved   = $false
+        ExitCode       = 1
+        CompletionLogged = $false
+        RefreshCompleted = $false
+        DetectionPs = $null
+        DetectionInvocation = $null
+        DetectionStartedUtc = [DateTime]::MinValue
+        TempRemoved    = $false
+        LastErrorLogUtc = [DateTime]::MinValue
+    }
+    # DispatcherTimer has no Tag property. Capture this operation's state
+    # explicitly so reopening Settings cannot redirect an older callback.
+    $timer.Add_Tick({
+        param($s)
+        $state = $monitorState
+        try {
+            if (-not $state.ExitObserved) {
+                if (-not $state.Process) { throw "Provider process handle is unavailable." }
+                $exited = $false
+                try {
+                    try { $state.Process.Refresh() } catch {}
+                    $exited = [bool]$state.Process.HasExited
+                }
+                catch {
+                    # An observation exception does not mean the installer exited.
+                    throw "Could not determine whether provider installer exited: $($_.Exception.Message)"
+                }
+                if (-not $exited) { return }
+                $state.ExitObserved = $true
+                try { $state.ExitCode = [int]$state.Process.ExitCode } catch {}
+            }
+
+            if (-not $state.CompletionLogged) {
+                if ($state.ExitCode -eq 0) {
+                    Write-GuiLog "[$($state.ProviderName)] $($state.Action) completed."
+                }
+                else {
+                    Write-GuiLog "[$($state.ProviderName)] $($state.Action) exited with code $($state.ExitCode)."
+                }
+                $state.CompletionLogged = $true
+            }
+
+            if (-not $state.RefreshCompleted) {
+                # Refresh the provider's real installed state even with Settings closed.
+                # The status cache is independent of the old dialog's WPF controls.
+                if (-not $state.DetectionPs) {
+                    # Background runspace keeps Get-Command, registry and disk checks off WPF.
+                    # This is the same shared probe the panel and the scan use.
+                    $detector = [PowerShell]::Create()
+                    try {
+                        $detectionCommand = $detector.AddScript($state.ProbeScript.ToString())
+                        [void]$detectionCommand.AddArgument(@($state.ProviderInfo))
+                        [void]$detectionCommand.AddArgument([string[]]@($state.ProbeAliasCommands))
+                        [void]$detectionCommand.AddArgument([string](Get-WmtProviderPathText))
+                        $state.DetectionInvocation = $detector.BeginInvoke()
+                        $state.DetectionPs = $detector
+                        $state.DetectionStartedUtc = [DateTime]::UtcNow
+                    }
+                    catch {
+                        try { $detector.Dispose() } catch {}
+                        throw
+                    }
+                    return
+                }
+                if (-not $state.DetectionInvocation.IsCompleted) {
+                    # Get-Command/registry/network-path checks can stall indefinitely.
+                    # Do not strand the provider monitor or leave its buttons disabled.
+                    if ($state.DetectionStartedUtc -eq [DateTime]::MinValue -or
+                        ([DateTime]::UtcNow - $state.DetectionStartedUtc).TotalSeconds -lt 20) { return }
+                    $detectorToStop = $state.DetectionPs
+                    $invocationToStop = $state.DetectionInvocation
+                    $state.DetectionPs = $null
+                    $state.DetectionInvocation = $null
+                    $state.RefreshCompleted = $true
+                    try { Write-GuiLog "[$($state.ProviderName)] Installed-state detection timed out; preserving last known status." } catch {}
+                    if ($detectorToStop) {
+                        try {
+                            Stop-WmtPowerShellInvocationAsync -PowerShell $detectorToStop -Invocation $invocationToStop -Name "Provider detection $($state.ProviderName)"
+                        }
+                        catch {
+                            try { Write-GuiLog "[$($state.ProviderName)] Background detection cancellation warning: $($_.Exception.Message)" } catch {}
+                        }
+                    }
+                    if ($state.UpdateStatuses) {
+                        try { & $state.UpdateStatuses -UseCache }
+                        catch { try { Write-GuiLog "[$($state.ProviderName)] Could not restore cached provider controls: $($_.Exception.Message)" } catch {} }
+                    }
+                    return
+                }
+                # EndInvoke is single-use. Dispose and clear the handles even on
+                # a terminating detection error; otherwise every timer tick retries
+                # EndInvoke on the same failed/completed invocation.
+                $detectionFailed = $false
+                $installed = $false
+                try {
+                    $detectionResult = @($state.DetectionPs.EndInvoke($state.DetectionInvocation)) | Select-Object -Last 1
+                    if (-not $detectionResult) { throw "The installed-state probe returned no result." }
+                    $installed = [bool]$detectionResult.Installed
+                }
+                catch {
+                    $detectionFailed = $true
+                    Write-GuiLog "[$($state.ProviderName)] Installed-state check failed: $($_.Exception.Message)"
+                }
+                finally {
+                    try { $state.DetectionPs.Dispose() } catch {}
+                    $state.DetectionPs = $null
+                    $state.DetectionInvocation = $null
+                }
+                if (-not $detectionFailed) {
+                    $state.StatusCache[$state.ProviderKey] = [PSCustomObject]@{
+                        Installed = $installed
+                        CheckedUtc = [DateTime]::UtcNow
+                        ExitCode = $state.ExitCode
+                    }
+                    try {
+                        [void](Set-WmtProviderStatusCacheEntry `
+                            -ProviderKey $state.ProviderKey `
+                            -Installed $installed)
+                    }
+                    catch {}
+                }
+                # Failure is not proof of absence. Retain the existing cache/status
+                # and avoid writing a fresh "not installed" result on an exception.
+                $state.RefreshCompleted = $true
+                # A failed probe is not proof of absence; restore all action buttons from cached state.
+                if ($state.UpdateStatuses) {
+                    try { & $state.UpdateStatuses -UseCache }
+                    catch { try { Write-GuiLog "[$($state.ProviderName)] Could not refresh provider controls: $($_.Exception.Message)" } catch {} }
+                }
+            }
+
+            if (-not $state.TempRemoved) {
+                # Temporary-file cleanup must never prevent an exited provider from finalizing.
+                try {
+                    if ($state.TempScriptPath -and (Test-Path -LiteralPath $state.TempScriptPath -PathType Leaf)) {
+                        Remove-Item -LiteralPath $state.TempScriptPath -Force -ErrorAction Stop
+                    }
+                }
+                catch { try { Write-GuiLog "[$($state.ProviderName)] Temporary installer cleanup warning: $($_.Exception.Message)" } catch {} }
+                finally { $state.TempRemoved = $true }
+            }
+
+            # Release the process handle only after confirmed exit and bookkeeping.
+            if ($state.Process) { try { $state.Process.Dispose() } catch {} }
+            $state.Process = $null
+            $s.Stop()
+            [void]$state.Monitors.Remove($state.Key)
+        }
+        catch {
+            if (([DateTime]::UtcNow - $state.LastErrorLogUtc).TotalSeconds -ge 10) {
+                $state.LastErrorLogUtc = [DateTime]::UtcNow
+                try { Write-GuiLog "[$($state.ProviderName)] Provider monitor warning (retrying): $($_.Exception.Message)" } catch {}
+            }
+            # Preserve the timer/Process and retry rather than orphaning the installer.
+        }
+    }.GetNewClosure())
+    $providerActionMonitors[$monitorKey] = $monitorState
+    $timer.Start()
 }.GetNewClosure()
 
 # Apply initial toggle state
