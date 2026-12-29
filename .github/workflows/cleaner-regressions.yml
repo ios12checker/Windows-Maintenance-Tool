@@ -32,7 +32,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           git init .
           git remote add origin "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git"
-          git fetch --depth=1 origin "$GITHUB_SHA"
+          git fetch --depth=1 origin "$env:GITHUB_SHA"
           git checkout --detach FETCH_HEAD
 
       - name: Test cleaner rule evidence and concurrent settings saves
