@@ -54112,6 +54112,11 @@ function Show-StartupRowDetails {
         }
     }
 
+    # Event handlers below are nested GetNewClosure closures. Snapshot the
+    # closure-bound helpers into this invocation scope so they are captured.
+    $detailsSetApprovedState = $fnSetStartupApprovedState
+    $detailsUpdateTabFilter = $fnUpdateStartupTabFilter
+
     $btnBrowse.Add_Click({
             $picker = [Microsoft.Win32.OpenFileDialog]::new()
             $picker.Filter = "Programs and scripts|*.exe;*.bat;*.cmd;*.ps1;*.vbs;*.lnk|All files|*.*"
@@ -54226,7 +54231,7 @@ function Show-StartupRowDetails {
                             if ($valueName -and $newName -ne $valueName) {
                                 Remove-ItemProperty -Path $runPath -Name $valueName -ErrorAction SilentlyContinue
                             }
-                            & $fnSetStartupApprovedState "Registry" $runPath $newName $enabled
+                            & $detailsSetApprovedState "Registry" $runPath $newName $enabled
                             Set-StartupCellValue $row "Name" $newName
                             Set-StartupCellValue $row "Command" $newCommand
                             Set-StartupCellValue $row "ItemPath" $runPath
@@ -54251,7 +54256,7 @@ function Show-StartupRowDetails {
                             if ($itemPath.EndsWith(".lnk", [System.StringComparison]::OrdinalIgnoreCase) -and -not [string]::IsNullOrWhiteSpace($newCommand)) {
                                 Set-WmtShortcutCommandLine -ShortcutPath $itemPath -CommandLine $newCommand
                             }
-                            & $fnSetStartupApprovedState "StartupFolder" $directory ([System.IO.Path]::GetFileName($itemPath)) $enabled
+                            & $detailsSetApprovedState "StartupFolder" $directory ([System.IO.Path]::GetFileName($itemPath)) $enabled
                             Set-StartupCellValue $row "Name" ([System.IO.Path]::GetFileNameWithoutExtension($itemPath))
                             Set-StartupCellValue $row "Command" $(if ($itemPath.EndsWith(".lnk", [System.StringComparison]::OrdinalIgnoreCase) -and -not [string]::IsNullOrWhiteSpace($newCommand)) { $newCommand } else { $itemPath })
                             Set-StartupCellValue $row "Location" $directory
@@ -54307,7 +54312,7 @@ function Show-StartupRowDetails {
                     }
                 }
                 try { $TabObj.Grid.Items.Refresh() } catch {}
-                & $fnUpdateStartupTabFilter $TabObj
+                & $detailsUpdateTabFilter $TabObj
                 $lblStatus.Text = "Saved."
                 $editor.DialogResult = $true
             }
@@ -54525,6 +54530,7 @@ function Invoke-StartupTabLoad {
     $loadTabName = $TabName
     $loadStates = $loadingTabs
     $loadedStates = $tabLoaded
+    $loadServiceState = $serviceStartupState
     $completed = {
         param($results)
         try {
@@ -54566,7 +54572,7 @@ function Invoke-StartupTabLoad {
                         -Columns @("Name", "DisplayName", "StartType", "State") `
                         -SearchColumns @("Name", "DisplayName", "StartType", "State") `
                         -Widths @{ DisplayName = "56*"; Name = "24*"; StartType = "10*"; State = "10*" }
-                    if ($serviceStartupState.UpdateButtons) { & $serviceStartupState.UpdateButtons }
+                    if ($loadServiceState.UpdateButtons) { & $loadServiceState.UpdateButtons }
                 }
             }
             $loadWarnings = @()
@@ -54961,9 +54967,11 @@ $serviceStartupState = @{ UpdateButtons = $null }
 
 $fnSetTabButtonActive = ${function:Set-TabButtonActive}.GetNewClosure()
 $fnUpdateStartupTabFilter = ${function:Update-StartupTabFilter}.GetNewClosure()
-$fnShowStartupRowDetails = ${function:Show-StartupRowDetails}.GetNewClosure()
 $fnGetStartupApprovedState = ${function:Get-StartupApprovedState}.GetNewClosure()
 $fnSetStartupApprovedState = ${function:Set-StartupApprovedState}.GetNewClosure()
+# Show-StartupRowDetails captures its helper closures at this line, so keep it
+# after the closures it depends on.
+$fnShowStartupRowDetails = ${function:Show-StartupRowDetails}.GetNewClosure()
 $fnInvokeStartupTabLoad = ${function:Invoke-StartupTabLoad}.GetNewClosure()
 $fnSetStartupView = ${function:Set-StartupView}.GetNewClosure()
 $fnInvokeStartupTaskSelection = ${function:Invoke-WmtStartupTaskSelection}.GetNewClosure()
@@ -54976,6 +54984,8 @@ $invokeStartupApprovedAction = {
     $arguments = [object[]]::new(2)
     $arguments[0] = $records
     $arguments[1] = $Enable
+    # Nested GetNewClosure callbacks cannot see outer closure captures.
+    $actionDialog = $dialog
     $completed = {
         param($results)
         $result = @($results | Where-Object { $_ -and $_.PSObject.Properties['SucceededKeys'] } | Select-Object -Last 1)[0]
@@ -54987,12 +54997,12 @@ $invokeStartupApprovedAction = {
             if ($succeeded.Contains($key)) { $rows[$index]['Enabled'] = if ($Enable) { 'Yes' } else { 'No' } }
         }
         if (@($result.Failures).Count -gt 0) {
-            Show-WmtMessageBox -Owner $dialog -Message (@($result.Failures) -join "`r`n") -Title "Startup Manager" -Image Warning | Out-Null
+            Show-WmtMessageBox -Owner $actionDialog -Message (@($result.Failures) -join "`r`n") -Title "Startup Manager" -Image Warning | Out-Null
         }
     }.GetNewClosure()
     Invoke-WmtUiBackgroundCommand -Name ("StartupApproved_" + [guid]::NewGuid().ToString("N")) -Msg "Updating startup entries..." -ArgumentList $arguments -OnComplete $completed -OnError {
         param($errorRecord)
-        Show-WmtMessageBox -Owner $dialog -Message "Could not update startup entries:`n$($errorRecord.Exception.Message)" -Title "Startup Manager" -Image Error | Out-Null
+        Show-WmtMessageBox -Owner $actionDialog -Message "Could not update startup entries:`n$($errorRecord.Exception.Message)" -Title "Startup Manager" -Image Error | Out-Null
     }.GetNewClosure() -Sb {
         param($Entries, [bool]$EnableEntries)
         $succeeded = [System.Collections.Generic.List[string]]::new()
@@ -55050,14 +55060,17 @@ $invokeServiceStartupAction = {
     $arguments = [object[]]::new(2)
     $arguments[0] = $names
     $arguments[1] = $StartupType
+    # Nested GetNewClosure callbacks cannot see outer closure captures.
+    $actionDialog = $dialog
+    $actionServiceState = $serviceStartupState
     $completed = {
         param($results)
         $result = @($results | Where-Object { $_ -and $_.PSObject.Properties['SucceededNames'] } | Select-Object -Last 1)[0]
         if (-not $result) { return }
         foreach ($row in $rows) { if (@($result.SucceededNames) -contains [string]$row['Name']) { $row['StartType'] = $StartupType } }
-        if ($serviceStartupState.UpdateButtons) { & $serviceStartupState.UpdateButtons }
+        if ($actionServiceState.UpdateButtons) { & $actionServiceState.UpdateButtons }
         if (@($result.Failures).Count -gt 0) {
-            Show-WmtMessageBox -Owner $dialog -Message (@($result.Failures) -join "`r`n") -Title "Services" -Image Warning | Out-Null
+            Show-WmtMessageBox -Owner $actionDialog -Message (@($result.Failures) -join "`r`n") -Title "Services" -Image Warning | Out-Null
         }
     }.GetNewClosure()
     Invoke-UiCommand {
@@ -55090,6 +55103,7 @@ $invokeStartupRowDelete = {
     $arguments = [object[]]::new(2)
     $arguments[0] = $records
     $arguments[1] = $Kind
+    $actionDialog = $dialog
     $completed = {
         param($results)
         $result = @($results | Where-Object { $_ -and $_.PSObject.Properties['SucceededKeys'] } | Select-Object -Last 1)[0]
@@ -55102,7 +55116,7 @@ $invokeStartupRowDelete = {
         }
         if ($removed.Count -gt 0) { Remove-WmtDataRows -TabObj $Tab -Rows $removed.ToArray() }
         if (@($result.Failures).Count -gt 0) {
-            Show-WmtMessageBox -Owner $dialog -Message (@($result.Failures) -join "`r`n") -Title "Startup Manager" -Image Warning | Out-Null
+            Show-WmtMessageBox -Owner $actionDialog -Message (@($result.Failures) -join "`r`n") -Title "Startup Manager" -Image Warning | Out-Null
         }
     }.GetNewClosure()
     Invoke-UiCommand {
