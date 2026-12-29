@@ -51087,11 +51087,22 @@ $removeRows = {
 
     $state.Generation++
     $generation = [int]$state.Generation
-    & $setBusy $true ("Removing {0} disconnected device(s) in background..." -f $ids.Count)
+    # Nested GetNewClosure callbacks only capture variables from this
+    # invocation's local scope, not the variables captured by $removeRows'
+    # outer closure. Copy them locally so callbacks update the dialog.
+    $removeState = $state
+    $removeGeneration = $generation
+    $removeSetBusy = $setBusy
+    $removeLoad = $load
+    $removeUsageLoadedState = $driverUsageLoadedState
+    $removeCacheLoadedState = $driverCacheLoadedState
+    $removeLoadPhaseState = $driverLoadPhaseState
+    $removeLoadInProgressState = $driverLoadInProgressState
+    & $removeSetBusy $true ("Removing {0} disconnected device(s) in background..." -f $ids.Count)
 
     $done = {
         param($results)
-        if ($state.Closed -or $generation -ne [int]$state.Generation) { return }
+        if ($removeState.Closed -or $removeGeneration -ne [int]$removeState.Generation) { return }
         $records = @($results | Where-Object { $_ -and $_.PSObject.Properties["InstanceId"] })
         $removed = @($records | Where-Object { $_.Success }).Count
         $failedRows = @($records | Where-Object { -not $_.Success })
@@ -51101,28 +51112,28 @@ $removeRows = {
         if ($removed -gt 0) {
             # Removing a ghost device changes bindings but not the staged
             # Driver Store package list. Refresh phase-two usage only.
-            if ($driverUsageLoadedState) { $driverUsageLoadedState.Value = $false }
+            if ($removeUsageLoadedState) { $removeUsageLoadedState.Value = $false }
             # The package inventory is unchanged. Refresh only the cached
             # device/service usage phase now, even while this dialog is open.
-            if ($driverCacheLoadedState -and [bool]$driverCacheLoadedState.Value) {
+            if ($removeCacheLoadedState -and [bool]$removeCacheLoadedState.Value) {
                 # A pre-removal usage scan may still be running. Cancel its
                 # monitor asynchronously before it can publish stale bindings,
                 # then reuse the unchanged package list for a fresh usage pass.
-                if ($driverLoadInProgressState -and [bool]$driverLoadInProgressState.Value -and
-                    $driverLoadPhaseState -and [string]$driverLoadPhaseState.Value -eq "Usage") {
+                if ($removeLoadInProgressState -and [bool]$removeLoadInProgressState.Value -and
+                    $removeLoadPhaseState -and [string]$removeLoadPhaseState.Value -eq "Usage") {
                     try { Stop-DriverLoad } catch { Write-GuiLog "[Drivers] Could not supersede stale usage scan: $($_.Exception.Message)" }
                 }
                 try { Start-DriverListLoad } catch { Write-GuiLog "[Drivers] Usage refresh after ghost removal failed: $($_.Exception.Message)" }
             }
         }
-        & $setBusy $false ("Removed {0} device(s); rescanning..." -f $removed)
-        & $load
+        & $removeSetBusy $false ("Removed {0} device(s); rescanning..." -f $removed)
+        & $removeLoad
     }.GetNewClosure()
 
     $failed = {
         param($err)
-        if ($state.Closed -or $generation -ne [int]$state.Generation) { return }
-        & $setBusy $false "Ghost-device removal failed or timed out."
+        if ($removeState.Closed -or $removeGeneration -ne [int]$removeState.Generation) { return }
+        & $removeSetBusy $false "Ghost-device removal failed or timed out."
         $msg = if ($err -and $err.Exception) { $err.Exception.Message } else { [string]$err }
         Write-GuiLog "[Drivers] Ghost-device removal failed: $msg"
     }.GetNewClosure()
