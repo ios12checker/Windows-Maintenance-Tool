@@ -49349,6 +49349,20 @@ $cleanupTrackedBenchmarkFiles = {
     catch {}
 }.GetNewClosure()
 
+$refreshUi = {
+    try {
+        $statusText.Text = [string]$state["Status"]
+        $progress.Value = [double]$state["Progress"]
+
+        if ($state["Lines"]) {
+            $logBox.Text = (@($state["Lines"]) -join "`r`n")
+            $logBox.ScrollToEnd()
+        }
+    }
+    catch { Write-GuiLog "[Storage Benchmark] UI refresh failed: $($_.Exception.Message)" }
+}.GetNewClosure()
+
+# Keep after $refreshUi so this closure captures it at creation time.
 $stopBenchmark = {
     try {
         if (-not $state["IsRunning"]) { return }
@@ -49363,19 +49377,6 @@ $stopBenchmark = {
         & $refreshUi
     }
     catch { Write-GuiLog "[Storage Benchmark] Stop failed: $($_.Exception.Message)" }
-}.GetNewClosure()
-
-$refreshUi = {
-    try {
-        $statusText.Text = [string]$state["Status"]
-        $progress.Value = [double]$state["Progress"]
-
-        if ($state["Lines"]) {
-            $logBox.Text = (@($state["Lines"]) -join "`r`n")
-            $logBox.ScrollToEnd()
-        }
-    }
-    catch { Write-GuiLog "[Storage Benchmark] UI refresh failed: $($_.Exception.Message)" }
 }.GetNewClosure()
 
 $timerTick = {
