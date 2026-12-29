@@ -1,0 +1,904 @@
+name: Cleaner Regressions
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - Main
+    paths:
+      - "WMT-GUI.ps1"
+      - ".github/workflows/cleaner-regressions.yml"
+  pull_request:
+    branches:
+      - Main
+    paths:
+      - "WMT-GUI.ps1"
+      - ".github/workflows/cleaner-regressions.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  regressions:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out exact commit
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          git init .
+          git remote add origin "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+
+      - name: Test cleaner rule evidence and concurrent settings saves
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $scriptPath = (Resolve-Path ".\WMT-GUI.ps1").Path
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -gt 0) { throw ($parseErrors | ForEach-Object Message | Out-String) }
+
+          $functions = @($ast.FindAll({
+              param($node)
+              $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+              -not ($node.Parent -is [System.Management.Automation.Language.FunctionDefinitionAst])
+          }, $true))
+          foreach ($name in @(
+              "Expand-WmtRuleArray",
+              "Read-WmtJsonRuleCache",
+              "Read-WmtSharedTextFile",
+              "ConvertTo-WmtRegistryProviderPath",
+              "Test-WmtCleanerAcceleratorReady",
+              "Test-WmtCleanerMlWindowsPath",
+              "Test-WmtCleanerMlGenericEvidenceRoot",
+              "Test-WmtCleanerMlPathEvidence",
+              "Test-WmtCleanerMlRegistryEvidence",
+              "Test-WmtCleanerMlRuleEvidence",
+              "Select-WmtCleanerMlUsableRules",
+              "Read-WmtSettingsText",
+              "Write-WmtSettingsFileAtomic",
+              "Get-WmtLastSettingsSaveError"
+          )) {
+              $definition = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+              if (-not $definition) { throw "Missing function definition: $name" }
+              . ([scriptblock]::Create($definition.Extent.Text))
+          }
+
+          # Windows PowerShell 5.1 returns a JSON array as one nested pipeline
+          # object. Cache readers must flatten it before exposing rule counts.
+          $nested = @(, @([pscustomobject]@{ ID = "a" }, [pscustomobject]@{ ID = "b" }))
+          $flat = @(Expand-WmtRuleArray -Rules $nested)
+          if ($flat.Count -ne 2) { throw "Expand-WmtRuleArray returned $($flat.Count) rules instead of 2." }
+
+          # Cache readers must not fail while the refresh worker replaces a cache.
+          $sharedPath = Join-Path $env:TEMP ("wmt-shared-read-" + [Guid]::NewGuid().ToString("N") + ".json")
+          try {
+              [System.IO.File]::WriteAllText($sharedPath, '{"rules":[1,2,3]}', [System.Text.UTF8Encoding]::new($false))
+              $writer = [System.IO.FileStream]::new(
+                  $sharedPath,
+                  [System.IO.FileMode]::Open,
+                  [System.IO.FileAccess]::ReadWrite,
+                  ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+              try {
+                  $sharedText = Read-WmtSharedTextFile -Path $sharedPath
+              }
+              finally { $writer.Dispose() }
+              if ($sharedText -notmatch '"rules"') { throw "Read-WmtSharedTextFile could not read a shared cache file." }
+          }
+          finally {
+              Remove-Item -LiteralPath $sharedPath -Force -ErrorAction SilentlyContinue
+          }
+
+          # Registry-only CleanerML rules are evidence only when the target key
+          # exists. Absent definitions used to appear for uninstalled software.
+          $presentKey = [pscustomobject]@{ Paths = @([pscustomobject]@{ Command = "winreg"; Path = "HKCU\Software\Microsoft" }) }
+          $absentKey = [pscustomobject]@{ Paths = @([pscustomobject]@{ Command = "winreg"; Path = "HKCU\Software\WmtNoSuchVendor\NoSuchKey" }) }
+          $processOnly = [pscustomobject]@{ Paths = @(); ProcessActions = @([pscustomobject]@{ Command = "process"; Cmd = "echo test" }) }
+          if (-not (Test-WmtCleanerMlRuleEvidence -Rule $presentKey)) { throw "An existing registry key was not accepted as evidence." }
+          if (Test-WmtCleanerMlRuleEvidence -Rule $absentKey) { throw "An absent registry key was accepted as evidence." }
+          if (-not (Test-WmtCleanerMlRuleEvidence -Rule $processOnly)) { throw "A process-only rule was rejected." }
+
+          $kept = @(Select-WmtCleanerMlUsableRules -Rules @($presentKey, $absentKey, $processOnly))
+          if ($kept.Count -ne 2) { throw "CleanerML revalidation kept $($kept.Count) rules instead of 2." }
+
+          # The atomic settings writer must survive a concurrent reader. Before
+          # retries and FileShare.Delete reads this intermittently failed with a
+          # sharing violation and produced the Cleaner Settings Not Saved dialog.
+          $script:WmtSettingsWriteMutexName = "Local\WMT-regression-" + [Guid]::NewGuid().ToString("N")
+          $root = Join-Path $env:TEMP ("wmt-settings-" + [Guid]::NewGuid().ToString("N"))
+          [void][System.IO.Directory]::CreateDirectory($root)
+          try {
+              $target = Join-Path $root "settings.json"
+              [System.IO.File]::WriteAllText($target, '{"value":0}', [System.Text.UTF8Encoding]::new($false))
+
+              $stop = $false
+              $reader = [PowerShell]::Create()
+              try {
+                  $null = $reader.AddScript({
+                      param($Path, $Stop)
+                      $count = 0
+                      while (-not $Stop.Value) {
+                          try { [void][System.IO.File]::ReadAllText($Path) } catch {}
+                          $count++
+                      }
+                      return $count
+                  }).AddArgument($target).AddArgument([ref]$stop)
+                  $async = $reader.BeginInvoke()
+                  Start-Sleep -Milliseconds 100
+
+                  $failures = 0
+                  for ($i = 1; $i -le 30; $i++) {
+                      $json = '{"value":' + $i + ',"pad":"' + ("x" * 4096) + '"}'
+                      try { Write-WmtSettingsFileAtomic -Path $target -Json $json }
+                      catch { $failures++ }
+                  }
+                  $stop = $true
+                  [void]$reader.EndInvoke($async)
+                  if ($failures -gt 0) { throw "$failures of 30 settings saves failed with a concurrent reader." }
+
+                  $persisted = Read-WmtSettingsText -Path $target | ConvertFrom-Json
+                  if ([int]$persisted.value -ne 30) { throw "The last settings save was not persisted." }
+              }
+              finally {
+                  $stop = $true
+                  try { $reader.Dispose() } catch {}
+              }
+          }
+          finally {
+              Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Write-Host "Cleaner rule evidence and concurrent settings save tests passed."
+
+      - name: Test CleanerML source discovery and archive refresh
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $scriptPath = (Resolve-Path ".\WMT-GUI.ps1").Path
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -gt 0) { throw ($parseErrors | ForEach-Object Message | Out-String) }
+
+          $functions = @($ast.FindAll({
+              param($node)
+              $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+              -not ($node.Parent -is [System.Management.Automation.Language.FunctionDefinitionAst])
+          }, $true))
+          foreach ($name in @(
+              "Test-WmtCleanerMlXmlDirectory",
+              "Test-WmtBleachBitUpstreamCleanerSourcesMissing",
+              "Get-WmtBleachBitCleanerXmlDirectories",
+              "Get-WmtBleachBitCleanerXmlFiles",
+              "Get-WmtCleanerMlSourceSignature",
+              "Reset-WmtCleanerMlSourceState",
+              "Update-WmtCleanerMlSourceArchive",
+              "Update-WmtBleachBitCleanerMlFiles"
+          )) {
+              $definition = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+              if (-not $definition) { throw "Missing function definition: $name" }
+              . ([scriptblock]::Create($definition.Extent.Text))
+          }
+
+          $script:TestDataPath = ""
+          function Get-DataPath { return $script:TestDataPath }
+          function Write-GuiLog { param([string]$Message) }
+          $script:TestInstallRoots = @()
+          function Get-WmtBleachBitInstallRoots { return $script:TestInstallRoots }
+          $script:SourceStates = @{}
+          function Get-WmtCleanerSourceState {
+              param([string]$Source)
+              if ($script:SourceStates.ContainsKey($Source)) { return $script:SourceStates[$Source] }
+              return [PSCustomObject]@{ Source = $Source; ETag = ""; LastModified = ""; ContentSha256 = ""; LastUpdatedUtc = ""; LastCheckedUtc = ""; Url = "" }
+          }
+          function Save-WmtCleanerSourceState { param($State) $script:SourceStates[[string]$State.Source] = $State }
+
+          $root = Join-Path $env:TEMP ("wmt-cleanerml-test-" + [guid]::NewGuid().ToString("N"))
+          $oldAppData = $env:APPDATA
+          $oldLocalAppData = $env:LOCALAPPDATA
+          $oldProgramFiles = $env:ProgramFiles
+          $oldProgramFilesX86 = ${env:ProgramFiles(x86)}
+          try {
+              $data = Join-Path $root "data"
+              $appData = Join-Path $root "appdata"
+              $localAppData = Join-Path $root "localappdata"
+              $programFiles = Join-Path $root "pf"
+              $programFilesX86 = Join-Path $root "pf86"
+              foreach ($path in @(
+                  (Join-Path $data "bleachbit_cleanerml\cleanerml-master\release"),
+                  (Join-Path $data "bleachbit_cleanerml\cleanerml-master\pending"),
+                  (Join-Path $data "bleachbit_cleanerml\bleachbit-builtin-master\cleaners"),
+                  (Join-Path $appData "BleachBit\cleaners"),
+                  (Join-Path $localAppData "Programs\BleachBit\cleaners"),
+                  (Join-Path $localAppData "Programs\BleachBit\share\cleaners"),
+                  (Join-Path $programFiles "BleachBit\share\cleaners")
+              )) {
+                  [void][System.IO.Directory]::CreateDirectory($path)
+              }
+              $env:APPDATA = $appData
+              $env:LOCALAPPDATA = $localAppData
+              $env:ProgramFiles = $programFiles
+              ${env:ProgramFiles(x86)} = $programFilesX86
+              $script:TestDataPath = $data
+              $script:TestInstallRoots = @((Join-Path $localAppData "Programs\BleachBit"))
+
+              $makeXml = { param($id, $label) return ('<cleaner id="' + $id + '"><label>' + $label + '</label></cleaner>') }
+              $writeXml = { param($path, $content) [System.IO.File]::WriteAllText($path, $content, [System.Text.UTF8Encoding]::new($false)) }
+              & $writeXml (Join-Path $localAppData "Programs\BleachBit\cleaners\local_only.xml") (& $makeXml "local_only" "Local Only")
+              & $writeXml (Join-Path $localAppData "Programs\BleachBit\cleaners\local_shared.xml") (& $makeXml "shared" "Local Portable")
+              & $writeXml (Join-Path $localAppData "Programs\BleachBit\share\cleaners\system_shared.xml") (& $makeXml "shared" "System")
+              & $writeXml (Join-Path $programFiles "BleachBit\share\cleaners\system_only.xml") (& $makeXml "system_only" "System Only")
+              & $writeXml (Join-Path $appData "BleachBit\cleaners\personal_shared.xml") (& $makeXml "shared" "Personal")
+              & $writeXml (Join-Path $appData "BleachBit\cleaners\personal_only.xml") (& $makeXml "personal_only" "Personal Only")
+              & $writeXml (Join-Path $data "bleachbit_cleanerml\bleachbit-builtin-master\cleaners\builtin_shared.xml") (& $makeXml "shared" "Builtin")
+              & $writeXml (Join-Path $data "bleachbit_cleanerml\bleachbit-builtin-master\cleaners\builtin_only.xml") (& $makeXml "builtin" "Builtin Only")
+              & $writeXml (Join-Path $data "bleachbit_cleanerml\cleanerml-master\release\release_shared.xml") (& $makeXml "shared" "Release")
+              & $writeXml (Join-Path $data "bleachbit_cleanerml\cleanerml-master\release\release_only.xml") (& $makeXml "release" "Release Only")
+              & $writeXml (Join-Path $data "bleachbit_cleanerml\cleanerml-master\release\pending_overlap.xml") (& $makeXml "pending_overlap" "Release Overlap")
+              & $writeXml (Join-Path $data "bleachbit_cleanerml\cleanerml-master\pending\pending_overlap.xml") (& $makeXml "pending_overlap" "Pending Overlap")
+              & $writeXml (Join-Path $data "bleachbit_cleanerml\cleanerml-master\pending\pending_only.xml") (& $makeXml "pending" "Pending Only")
+
+              if (Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $data) { throw "Upstream CleanerML sources with XML files were reported missing." }
+
+              $dirsNoPending = @(Get-WmtBleachBitCleanerXmlDirectories)
+              $dirsPending = @(Get-WmtBleachBitCleanerXmlDirectories -IncludePending)
+              if ($dirsNoPending -match '\\pending$') { throw "Pending CleanerML directory included without switch." }
+              if (-not ($dirsPending -match '\\pending$')) { throw "Pending CleanerML directory missing with switch." }
+
+              $filesNoPending = @(Get-WmtBleachBitCleanerXmlFiles)
+              $namesNoPending = @($filesNoPending | ForEach-Object { $_.Name })
+              foreach ($expected in @("local_only.xml", "local_shared.xml", "system_only.xml", "personal_only.xml", "builtin_only.xml", "pending_overlap.xml", "release_only.xml")) {
+                  if ($namesNoPending -notcontains $expected) { throw "Missing expected CleanerML file: $expected" }
+              }
+              foreach ($duplicate in @("system_shared.xml", "personal_shared.xml", "builtin_shared.xml", "release_shared.xml")) {
+                  if ($namesNoPending -contains $duplicate) { throw "Lower-precedence duplicate cleaner ID was not skipped: $duplicate" }
+              }
+              if ($namesNoPending -contains "pending_only.xml") { throw "Pending-only CleanerML file loaded without IncludePending." }
+              if ($namesNoPending[0] -ne "local_only.xml" -or $namesNoPending[1] -ne "local_shared.xml") {
+                  throw "CleanerML directories were not enumerated in precedence order: $($namesNoPending -join ', ')"
+              }
+              $overlapFile = $filesNoPending | Where-Object { $_.Name -eq "pending_overlap.xml" } | Select-Object -First 1
+              if ($overlapFile.FullName -notmatch '\\release\\pending_overlap\.xml$') { throw "Release cleaner did not take precedence over pending duplicate." }
+              $filesPending = @(Get-WmtBleachBitCleanerXmlFiles -IncludePending)
+              if (@($filesPending | ForEach-Object { $_.Name }) -notcontains "pending_only.xml") { throw "Pending-only file missing with IncludePending." }
+              $signature = Get-WmtCleanerMlSourceSignature -XmlFiles $filesNoPending
+              if ([int]$signature.FileCount -ne $filesNoPending.Count) { throw "CleanerML source signature did not count selected files." }
+
+              $zips = @{}
+              foreach ($source in @(
+                  [PSCustomObject]@{ Name = "CleanerML"; Repo = "cleanerml-master"; Sub = "release" },
+                  [PSCustomObject]@{ Name = "BleachBit"; Repo = "bleachbit-master"; Sub = "cleaners" }
+              )) {
+                  $fixture = Join-Path $root ("fixture-" + $source.Name)
+                  $repoRoot = Join-Path $fixture $source.Repo
+                  $subDir = Join-Path $repoRoot $source.Sub
+                  [void][System.IO.Directory]::CreateDirectory($subDir)
+                  & $writeXml (Join-Path $subDir "sample.xml") (& $makeXml "sample" $source.Name)
+                  $zipPath = Join-Path $root ($source.Name + ".zip")
+                  Add-Type -AssemblyName System.IO.Compression.FileSystem
+                  [System.IO.Compression.ZipFile]::CreateFromDirectory($fixture, $zipPath)
+                  $zips[$source.Name] = $zipPath
+              }
+
+              $script:DownloadedSources = @{}
+              $script:ForceCalls = @()
+              function Invoke-WmtCleanerConditionalDownload {
+                  param([string]$Source, [string]$Url, [string]$Destination, [switch]$Force)
+                  $script:ForceCalls += [PSCustomObject]@{ Source = $Source; Force = [bool]$Force }
+                  if (-not $Force -and $script:DownloadedSources.ContainsKey($Source)) {
+                      return [PSCustomObject]@{ Checked = $true; Changed = $false; StatusCode = 200; Error = "" }
+                  }
+                  Copy-Item -LiteralPath $zips[$Source] -Destination $Destination -Force
+                  $script:DownloadedSources[$Source] = $true
+                  return [PSCustomObject]@{ Checked = $true; Changed = $true; StatusCode = 200; Error = "" }
+              }
+
+              if (-not (Update-WmtBleachBitCleanerMlFiles)) { throw "Initial CleanerML/BleachBit archive update returned false." }
+              $cleanerMlSample = Join-Path $data "bleachbit_cleanerml\cleanerml-master\release\sample.xml"
+              $builtinSample = Join-Path $data "bleachbit_cleanerml\bleachbit-builtin-master\cleaners\sample.xml"
+              if (-not (Test-Path -LiteralPath $cleanerMlSample) -or -not (Test-Path -LiteralPath $builtinSample)) { throw "Archive update did not extract both upstream cleaner sources." }
+              if (Update-WmtBleachBitCleanerMlFiles) { throw "Unchanged archive update reported an update." }
+              if (-not (Test-Path -LiteralPath $builtinSample)) { throw "Unchanged update removed existing archive tree." }
+
+              Remove-Item -LiteralPath (Join-Path $data "bleachbit_cleanerml\bleachbit-builtin-master") -Recurse -Force
+              $script:ForceCalls = @()
+              if (-not (Update-WmtBleachBitCleanerMlFiles) -or -not (Test-Path -LiteralPath $builtinSample)) { throw "Missing archive tree was not restored from the upstream archive." }
+              $builtinForceCall = $script:ForceCalls | Where-Object { $_.Source -eq "BleachBit" } | Select-Object -Last 1
+              $cleanerForceCall = $script:ForceCalls | Where-Object { $_.Source -eq "CleanerML" } | Select-Object -Last 1
+              if (-not $builtinForceCall.Force) { throw "Missing BleachBit tree did not force a full download." }
+              if ($cleanerForceCall.Force) { throw "Existing CleanerML tree unexpectedly forced a full download." }
+              if (Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $data) { throw "Restored upstream sources still reported missing." }
+
+              Remove-Item -LiteralPath $builtinSample -Force
+              $script:ForceCalls = @()
+              if (-not (Update-WmtBleachBitCleanerMlFiles) -or -not (Test-Path -LiteralPath $builtinSample)) { throw "Empty archive tree was not restored from the upstream archive." }
+              $builtinForceCall = $script:ForceCalls | Where-Object { $_.Source -eq "BleachBit" } | Select-Object -Last 1
+              if (-not $builtinForceCall.Force) { throw "Empty BleachBit tree did not force a full download." }
+
+              Remove-Item -LiteralPath $cleanerMlSample -Force
+              Remove-Item -LiteralPath $builtinSample -Force
+              if (-not (Test-WmtBleachBitUpstreamCleanerSourcesMissing -DataPath $data)) { throw "Empty upstream source directories were not reported missing." }
+          }
+          finally {
+              $env:APPDATA = $oldAppData
+              $env:LOCALAPPDATA = $oldLocalAppData
+              $env:ProgramFiles = $oldProgramFiles
+              ${env:ProgramFiles(x86)} = $oldProgramFilesX86
+              Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Write-Host "CleanerML source discovery and archive refresh tests passed."
+
+      - name: Test cleaner scan accelerator parity and cancellation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $scriptPath = (Resolve-Path ".\WMT-GUI.ps1").Path
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -gt 0) { throw ($parseErrors | ForEach-Object Message | Out-String) }
+
+          $assign = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:WmtCleanerAcceleratorSource' }, $true) | Select-Object -First 1
+          if (-not $assign) { throw "accelerator source assignment not found" }
+          $source = $assign.Right.Expression.Value
+
+          $functions = @($ast.FindAll({
+              param($node)
+              $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+              -not ($node.Parent -is [System.Management.Automation.Language.FunctionDefinitionAst])
+          }, $true))
+          foreach ($name in @(
+              "Test-WmtDirectoryReparsePoint", "Get-WmtEnumeratedFiles", "Measure-WmtPathBytes",
+              "Test-WmtCleanupPathStartsWith", "Get-WmtCleanupProtectionInfo",
+              "Invoke-RobustClean", "Add-WmtCleanupTarget", "Test-WmtCleanerMlTargetMatch",
+              "Get-CleanerMlScanTargets", "Get-CleanerMlDeepScanTargetsParallel", "Invoke-CleanerMlClean",
+              "Invoke-CleanerMlTruncate", "Invoke-CleanerMlSqliteVacuum", "Invoke-CleanerMlWinreg",
+              "Test-WmtRegistryHiveRoot", "Test-WmtRegistrySharedStoreRoot", "Test-WmtCleanerAcceleratorReady",
+              "Get-WmtCompiledTypeCacheDirectory", "Add-WmtCachedType"
+          )) {
+              $definition = $functions | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+              if (-not $definition) { throw "Missing function definition: $name" }
+              . ([scriptblock]::Create($definition.Extent.Text))
+          }
+
+          function Write-GuiLog { param($Message) }
+          function Invoke-WmtDispatcherPump { param($Dispatcher) }
+          function Remove-WmtEmptyChildDirectories { param($Path, $Visited) }
+          $script:WmtDebug = $false
+          $script:WmtCleanerAcceleratorState = @{ Ready = $false }
+          $pStatus = [pscustomobject]@{ Text = ""; Dispatcher = $null }
+          $pForm = [pscustomobject]@{ Dispatcher = $null }
+          $pLabel = [pscustomobject]@{ Text = "" }
+          $pBar = [pscustomobject]@{ Value = 0 }
+          $progressState = @{ Closed = $false }
+          $ProgressCallback = $null
+          $previewList = New-Object System.Collections.Generic.List[object]
+          $stats = @{ Deleted = 0; Bytes = [int64]0; Progress = 0.0 }
+          $isAnalyze = $true
+
+          $script:TestRunspacePool = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1, 2)
+          $script:TestRunspacePool.Open()
+          function Get-WmtBackgroundRunspacePool { return $script:TestRunspacePool }
+          function Start-WmtPowerShellCleanupDetached { param($PowerShell, $Invocation, $Runspace, $Name, $CompletionState) try { if ($PowerShell) { $PowerShell.Dispose() } } catch {} }
+
+          function Assert {
+              param([bool]$Condition, [string]$Message)
+              if (-not $Condition) { throw $Message }
+          }
+
+          function Compare-PathLists {
+              param([string]$Label, $Expected, $Actual)
+              $e = @($Expected)
+              $a = @($Actual)
+              if ($e.Count -ne $a.Count) {
+                  throw "$Label path count mismatch: expected $($e.Count), actual $($a.Count)"
+              }
+              for ($i = 0; $i -lt $e.Count; $i++) {
+                  if ([string]$e[$i] -ne [string]$a[$i]) {
+                      throw "$Label path mismatch at index $i`nE: [$($e[$i])]`nA: [$($a[$i])]"
+                  }
+              }
+          }
+
+          function ConvertTo-RowSnapshot {
+              param($Rows)
+              $list = New-Object System.Collections.Generic.List[object]
+              foreach ($row in @($Rows)) {
+                  if (-not $row) { continue }
+                  $raw = [int64]0
+                  try { $raw = [int64]$row.RawBytes } catch {}
+                  [void]$list.Add([pscustomobject]@{
+                          RuleName         = [string]$row.RuleName
+                          FilePath         = [string]$row.FilePath
+                          RawBytes         = $raw
+                          IsProtected      = [bool]$row.IsProtected
+                          ProtectionReason = [string]$row.ProtectionReason
+                      })
+              }
+              return $list.ToArray()
+          }
+
+          function Compare-Rows {
+              param([string]$Label, $Expected, $Actual)
+              $e = @($Expected)
+              $a = @($Actual)
+              if ($e.Count -ne $a.Count) {
+                  throw "$Label row count mismatch: expected $($e.Count), actual $($a.Count)"
+              }
+              for ($i = 0; $i -lt $e.Count; $i++) {
+                  $er = $e[$i]
+                  $ar = $a[$i]
+                  if ([string]$er.RuleName -ne [string]$ar.RuleName -or
+                      [string]$er.FilePath -ne [string]$ar.FilePath -or
+                      [int64]$er.RawBytes -ne [int64]$ar.RawBytes -or
+                      [bool]$er.IsProtected -ne [bool]$ar.IsProtected -or
+                      [string]$er.ProtectionReason -ne [string]$ar.ProtectionReason) {
+                      throw "$Label row mismatch at index $i`nE: $($er | ConvertTo-Json -Compress)`nA: $($ar | ConvertTo-Json -Compress)"
+                  }
+              }
+          }
+
+          $fixtureRoot = Join-Path $env:TEMP ("wmt-scan-fixture-" + [Guid]::NewGuid().ToString("N"))
+          $truncRoot = Join-Path $env:TEMP ("wmt-scan-trunc-" + [Guid]::NewGuid().ToString("N"))
+          $sqliteRoot = Join-Path $env:TEMP ("wmt-scan-sqlite-" + [Guid]::NewGuid().ToString("N"))
+          $perfRoot = Join-Path $env:TEMP ("wmt-scan-perf-" + [Guid]::NewGuid().ToString("N"))
+          $typeCacheRoot = Join-Path $env:TEMP ("wmt-type-cache-" + [Guid]::NewGuid().ToString("N"))
+          $parserRoot = Join-Path $env:TEMP ("wmt-cleaner-parser-" + [Guid]::NewGuid().ToString("N"))
+          $lockStream = $null
+          $systemPath = Join-Path $fixtureRoot "system.log"
+          try {
+              foreach ($d in @($fixtureRoot, $truncRoot, $sqliteRoot, $perfRoot, $typeCacheRoot, $parserRoot)) { [void][System.IO.Directory]::CreateDirectory($d) }
+              # Runner TEMP can use an 8.3 short name (RUNNER~1) while DirectoryInfo.FullName
+              # returns the long path; normalize before string comparisons below.
+              $fixtureRoot = (Get-Item -LiteralPath $fixtureRoot -Force).FullName
+
+              $files = @(
+                  @("root.log", "11111"), @("root.txt", "222"), @("noext", "44"),
+                  @("dot.tmp", "5555"), @("a.b.log", "666"), @("root[1].log", "7777"),
+                  @("system.log", "8888"), @("locked.log", "1414"),
+                  @("sub1\one.log", "88888"), @("sub1\skip.db", "999"),
+                  @("sub1\deeper\two.LOG", "1010"), @("sub1\deeper\three.txt", "111"),
+                  @("sub two\four.log", "121212"), @("sub two\deeper\five.bin", "13131313")
+              )
+              foreach ($f in $files) {
+                  $p = Join-Path $fixtureRoot $f[0]
+                  [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($p))
+                  [System.IO.File]::WriteAllText($p, $f[1])
+              }
+              [System.IO.File]::SetAttributes($systemPath, [System.IO.FileAttributes]::System)
+              $lockedPath = Join-Path $fixtureRoot "locked.log"
+              $lockStream = [System.IO.File]::Open($lockedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+
+              foreach ($f in @(@("keep.log", "12345"), @("second.txt", "123"), @("nested\deep.log", "1234567"))) {
+                  $p = Join-Path $truncRoot $f[0]
+                  [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($p))
+                  [System.IO.File]::WriteAllText($p, $f[1])
+              }
+              [void][System.IO.Directory]::CreateDirectory((Join-Path $truncRoot "emptydir"))
+
+              foreach ($f in @(@("app.db", "123"), @("data.sqlite", "1234"), @("archive.sqlite3", "12345"), @("foo.db.backup", "123456"), @("notes.txt", "1234567"), @("dir.db\inside.log", "12345678"))) {
+                  $p = Join-Path $sqliteRoot $f[0]
+                  [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($p))
+                  [System.IO.File]::WriteAllText($p, $f[1])
+              }
+
+              [System.IO.File]::WriteAllText((Join-Path $parserRoot "app.db"), "123")
+              $parserDataRoot = Join-Path $parserRoot "data"
+              [void][System.IO.Directory]::CreateDirectory($parserDataRoot)
+              [System.IO.File]::WriteAllText((Join-Path $parserDataRoot "sample.log"), "123")
+              $parserXmlPath = Join-Path $parserRoot "sample-cleaner.xml"
+              $parserSqliteGlob = Join-Path $parserRoot "*.db"
+              $parserXmlText = '<cleaner id="wmt_parser_test" os="windows"><label>Parser Test</label>' +
+                  '<option id="sqlite_glob"><label>SQLite Glob</label><action command="sqlite.vacuum" search="glob" path="' + [System.Security.SecurityElement]::Escape($parserSqliteGlob) + '" /></option>' +
+                  '<option id="truncate_walk_top"><label>Truncate Walk Top</label><action command="truncate" search="walk.top" path="' + [System.Security.SecurityElement]::Escape($parserDataRoot) + '" /></option>' +
+                  '<option id="invalid_search"><label>Invalid Search</label><action command="sqlite.vacuum" search="bogus" path="' + [System.Security.SecurityElement]::Escape($parserSqliteGlob) + '" /></option>' +
+                  '</cleaner>'
+              [System.IO.File]::WriteAllText($parserXmlPath, $parserXmlText)
+
+              # Performance fixture: 100 directories x 8 files (400 .log + 400 .txt).
+              for ($d = 0; $d -lt 100; $d++) {
+                  $dir = Join-Path $perfRoot ("d{0:D3}" -f $d)
+                  [void][System.IO.Directory]::CreateDirectory($dir)
+                  for ($i = 0; $i -lt 4; $i++) {
+                      [System.IO.File]::WriteAllText((Join-Path $dir ("f$i.log")), "x")
+                      [System.IO.File]::WriteAllText((Join-Path $dir ("g$i.txt")), "y")
+                  }
+              }
+
+              $cleanerRules = @(
+                  [pscustomobject]@{ Name = "file-literal"; Rule = [pscustomobject]@{ Path = (Join-Path $fixtureRoot "root.log"); Search = "file"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" } },
+                  [pscustomobject]@{ Name = "file-wildcard"; Rule = [pscustomobject]@{ Path = (Join-Path $fixtureRoot "*.log"); Search = "file"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" } },
+                  [pscustomobject]@{ Name = "file-wildcard-regex"; Rule = [pscustomobject]@{ Path = (Join-Path $fixtureRoot "*.log"); Search = "file"; Regex = "^root"; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "f" } },
+                  [pscustomobject]@{ Name = "file-bracket-literal"; Rule = [pscustomobject]@{ Path = (Join-Path $fixtureRoot "root[1].log"); Search = "file"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" } },
+                  [pscustomobject]@{ Name = "glob-dir"; Rule = [pscustomobject]@{ Path = $fixtureRoot; Search = "glob"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" } },
+                  [pscustomobject]@{ Name = "glob-wildcard"; Rule = [pscustomobject]@{ Path = (Join-Path $fixtureRoot "*.log"); Search = "glob"; Regex = ""; WholeRegex = ""; NRegex = "locked"; NWholeRegex = ""; Type = "f" } },
+                  [pscustomobject]@{ Name = "glob-bracket-wildcard"; Rule = [pscustomobject]@{ Path = (Join-Path $fixtureRoot "root[1].log"); Search = "glob"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" } },
+                  [pscustomobject]@{ Name = "glob-dirs-type"; Rule = [pscustomobject]@{ Path = $fixtureRoot; Search = "glob"; Regex = "^sub"; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "d" } },
+                  [pscustomobject]@{ Name = "walk-files-dir"; Rule = [pscustomobject]@{ Path = $fixtureRoot; Search = "walk.files"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" } },
+                  [pscustomobject]@{ Name = "walk-files-wildcard"; Rule = [pscustomobject]@{ Path = (Join-Path $fixtureRoot "sub*"); Search = "walk.files"; Regex = "\.log$"; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "f" } },
+                  [pscustomobject]@{ Name = "walk-files-combined"; Rule = [pscustomobject]@{ Path = $fixtureRoot; Search = "walk.files"; Regex = "\."; WholeRegex = [regex]::Escape($fixtureRoot); NRegex = "^skip"; NWholeRegex = "deeper"; Type = "f" } },
+                  [pscustomobject]@{ Name = "walk-all-dir"; Rule = [pscustomobject]@{ Path = $fixtureRoot; Search = "walk.all"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" } },
+                  [pscustomobject]@{ Name = "walk-top-dir"; Rule = [pscustomobject]@{ Path = $fixtureRoot; Search = "walk.top"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" } },
+                  [pscustomobject]@{ Name = "walk-top-file"; Rule = [pscustomobject]@{ Path = (Join-Path $fixtureRoot "root.log"); Search = "walk.top"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" } },
+                  [pscustomobject]@{ Name = "deep-all"; Rule = [pscustomobject]@{ Path = $fixtureRoot; Search = "deep"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" } },
+                  [pscustomobject]@{ Name = "deep-logs"; Rule = [pscustomobject]@{ Path = $fixtureRoot; Search = "deep"; Regex = "\.log$"; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "f" } }
+              )
+              $walkAllRule = ($cleanerRules | Where-Object { $_.Name -eq "walk-all-dir" }).Rule
+              $deepAllRule = ($cleanerRules | Where-Object { $_.Name -eq "deep-all" }).Rule
+              $deepLogRule = ($cleanerRules | Where-Object { $_.Name -eq "deep-logs" }).Rule
+              $truncRule = [pscustomobject]@{ Path = $truncRoot; Search = "walk.all"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" }
+              $sqliteRule = [pscustomobject]@{ Path = $sqliteRoot; Search = "walk.all"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "" }
+              $perfRule = [pscustomobject]@{ Path = $perfRoot; Search = "deep"; Regex = "\.log$"; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = "f" }
+
+              # --- PowerShell fallback snapshots (before compiling C#) ---
+              Assert (-not (Test-WmtCleanerAcceleratorReady)) "Accelerator type unexpectedly available before Add-Type."
+
+              $cleanerFallback = @{}
+              foreach ($entry in $cleanerRules) {
+                  $targets = @(Get-CleanerMlScanTargets -Rule $entry.Rule)
+                  $cleanerFallback[$entry.Name] = @($targets | ForEach-Object { $_.FullName })
+              }
+
+              $previewList.Clear()
+              $stats.Deleted = 0; $stats.Bytes = [int64]0
+              Invoke-CleanerMlClean -Rule $walkAllRule -RuleName "TestRule"
+              $deleteFallbackRows = @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
+
+              $previewList.Clear()
+              $stats.Deleted = 0; $stats.Bytes = [int64]0
+              Invoke-CleanerMlTruncate -Rule $truncRule -RuleName "TruncRule"
+              $truncFallbackRows = @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
+              Assert ((Get-Item -LiteralPath (Join-Path $truncRoot "keep.log")).Length -eq 5) "Truncate analyze fallback modified a file."
+
+              $previewList.Clear()
+              $stats.Deleted = 0; $stats.Bytes = [int64]0
+              Invoke-CleanerMlSqliteVacuum -Rule $sqliteRule -RuleName "SqliteRule"
+              $sqliteFallbackRows = @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
+
+              function Get-WinregFallbackRows {
+                  param([string]$Path)
+                  $previewList.Clear()
+                  $stats.Deleted = 0; $stats.Bytes = [int64]0
+                  Invoke-CleanerMlWinreg -Rule ([pscustomobject]@{ Path = $Path }) -RuleName "WinRegRule"
+                  return @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
+              }
+              $winregAllowedFallback = @(Get-WinregFallbackRows -Path "HKCU\Software\Microsoft")
+              $winregHiveFallback = @(Get-WinregFallbackRows -Path "HKLM")
+              $winregSharedFallback = @(Get-WinregFallbackRows -Path "HKEY_LOCAL_MACHINE\SOFTWARE\Classes")
+              Assert ($winregAllowedFallback.Count -eq 1) "Winreg fallback did not produce expected row."
+              Assert ($winregHiveFallback.Count -eq 0) "Winreg fallback did not refuse hive root."
+              Assert ($winregSharedFallback.Count -eq 0) "Winreg fallback did not refuse shared store."
+
+              $robustExcludes = @((Join-Path $fixtureRoot "sub1\*"), $lockedPath)
+              $robustCases = @(
+                  @{ Label = "dir-rec"; Path = $fixtureRoot; Pattern = "*"; Recurse = $true; ExcludeKeys = @() },
+                  @{ Label = "dir-top"; Path = $fixtureRoot; Pattern = "*"; Recurse = $false; ExcludeKeys = @() },
+                  @{ Label = "dir-patterns"; Path = $fixtureRoot; Pattern = "*.log;*.txt"; Recurse = $true; ExcludeKeys = @() },
+                  @{ Label = "dir-overlap"; Path = $fixtureRoot; Pattern = "*;*.log"; Recurse = $true; ExcludeKeys = @() },
+                  @{ Label = "dir-exclude"; Path = $fixtureRoot; Pattern = "*.log;*.txt"; Recurse = $true; ExcludeKeys = $robustExcludes },
+                  @{ Label = "wildcard-path"; Path = (Join-Path $fixtureRoot "sub*"); Pattern = "*"; Recurse = $true; ExcludeKeys = @() },
+                  @{ Label = "single-file"; Path = (Join-Path $fixtureRoot "root.log"); Pattern = "*.log"; Recurse = $false; ExcludeKeys = @() },
+                  @{ Label = "single-file-excluded"; Path = (Join-Path $fixtureRoot "root.log"); Pattern = "*.log"; Recurse = $false; ExcludeKeys = @((Join-Path $fixtureRoot "root.log")) },
+                  @{ Label = "single-file-miss"; Path = (Join-Path $fixtureRoot "root.log"); Pattern = "*.txt"; Recurse = $false; ExcludeKeys = @() },
+                  @{ Label = "single-file-bracket"; Path = (Join-Path $fixtureRoot "root[1].log"); Pattern = "*.log"; Recurse = $false; ExcludeKeys = @() },
+                  @{ Label = "locked-file"; Path = $lockedPath; Pattern = "*"; Recurse = $false; ExcludeKeys = @() },
+                  @{ Label = "dir-invalid-exclude"; Path = $fixtureRoot; Pattern = "*.log"; Recurse = $true; ExcludeKeys = @("[bad") },
+                  @{ Label = "single-invalid-pattern"; Path = (Join-Path $fixtureRoot "root.log"); Pattern = "[bad"; Recurse = $false; ExcludeKeys = @() }
+              )
+              $robustFallbackRows = @{}
+              foreach ($case in $robustCases) {
+                  $previewList.Clear()
+                  $stats.Deleted = 0; $stats.Bytes = [int64]0
+                  Invoke-RobustClean -Path $case.Path -Pattern $case.Pattern -Recurse:$case.Recurse -RuleName "TestRule" -ExcludeKeys $case.ExcludeKeys
+                  $robustFallbackRows[$case.Label] = @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
+              }
+              $lockedFallbackRow = @($robustFallbackRows["locked-file"])
+              Assert ($lockedFallbackRow.Count -eq 1 -and $lockedFallbackRow[0].IsProtected -and $lockedFallbackRow[0].ProtectionReason -eq "In use") "Locked file fallback did not report In use."
+
+              $deepAllFallback = @(Get-CleanerMlScanTargets -Rule $deepAllRule | ForEach-Object { $_.FullName })
+              $deepLogFallback = @(Get-CleanerMlScanTargets -Rule $deepLogRule | ForEach-Object { $_.FullName })
+              $deepParallelAllFallback = @(Get-CleanerMlDeepScanTargetsParallel -Rule $deepAllRule -ProgressLabel "Deep" | ForEach-Object { $_.FullName })
+              $deepParallelLogFallback = @(Get-CleanerMlDeepScanTargetsParallel -Rule $deepLogRule -ProgressLabel "Deep" | ForEach-Object { $_.FullName })
+              Assert ($deepAllFallback -contains $fixtureRoot) "Non-parallel deep fallback omitted the scan root. count=$($deepAllFallback.Count) fixture=[$fixtureRoot] first=[$($deepAllFallback | Select-Object -First 1)]"
+              Assert ($deepParallelAllFallback -contains $fixtureRoot) "Parallel deep fallback omitted the scan root. count=$($deepParallelAllFallback.Count) fixture=[$fixtureRoot] first=[$($deepParallelAllFallback | Select-Object -First 1)]"
+              Compare-PathLists -Label "deep-parallel-all fallback" -Expected $deepAllFallback -Actual $deepParallelAllFallback
+              Compare-PathLists -Label "deep-parallel-log fallback" -Expected $deepLogFallback -Actual $deepParallelLogFallback
+
+              $swPs = [System.Diagnostics.Stopwatch]::StartNew()
+              $perfPsTargets = @(Get-CleanerMlScanTargets -Rule $perfRule)
+              $swPs.Stop()
+              $perfPsMs = [int64]$swPs.ElapsedMilliseconds
+              Assert ($perfPsTargets.Count -eq 400) "Performance fixture fallback scan returned $($perfPsTargets.Count) files instead of 400."
+
+              # --- Compile the embedded cleaner accelerator ---
+              Add-Type -AssemblyName System.Web.Extensions
+              Add-Type -AssemblyName System.Xml.Linq
+              Add-Type -AssemblyName System.Xaml
+              Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+              $refs = @(
+                  [System.Web.Script.Serialization.JavaScriptSerializer].Assembly,
+                  [System.Xml.Linq.XDocument].Assembly,
+                  [System.Xml.XmlDocument].Assembly,
+                  [System.Windows.Controls.Button].Assembly,
+                  [System.Windows.Media.Brush].Assembly,
+                  [System.Windows.Threading.Dispatcher].Assembly,
+                  [System.Xaml.XamlReader].Assembly,
+                  [System.Management.Automation.PSObject].Assembly
+              ) | Where-Object { $_ -and $_.Location } | ForEach-Object { $_.Location } | Select-Object -Unique
+              $scannerCacheResult = Add-WmtCachedType -TypeDefinition $source -ReferencedAssemblies $refs -CacheTag "cleaner-scanner" -CacheDirectory $typeCacheRoot -ErrorAction Stop -PassThru
+              Assert ($scannerCacheResult.Status -eq "compiled" -and -not $scannerCacheResult.CacheHit -and [System.IO.File]::Exists($scannerCacheResult.CachePath)) "Cleaner accelerator did not compile through the type cache."
+              Assert (Test-WmtCleanerAcceleratorReady) "Accelerator type was not detected after Add-Type."
+              $scannerCacheHit = Add-WmtCachedType -TypeDefinition $source -ReferencedAssemblies $refs -CacheTag "cleaner-scanner" -CacheDirectory $typeCacheRoot -ErrorAction Stop -PassThru
+              Assert ($scannerCacheHit.CacheHit -and $scannerCacheHit.Status -eq "hit" -and $scannerCacheHit.CachePath -eq $scannerCacheResult.CachePath) "Cleaner accelerator did not reuse the cached assembly."
+              Assert (@([System.IO.Directory]::GetFiles($typeCacheRoot, "cleaner-scanner-*.dll")).Count -eq 1) "Cleaner accelerator cache left stale files."
+
+              # --- CleanerML parser search-mode support ---
+              $parsedCleanerRules = @([Wmt.Cleaner.Api]::ParseCleanerMlFile($parserXmlPath))
+              Assert ($parsedCleanerRules.Count -eq 2) "Typed CleanerML parser returned $($parsedCleanerRules.Count) rules instead of 2."
+              $sqliteGlobRule = $parsedCleanerRules | Where-Object { $_.ID -like "*_sqlite_glob" } | Select-Object -First 1
+              $truncateWalkTopRule = $parsedCleanerRules | Where-Object { $_.ID -like "*_truncate_walk_top" } | Select-Object -First 1
+              Assert ($sqliteGlobRule -and @($sqliteGlobRule.Paths).Count -eq 1) "Typed CleanerML parser dropped sqlite.vacuum search=glob."
+              Assert ([string](@($sqliteGlobRule.Paths)[0]).Search -eq "glob" -and [string](@($sqliteGlobRule.Paths)[0]).Type -eq "") "Typed CleanerML parser did not preserve sqlite.vacuum search=glob."
+              Assert ($truncateWalkTopRule -and @($truncateWalkTopRule.Paths).Count -eq 1) "Typed CleanerML parser dropped truncate search=walk.top."
+              Assert ([string](@($truncateWalkTopRule.Paths)[0]).Search -eq "walk.top") "Typed CleanerML parser did not preserve truncate search=walk.top."
+
+              # --- CleanerML target parity ---
+              foreach ($entry in $cleanerRules) {
+                  $targets = @(Get-CleanerMlScanTargets -Rule $entry.Rule)
+                  Compare-PathLists -Label ("cleanerML-" + $entry.Name) -Expected $cleanerFallback[$entry.Name] -Actual @($targets | ForEach-Object { $_.FullName })
+              }
+
+              # --- Deep parallel accelerated path parity ---
+              $deepParallelAllAccelerated = @(Get-CleanerMlDeepScanTargetsParallel -Rule $deepAllRule -ProgressLabel "Deep")
+              Assert ($deepParallelAllAccelerated.Count -gt 0 -and $deepParallelAllAccelerated[0] -is [System.IO.FileSystemInfo]) "Parallel deep accelerated scan did not return FileSystemInfo targets."
+              Compare-PathLists -Label "deep-parallel-all accelerated" -Expected $deepAllFallback -Actual @($deepParallelAllAccelerated | ForEach-Object { $_.FullName })
+              $deepParallelLogAccelerated = @(Get-CleanerMlDeepScanTargetsParallel -Rule $deepLogRule -ProgressLabel "Deep" | ForEach-Object { $_.FullName })
+              Compare-PathLists -Label "deep-parallel-log accelerated" -Expected $deepLogFallback -Actual $deepParallelLogAccelerated
+
+              # --- Robust parity ---
+              foreach ($case in $robustCases) {
+                  $previewList.Clear()
+                  $stats.Deleted = 0; $stats.Bytes = [int64]0
+                  Invoke-RobustClean -Path $case.Path -Pattern $case.Pattern -Recurse:$case.Recurse -RuleName "TestRule" -ExcludeKeys $case.ExcludeKeys
+                  $acceleratedRows = @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
+                  Compare-Rows -Label ("robust-" + $case.Label + " main") -Expected $robustFallbackRows[$case.Label] -Actual $acceleratedRows
+                  if ($case.Label -like "*invalid*") {
+                      $directThrew = $false
+                      try { [void][Wmt.Cleaner.CleanerScanner]::AnalyzeRobustTask("TestRule", [string]$case.Path, [string]$case.Pattern, [bool]$case.Recurse, [string[]]$case.ExcludeKeys, [System.Threading.CancellationToken]::None) }
+                      catch { $directThrew = $true }
+                      Assert $directThrew ("Direct robust analyze accepted invalid wildcard (" + $case.Label + ").")
+                      $scanThrew = $false
+                      try { [void][Wmt.Cleaner.CleanerScanner]::ScanRobustTargets([string]$case.Path, [string]$case.Pattern, [bool]$case.Recurse, [string[]]$case.ExcludeKeys, [System.Threading.CancellationToken]::None) }
+                      catch { $scanThrew = $true }
+                      Assert $scanThrew ("Direct robust scan accepted invalid wildcard (" + $case.Label + ").")
+                      continue
+                  }
+                  $directRows = @(ConvertTo-RowSnapshot -Rows ([Wmt.Cleaner.CleanerScanner]::AnalyzeRobustTask("TestRule", [string]$case.Path, [string]$case.Pattern, [bool]$case.Recurse, [string[]]$case.ExcludeKeys, [System.Threading.CancellationToken]::None)))
+                  Compare-Rows -Label ("robust-" + $case.Label + " direct") -Expected $robustFallbackRows[$case.Label] -Actual $directRows
+                  $scanTargets = @([Wmt.Cleaner.CleanerScanner]::ScanRobustTargets([string]$case.Path, [string]$case.Pattern, [bool]$case.Recurse, [string[]]$case.ExcludeKeys, [System.Threading.CancellationToken]::None))
+                  Compare-PathLists -Label ("robust-" + $case.Label + " targets") -Expected @($robustFallbackRows[$case.Label] | ForEach-Object { $_.FilePath }) -Actual @($scanTargets | ForEach-Object { $_.FullName })
+              }
+
+              # --- CleanerML analyze row parity ---
+              $previewList.Clear()
+              $stats.Deleted = 0; $stats.Bytes = [int64]0
+              Invoke-CleanerMlClean -Rule $walkAllRule -RuleName "TestRule"
+              Compare-Rows -Label "cleanerML-clean accelerated" -Expected $deleteFallbackRows -Actual @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
+              $deleteDirect = @([Wmt.Cleaner.CleanerScanner]::AnalyzeCleanerTask("TestRule", "delete", [string]$walkAllRule.Path, [string]$walkAllRule.Search, "", "", "", "", "", [System.Threading.CancellationToken]::None))
+              Compare-Rows -Label "cleanerML-clean direct" -Expected $deleteFallbackRows -Actual @(ConvertTo-RowSnapshot -Rows $deleteDirect)
+
+              $previewList.Clear()
+              $stats.Deleted = 0; $stats.Bytes = [int64]0
+              Invoke-CleanerMlTruncate -Rule $truncRule -RuleName "TruncRule"
+              Compare-Rows -Label "cleanerML-truncate accelerated" -Expected $truncFallbackRows -Actual @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
+              $truncDirect = @([Wmt.Cleaner.CleanerScanner]::AnalyzeCleanerTask("TruncRule", "truncate", [string]$truncRule.Path, "walk.all", "", "", "", "", "", [System.Threading.CancellationToken]::None))
+              Compare-Rows -Label "cleanerML-truncate direct" -Expected $truncFallbackRows -Actual @(ConvertTo-RowSnapshot -Rows $truncDirect)
+
+              $previewList.Clear()
+              $stats.Deleted = 0; $stats.Bytes = [int64]0
+              Invoke-CleanerMlSqliteVacuum -Rule $sqliteRule -RuleName "SqliteRule"
+              Compare-Rows -Label "cleanerML-sqlite accelerated" -Expected $sqliteFallbackRows -Actual @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
+              $sqliteDirect = @([Wmt.Cleaner.CleanerScanner]::AnalyzeCleanerTask("SqliteRule", "sqlite.vacuum", [string]$sqliteRule.Path, "walk.all", "", "", "", "", "", [System.Threading.CancellationToken]::None))
+              Compare-Rows -Label "cleanerML-sqlite direct" -Expected $sqliteFallbackRows -Actual @(ConvertTo-RowSnapshot -Rows $sqliteDirect)
+
+              # --- Single target parity ---
+              $singlePaths = @($lockedPath, $systemPath, (Join-Path $fixtureRoot "sub1"), (Join-Path $fixtureRoot "root.log"), (Join-Path $env:SystemRoot "System32\drivers\etc\hosts"), (Join-Path $env:SystemRoot "Logs"))
+              foreach ($path in $singlePaths) {
+                  if (-not (Test-Path -LiteralPath $path)) { continue }
+                  $item = Get-Item -LiteralPath $path -Force
+                  $size = Measure-WmtPathBytes -Path $path
+                  $prot = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $item
+                  $row = [Wmt.Cleaner.CleanerScanner]::AnalyzeSingleTarget("Single", $path, [System.Threading.CancellationToken]::None)
+                  Assert ($null -ne $row) "AnalyzeSingleTarget returned null for $path"
+                  Assert ([string]$row.FilePath -eq $path) "Single path mismatch for $path"
+                  Assert ([int64]$row.RawBytes -eq [int64]$size) "Single size mismatch for $path ($($row.RawBytes) vs $size)"
+                  Assert ([bool]$row.IsProtected -eq [bool]$prot.IsProtected) "Single protection mismatch for $path"
+                  Assert ([string]$row.ProtectionReason -eq [string]$prot.Reason) "Single protection reason mismatch for $path ([$($row.ProtectionReason)] vs [$($prot.Reason)])"
+              }
+              $lockedSingle = [Wmt.Cleaner.CleanerScanner]::AnalyzeSingleTarget("Single", $lockedPath, [System.Threading.CancellationToken]::None)
+              Assert ($lockedSingle.IsProtected -and $lockedSingle.ProtectionReason -eq "In use") "Locked single target did not report In use."
+              $systemSingle = [Wmt.Cleaner.CleanerScanner]::AnalyzeSingleTarget("Single", $systemPath, [System.Threading.CancellationToken]::None)
+              Assert ($systemSingle.IsProtected -and $systemSingle.ProtectionReason.Contains("System attribute")) "System attribute target did not report System attribute."
+              $logsPath = Join-Path $env:SystemRoot "Logs"
+              if (Test-Path -LiteralPath $logsPath) {
+                  $logsItem = Get-Item -LiteralPath $logsPath -Force
+                  $logsProtection = Get-WmtCleanupProtectionInfo -Path $logsPath -ItemInfo $logsItem
+                  $logsRow = [Wmt.Cleaner.CleanerScanner]::AnalyzeSingleTarget("Logs", $logsPath, [System.Threading.CancellationToken]::None)
+                  Assert ($logsRow.IsProtected -eq $logsProtection.IsProtected -and [string]$logsRow.ProtectionReason -eq [string]$logsProtection.Reason) "Logs protection parity mismatch ([$($logsRow.ProtectionReason)] vs [$($logsProtection.Reason)])."
+                  $logsOwner = ""
+                  try { $logsOwner = [string](Get-Acl -LiteralPath $logsPath -ErrorAction Stop).Owner } catch {}
+                  if ($logsOwner -match '(?i)TrustedInstaller|NT AUTHORITY\\SYSTEM|^SYSTEM$') {
+                      Assert ($logsRow.ProtectionReason -match 'System-owned') "The Windows Logs root was not classified as system-owned (owner: $logsOwner, reason: $($logsRow.ProtectionReason))."
+                  }
+              }
+
+              # --- Cancellation parity ---
+              $cts = [System.Threading.CancellationTokenSource]::new()
+              $cts.Cancel()
+              $cancelToken = $cts.Token
+              Assert (@([Wmt.Cleaner.CleanerScanner]::ScanCleanerTargets($fixtureRoot, "deep", "", "", "", "", "", $cancelToken)).Count -eq 0) "Canceled cleaner scan still returned targets."
+              Assert (@([Wmt.Cleaner.CleanerScanner]::ScanRobustTargets($fixtureRoot, "*", $true, [string[]]@(), $cancelToken)).Count -eq 0) "Canceled robust scan still returned targets."
+              Assert (@([Wmt.Cleaner.CleanerScanner]::AnalyzeCleanerTask("Cancel", "delete", $fixtureRoot, "deep", "", "", "", "", "", $cancelToken)).Count -eq 0) "Canceled cleaner analyze still returned rows."
+              Assert (@([Wmt.Cleaner.CleanerScanner]::AnalyzeRobustTask("Cancel", $fixtureRoot, "*", $true, [string[]]@(), $cancelToken)).Count -eq 0) "Canceled robust analyze still returned rows."
+              $cts.Dispose()
+
+              # --- Worker job-script semantics ---
+              $analyzeFunction = $functions | Where-Object { $_.Name -eq "Invoke-WmtOutOfProcessAnalyze" } | Select-Object -First 1
+              $jobAssign = $analyzeFunction.FindAll({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$jobScript'
+              }, $true) | Select-Object -First 1
+              Assert ($null -ne $jobAssign) "Worker job script assignment not found."
+              $workerScriptText = $jobAssign.Right.Expression.ScriptBlock.GetScriptBlock().ToString()
+
+              function Invoke-TestWorkerTask {
+                  param($Task, $Token)
+                  $workerPowerShell = [System.Management.Automation.PowerShell]::Create()
+                  try {
+                      $workerPowerShell.RunspacePool = $script:TestRunspacePool
+                      [void]$workerPowerShell.AddScript($workerScriptText).AddArgument($Task).AddArgument($Token)
+                      $output = @($workerPowerShell.Invoke())
+                      if ($workerPowerShell.Streams.Error.Count -gt 0) {
+                          throw ("Worker task error: " + [string]$workerPowerShell.Streams.Error[0])
+                      }
+                      return @(ConvertTo-RowSnapshot -Rows $output)
+                  }
+                  finally {
+                      try { $workerPowerShell.Dispose() } catch {}
+                  }
+              }
+
+              $tokenNone = [System.Threading.CancellationToken]::None
+              $robustWorkerTask = [pscustomobject]@{
+                  Engine = "Robust"; RuleName = "TestRule"; Path = $fixtureRoot; Pattern = "*.log;*.txt"; Recurse = $true; ExcludeKeys = $robustExcludes
+              }
+              Compare-Rows -Label "worker-robust-exclude" -Expected $robustFallbackRows["dir-exclude"] -Actual @(Invoke-TestWorkerTask -Task $robustWorkerTask -Token $tokenNone)
+              $robustWorkerOverlapTask = [pscustomobject]@{
+                  Engine = "Robust"; RuleName = "TestRule"; Path = $fixtureRoot; Pattern = "*;*.log"; Recurse = $true; ExcludeKeys = @()
+              }
+              Compare-Rows -Label "worker-robust-overlap" -Expected $robustFallbackRows["dir-overlap"] -Actual @(Invoke-TestWorkerTask -Task $robustWorkerOverlapTask -Token $tokenNone)
+
+              $deleteWorkerTask = [pscustomobject]@{
+                  Engine = "CleanerML"; RuleName = "TestRule"; Command = "delete"; Path = $fixtureRoot; Search = "walk.all"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = ""
+              }
+              Compare-Rows -Label "worker-cleanerML-delete" -Expected $deleteFallbackRows -Actual @(Invoke-TestWorkerTask -Task $deleteWorkerTask -Token $tokenNone)
+
+              $truncWorkerTask = [pscustomobject]@{
+                  Engine = "CleanerML"; RuleName = "TruncRule"; Command = "truncate"; Path = $truncRoot; Search = "walk.all"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = ""
+              }
+              Compare-Rows -Label "worker-cleanerML-truncate" -Expected $truncFallbackRows -Actual @(Invoke-TestWorkerTask -Task $truncWorkerTask -Token $tokenNone)
+
+              $sqliteWorkerTask = [pscustomobject]@{
+                  Engine = "CleanerML"; RuleName = "SqliteRule"; Command = "sqlite.vacuum"; Path = $sqliteRoot; Search = "walk.all"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = ""
+              }
+              Compare-Rows -Label "worker-cleanerML-sqlite" -Expected $sqliteFallbackRows -Actual @(Invoke-TestWorkerTask -Task $sqliteWorkerTask -Token $tokenNone)
+
+              $processWorkerTask = [pscustomobject]@{
+                  Engine = "CleanerML"; RuleName = "ProcRule"; Command = "process"; Path = "[process] echo test"; Search = ""; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = ""
+              }
+              Assert (@(Invoke-TestWorkerTask -Task $processWorkerTask -Token $tokenNone).Count -eq 0) "Worker process task produced scan rows."
+
+              $winregWorkerTask = [pscustomobject]@{
+                  Engine = "CleanerML"; RuleName = "WinRegRule"; Command = "winreg"; Path = "HKCU\Software\Microsoft"; Search = ""; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = ""
+              }
+              Compare-Rows -Label "worker-cleanerML-winreg" -Expected $winregAllowedFallback -Actual @(Invoke-TestWorkerTask -Task $winregWorkerTask -Token $tokenNone)
+              $winregHiveTask = [pscustomobject]@{
+                  Engine = "CleanerML"; RuleName = "WinRegRule"; Command = "winreg"; Path = "HKLM"; Search = ""; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = ""
+              }
+              Assert (@(Invoke-TestWorkerTask -Task $winregHiveTask -Token $tokenNone).Count -eq 0) "Worker winreg task did not refuse hive root."
+              $winregSharedTask = [pscustomobject]@{
+                  Engine = "CleanerML"; RuleName = "WinRegRule"; Command = "winreg"; Path = "HKEY_LOCAL_MACHINE\SOFTWARE\Classes"; Search = ""; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = ""
+              }
+              Assert (@(Invoke-TestWorkerTask -Task $winregSharedTask -Token $tokenNone).Count -eq 0) "Worker winreg task did not refuse shared store."
+
+              $workerCts = [System.Threading.CancellationTokenSource]::new()
+              $workerCts.Cancel()
+              $workerCancelToken = $workerCts.Token
+              Assert (@(Invoke-TestWorkerTask -Task $deleteWorkerTask -Token $workerCancelToken).Count -eq 0) "Canceled worker cleaner task produced rows."
+              Assert (@(Invoke-TestWorkerTask -Task $robustWorkerTask -Token $workerCancelToken).Count -eq 0) "Canceled worker robust task produced rows."
+              Assert (@(Invoke-TestWorkerTask -Task $winregWorkerTask -Token $workerCancelToken).Count -eq 0) "Canceled worker winreg task produced rows."
+              $workerCts.Dispose()
+
+              # --- Compiled C# type cache ---
+              $previousCacheDirectory = $script:WmtCompiledTypeCacheDirectory
+              $previousRootPath = $script:WmtRootPath
+              $previousLaunchPath = $script:WmtLaunchPath
+              $previousScriptPath = $script:WmtScriptPath
+              $previousDataDir = $script:DataDir
+              $previousSharedCacheDirectory = [System.AppDomain]::CurrentDomain.GetData("Wmt.CompiledTypeCacheDirectory")
+              $script:WmtCompiledTypeCacheDirectory = $null
+              $script:WmtRootPath = $typeCacheRoot
+              $script:WmtLaunchPath = Join-Path $typeCacheRoot "WMT-GUI.ps1"
+              $script:WmtScriptPath = $script:WmtLaunchPath
+              $script:DataDir = $null
+              $defaultCacheDir = Get-WmtCompiledTypeCacheDirectory
+              Assert ($defaultCacheDir -eq (Join-Path $typeCacheRoot "data\c")) "Type cache did not resolve to data\c ($defaultCacheDir)."
+              Assert ([System.IO.Directory]::Exists($defaultCacheDir)) "Type cache directory was not created."
+
+              $cacheSourceA = "namespace WmtCacheRegressionA { public static class Probe { public static int Value { get { return 1; } } } }"
+              $cacheResultA = Add-WmtCachedType -TypeDefinition $cacheSourceA -CacheTag "regression-cache" -ErrorAction Stop -PassThru
+              Assert ($cacheResultA.Status -eq "compiled" -and -not $cacheResultA.CacheHit -and [System.IO.File]::Exists($cacheResultA.CachePath)) "First cached type compile did not write the cache."
+              Assert ([WmtCacheRegressionA.Probe]::Value -eq 1) "Compiled cached type was not loaded."
+              $cacheResultA2 = Add-WmtCachedType -TypeDefinition $cacheSourceA -CacheTag "regression-cache" -ErrorAction Stop -PassThru
+              Assert ($cacheResultA2.CacheHit -and $cacheResultA2.Status -eq "hit" -and $cacheResultA2.CachePath -eq $cacheResultA.CachePath) "Second cached type compile did not use the cache."
+
+              $cacheSourceB = "namespace WmtCacheRegressionB { public static class Probe { public static int Value { get { return 2; } } } }"
+              $cacheResultB = Add-WmtCachedType -TypeDefinition $cacheSourceB -CacheTag "regression-cache" -ErrorAction Stop -PassThru
+              Assert ($cacheResultB.Status -eq "compiled" -and $cacheResultB.CachePath -ne $cacheResultA.CachePath) "Changed source did not produce a new cache entry."
+              Assert (-not [System.IO.File]::Exists($cacheResultA.CachePath)) "Stale cached type file was not pruned."
+              Assert ([WmtCacheRegressionB.Probe]::Value -eq 2) "Changed cached type was not loaded."
+
+              [System.IO.File]::WriteAllBytes($cacheResultB.CachePath, [byte[]](1, 2, 3, 4))
+              [System.IO.File]::SetAttributes($cacheResultB.CachePath, [System.IO.FileAttributes]::ReadOnly)
+              $cacheResultB2 = Add-WmtCachedType -TypeDefinition $cacheSourceB -CacheTag "regression-cache" -ErrorAction Stop -PassThru
+              Assert ($cacheResultB2.Status -eq "compiled" -and -not $cacheResultB2.CacheHit) "Corrupt cache entry was not rebuilt."
+              Assert ([WmtCacheRegressionB.Probe]::Value -eq 2) "Type was unavailable after corrupt cache rebuild."
+
+              [System.IO.File]::WriteAllBytes($cacheResultB2.CachePath, [byte[]]@())
+              $cacheResultB3 = Add-WmtCachedType -TypeDefinition $cacheSourceB -CacheTag "regression-cache" -ErrorAction Stop -PassThru
+              Assert ($cacheResultB3.Status -eq "compiled" -and -not $cacheResultB3.CacheHit -and [System.IO.FileInfo]::new($cacheResultB3.CachePath).Length -gt 0) "Empty cache entry was not rebuilt."
+              Assert ([WmtCacheRegressionB.Probe]::Value -eq 2) "Type was unavailable after empty cache rebuild."
+
+              $cacheBlocker = Join-Path $typeCacheRoot "not-a-directory"
+              [System.IO.File]::WriteAllText($cacheBlocker, "x")
+              $cacheSourceC = "namespace WmtCacheRegressionC { public static class Probe { public static int Value { get { return 3; } } } }"
+              $cacheResultC = Add-WmtCachedType -TypeDefinition $cacheSourceC -CacheTag "regression-cache" -CacheDirectory $cacheBlocker -ErrorAction Stop -PassThru
+              Assert ($cacheResultC.Status -eq "fallback" -and [WmtCacheRegressionC.Probe]::Value -eq 3) "Unwritable type cache did not fall back to in-memory Add-Type."
+
+              $cacheSourceD = "namespace WmtCacheRegressionD { public static class Probe { public static int Value { get { return 4; } } } }"
+              $cacheResultD = Add-WmtCachedType -TypeDefinition $cacheSourceD -CacheTag "regression-cache-disabled" -CacheDirectory "" -ErrorAction Stop -PassThru
+              Assert ($cacheResultD.Status -eq "fallback" -and [WmtCacheRegressionD.Probe]::Value -eq 4) "Explicit empty cache directory did not fall back to in-memory Add-Type."
+
+              $script:WmtCompiledTypeCacheDirectory = $previousCacheDirectory
+              $script:WmtRootPath = $previousRootPath
+              $script:WmtLaunchPath = $previousLaunchPath
+              $script:WmtScriptPath = $previousScriptPath
+              $script:DataDir = $previousDataDir
+              [System.AppDomain]::CurrentDomain.SetData("Wmt.CompiledTypeCacheDirectory", $previousSharedCacheDirectory)
+
+              # --- Performance smoke ---
+              $swCs = [System.Diagnostics.Stopwatch]::StartNew()
+              $perfCsTargets = @(Get-CleanerMlScanTargets -Rule $perfRule)
+              $swCs.Stop()
+              $perfCsMs = [int64]$swCs.ElapsedMilliseconds
+              Compare-PathLists -Label "performance scan parity" -Expected @($perfPsTargets | ForEach-Object { $_.FullName }) -Actual @($perfCsTargets | ForEach-Object { $_.FullName })
+              Assert ($perfCsMs -le ($perfPsMs * 2 + 1000)) "Accelerated cleaner scan was unexpectedly slow (${perfCsMs}ms vs fallback ${perfPsMs}ms)."
+              Write-Host "Cleaner scan accelerator tests passed (C#: ${perfCsMs}ms, fallback: ${perfPsMs}ms)."
+          }
+          finally {
+              if ($lockStream) { try { $lockStream.Dispose() } catch {} }
+              try { if (Test-Path -LiteralPath $systemPath) { [System.IO.File]::SetAttributes($systemPath, [System.IO.FileAttributes]::Normal) } } catch {}
+              try { $script:TestRunspacePool.Close() } catch {}
+              try { $script:TestRunspacePool.Dispose() } catch {}
+              foreach ($root in @($fixtureRoot, $truncRoot, $sqliteRoot, $perfRoot, $typeCacheRoot, $parserRoot)) {
+                  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+              }
+          }
