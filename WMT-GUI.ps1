@@ -25004,9 +25004,9 @@ $sources = @(
 )
 
 $updated = $false
-foreach ($source in $sources) {
-    if ($Source -ne "All" -and $source.Source -ne $Source) { continue }
-    if (Update-WmtCleanerMlSourceArchive -Source $source.Source -Url $source.Url -ArchivePrefix $source.ArchivePrefix -CanonicalRoot $source.CanonicalRoot -RequiredSubdirectory $source.RequiredSubdirectory -LogLabel $source.LogLabel) {
+foreach ($sourceEntry in $sources) {
+    if ($Source -ne "All" -and $sourceEntry.Source -ne $Source) { continue }
+    if (Update-WmtCleanerMlSourceArchive -Source $sourceEntry.Source -Url $sourceEntry.Url -ArchivePrefix $sourceEntry.ArchivePrefix -CanonicalRoot $sourceEntry.CanonicalRoot -RequiredSubdirectory $sourceEntry.RequiredSubdirectory -LogLabel $sourceEntry.LogLabel) {
         $updated = $true
     }
 }
@@ -26457,14 +26457,14 @@ $isCacheOnly = [bool]$currentSettings.CacheOnly
                 </Grid>
             </Border>
             <WrapPanel VerticalAlignment="Center">
-                <Button Name="chkToggleWinapp2" Content="Winapp2.ini" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextPrimary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="12" ToolTip="Load rules from Winapp2.ini community database"/>
-                <Button Name="chkToggleWinapp3" Content="Winapp3.ini" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="11" ToolTip="Experimental rules from the Winapp3 beta INI"/>
-                <Button Name="chkToggleBleachBit" Content="BleachBit" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextPrimary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="12" ToolTip="Load rules from BleachBit cleaner definitions"/>
-                <Button Name="chkToggleCleanerML" Content="CleanerML" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextPrimary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="12" ToolTip="Load rules from CleanerML definitions"/>
-                <Button Name="chkToggleCleanerMLPending" Content="Pending (Beta)" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="11" ToolTip="Unverified CleanerML rules from the pending folder"/>
-                <Button Name="chkSkipDownloads" Content="Skip Downloads" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="11" ToolTip="Don't download or update rule files. Use only what's cached locally."/>
-                <Button Name="chkCacheOnly" Content="Cache Only" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="11" ToolTip="Skip cache validation and parsing. Instantly load from existing cache file."/>
-                <Button Name="btnShowEnabled" Content="Show Enabled" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Margin="0,0,6,4" FontSize="11" ToolTip="Show only checked/enabled cleaner rules. This is a view filter and does not change selections."/>
+                <Button Name="chkToggleWinapp2" Content="Winapp2.ini" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextPrimary}" BorderThickness="0" Height="30" Padding="8,0" Margin="0,0,4,4" FontSize="11" ToolTip="Load rules from Winapp2.ini community database"/>
+                <Button Name="chkToggleWinapp3" Content="Winapp3.ini" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Padding="8,0" Margin="0,0,4,4" FontSize="11" ToolTip="Experimental rules from the Winapp3 beta INI"/>
+                <Button Name="chkToggleBleachBit" Content="BleachBit" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextPrimary}" BorderThickness="0" Height="30" Padding="8,0" Margin="0,0,4,4" FontSize="11" ToolTip="Load rules from BleachBit cleaner definitions"/>
+                <Button Name="chkToggleCleanerML" Content="CleanerML" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextPrimary}" BorderThickness="0" Height="30" Padding="8,0" Margin="0,0,4,4" FontSize="11" ToolTip="Load rules from CleanerML definitions"/>
+                <Button Name="chkToggleCleanerMLPending" Content="Pending (Beta)" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Padding="8,0" Margin="0,0,4,4" FontSize="11" ToolTip="Unverified CleanerML rules from the pending folder"/>
+                <Button Name="chkSkipDownloads" Content="Skip Downloads" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Padding="8,0" Margin="0,0,4,4" FontSize="11" ToolTip="Don't download or update rule files. Use only what's cached locally."/>
+                <Button Name="chkCacheOnly" Content="Cache Only" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Padding="8,0" Margin="0,0,4,4" FontSize="11" ToolTip="Skip cache validation and parsing. Instantly load from existing cache file."/>
+                <Button Name="btnShowEnabled" Content="Show Enabled" Background="{DynamicResource BgElevated}" Foreground="{DynamicResource TextSecondary}" BorderThickness="0" Height="30" Padding="8,0" Margin="0,0,4,4" FontSize="11" ToolTip="Show only checked/enabled cleaner rules. This is a view filter and does not change selections."/>
             </WrapPanel>
             <WrapPanel Margin="0,2,0,0" VerticalAlignment="Center" TextElement.FontSize="11">
                 <TextBlock Text="Local refresh:" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,5,0"/>
