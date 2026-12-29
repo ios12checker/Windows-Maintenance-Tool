@@ -361,6 +361,9 @@ jobs:
               "Invoke-RobustClean", "Add-WmtCleanupTarget", "Test-WmtCleanerMlTargetMatch",
               "Get-CleanerMlScanTargets", "Get-CleanerMlDeepScanTargetsParallel", "Invoke-CleanerMlClean",
               "Invoke-CleanerMlTruncate", "Invoke-CleanerMlSqliteVacuum", "Invoke-CleanerMlWinreg",
+              "Invoke-CleanerMlCookie", "Get-WmtCleanupObjectValue", "Test-WmtCleanupObjectFlag",
+              "Get-WmtCleanupItemPaths", "ConvertTo-WmtWinapp2PathRule", "Get-WmtCleanupItemDisplayName",
+              "New-WmtAnalyzeScanTasks",
               "Test-WmtRegistryHiveRoot", "Test-WmtRegistrySharedStoreRoot", "Test-WmtCleanerAcceleratorReady",
               "Get-WmtCompiledTypeCacheDirectory", "Add-WmtCachedType"
           )) {
@@ -383,6 +386,7 @@ jobs:
           $previewList = New-Object System.Collections.Generic.List[object]
           $stats = @{ Deleted = 0; Bytes = [int64]0; Progress = 0.0 }
           $isAnalyze = $true
+          $internalRuleDisplayNames = @{}
 
           $script:TestRunspacePool = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1, 2)
           $script:TestRunspacePool.Open()
@@ -493,12 +497,28 @@ jobs:
               [System.IO.File]::WriteAllText((Join-Path $parserRoot "app.db"), "123")
               $parserDataRoot = Join-Path $parserRoot "data"
               [void][System.IO.Directory]::CreateDirectory($parserDataRoot)
+              [void][System.IO.Directory]::CreateDirectory((Join-Path $parserDataRoot "profile1"))
+              [void][System.IO.Directory]::CreateDirectory((Join-Path $parserDataRoot "profile2"))
               [System.IO.File]::WriteAllText((Join-Path $parserDataRoot "sample.log"), "123")
+              [System.IO.File]::WriteAllText((Join-Path $parserDataRoot "settings.ini"), "[General]`r`nRecent=1`r`n")
+              [System.IO.File]::WriteAllText((Join-Path $parserDataRoot "Prefs.json"), '{"a":{"b":1}}')
+              [System.IO.File]::WriteAllText((Join-Path $parserDataRoot "registrymodifications.xcu"), '<items><item>1</item></items>')
+              [System.IO.File]::WriteAllText((Join-Path $parserDataRoot "profile1\cookies.sqlite"), "1")
+              [System.IO.File]::WriteAllText((Join-Path $parserDataRoot "profile2\cookies.sqlite"), "22")
               $parserXmlPath = Join-Path $parserRoot "sample-cleaner.xml"
               $parserSqliteGlob = Join-Path $parserRoot "*.db"
+              $parserIniGlob = Join-Path $parserDataRoot "*.ini"
+              $parserJsonPath = Join-Path $parserDataRoot "Prefs.json"
+              $parserCookieGlob = Join-Path $parserDataRoot "*\cookies.sqlite"
+              $parserOfficePath = Join-Path $parserDataRoot "registrymodifications.xcu"
               $parserXmlText = '<cleaner id="wmt_parser_test" os="windows"><label>Parser Test</label>' +
                   '<option id="sqlite_glob"><label>SQLite Glob</label><action command="sqlite.vacuum" search="glob" path="' + [System.Security.SecurityElement]::Escape($parserSqliteGlob) + '" /></option>' +
                   '<option id="truncate_walk_top"><label>Truncate Walk Top</label><action command="truncate" search="walk.top" path="' + [System.Security.SecurityElement]::Escape($parserDataRoot) + '" /></option>' +
+                  '<option id="ini_glob"><label>INI Glob</label><action command="ini" search="glob" path="' + [System.Security.SecurityElement]::Escape($parserIniGlob) + '" section="General" parameter="Recent" /></option>' +
+                  '<option id="json_file"><label>JSON File</label><action command="json" path="' + [System.Security.SecurityElement]::Escape($parserJsonPath) + '" address="a/b" /></option>' +
+                  '<option id="cookie_glob"><label>Cookie Glob</label><action command="cookie" search="glob" path="' + [System.Security.SecurityElement]::Escape($parserCookieGlob) + '" /></option>' +
+                  '<option id="office_file"><label>Office File</label><action command="office_registrymodifications" path="' + [System.Security.SecurityElement]::Escape($parserOfficePath) + '" /></option>' +
+                  '<option id="explicit_cookie_type"><label>Explicit Cookie Type</label><action command="cookie" search="glob" path="' + [System.Security.SecurityElement]::Escape($parserCookieGlob) + '" type="d" /></option>' +
                   '<option id="invalid_search"><label>Invalid Search</label><action command="sqlite.vacuum" search="bogus" path="' + [System.Security.SecurityElement]::Escape($parserSqliteGlob) + '" /></option>' +
                   '</cleaner>'
               [System.IO.File]::WriteAllText($parserXmlPath, $parserXmlText)
@@ -642,13 +662,24 @@ jobs:
 
               # --- CleanerML parser search-mode support ---
               $parsedCleanerRules = @([Wmt.Cleaner.Api]::ParseCleanerMlFile($parserXmlPath))
-              Assert ($parsedCleanerRules.Count -eq 2) "Typed CleanerML parser returned $($parsedCleanerRules.Count) rules instead of 2."
+              Assert ($parsedCleanerRules.Count -eq 7) "Typed CleanerML parser returned $($parsedCleanerRules.Count) rules instead of 7."
               $sqliteGlobRule = $parsedCleanerRules | Where-Object { $_.ID -like "*_sqlite_glob" } | Select-Object -First 1
               $truncateWalkTopRule = $parsedCleanerRules | Where-Object { $_.ID -like "*_truncate_walk_top" } | Select-Object -First 1
               Assert ($sqliteGlobRule -and @($sqliteGlobRule.Paths).Count -eq 1) "Typed CleanerML parser dropped sqlite.vacuum search=glob."
               Assert ([string](@($sqliteGlobRule.Paths)[0]).Search -eq "glob" -and [string](@($sqliteGlobRule.Paths)[0]).Type -eq "") "Typed CleanerML parser did not preserve sqlite.vacuum search=glob."
               Assert ($truncateWalkTopRule -and @($truncateWalkTopRule.Paths).Count -eq 1) "Typed CleanerML parser dropped truncate search=walk.top."
               Assert ([string](@($truncateWalkTopRule.Paths)[0]).Search -eq "walk.top") "Typed CleanerML parser did not preserve truncate search=walk.top."
+              $iniGlobRule = $parsedCleanerRules | Where-Object { $_.ID -like "*_ini_glob" } | Select-Object -First 1
+              $jsonFileRule = $parsedCleanerRules | Where-Object { $_.ID -like "*_json_file" } | Select-Object -First 1
+              $cookieGlobRule = $parsedCleanerRules | Where-Object { $_.ID -like "*_cookie_glob" } | Select-Object -First 1
+              $officeFileRule = $parsedCleanerRules | Where-Object { $_.ID -like "*_office_file" } | Select-Object -First 1
+              $explicitCookieTypeRule = $parsedCleanerRules | Where-Object { $_.ID -like "*_explicit_cookie_type" } | Select-Object -First 1
+              Assert ($iniGlobRule -and @($iniGlobRule.Paths).Count -eq 1) "Typed CleanerML parser dropped ini search=glob."
+              Assert ([string](@($iniGlobRule.Paths)[0]).Command -eq "ini" -and [string](@($iniGlobRule.Paths)[0]).Type -eq "f" -and [string](@($iniGlobRule.Paths)[0]).Section -eq "General" -and [string](@($iniGlobRule.Paths)[0]).Parameter -eq "Recent") "Typed CleanerML parser did not default ini rules to file type."
+              Assert ($jsonFileRule -and @($jsonFileRule.Paths).Count -eq 1 -and [string](@($jsonFileRule.Paths)[0]).Command -eq "json" -and [string](@($jsonFileRule.Paths)[0]).Type -eq "f") "Typed CleanerML parser did not default json rules to file type."
+              Assert ($cookieGlobRule -and @($cookieGlobRule.Paths).Count -eq 1 -and [string](@($cookieGlobRule.Paths)[0]).Command -eq "cookie" -and [string](@($cookieGlobRule.Paths)[0]).Type -eq "f") "Typed CleanerML parser did not default cookie rules to file type."
+              Assert ($officeFileRule -and @($officeFileRule.Paths).Count -eq 1 -and [string](@($officeFileRule.Paths)[0]).Command -eq "office_registrymodifications" -and [string](@($officeFileRule.Paths)[0]).Type -eq "f") "Typed CleanerML parser did not default office_registrymodifications rules to file type."
+              Assert ($explicitCookieTypeRule -and @($explicitCookieTypeRule.Paths).Count -eq 1 -and [string](@($explicitCookieTypeRule.Paths)[0]).Type -eq "d") "Typed CleanerML parser overwrote an explicit action type."
 
               # --- CleanerML target parity ---
               foreach ($entry in $cleanerRules) {
@@ -708,6 +739,18 @@ jobs:
               Compare-Rows -Label "cleanerML-sqlite accelerated" -Expected $sqliteFallbackRows -Actual @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
               $sqliteDirect = @([Wmt.Cleaner.CleanerScanner]::AnalyzeCleanerTask("SqliteRule", "sqlite.vacuum", [string]$sqliteRule.Path, "walk.all", "", "", "", "", "", [System.Threading.CancellationToken]::None))
               Compare-Rows -Label "cleanerML-sqlite direct" -Expected $sqliteFallbackRows -Actual @(ConvertTo-RowSnapshot -Rows $sqliteDirect)
+
+              $cookiePathRule = @($cookieGlobRule.Paths)[0]
+              $previewList.Clear()
+              $stats.Deleted = 0; $stats.Bytes = [int64]0
+              Invoke-CleanerMlCookie -Rule $cookiePathRule -RuleName "CookieGlobRule"
+              $cookieAcceleratedRows = @(ConvertTo-RowSnapshot -Rows $previewList.ToArray())
+              Assert ($cookieAcceleratedRows.Count -eq 2) "Cookie glob analyze returned $($cookieAcceleratedRows.Count) rows instead of 2."
+              Assert (@($cookieAcceleratedRows | Where-Object { $_.FilePath -like "*\cookies.sqlite" }).Count -eq 2) "Cookie glob analyze returned unexpected paths."
+              $cookieDirect = @([Wmt.Cleaner.CleanerScanner]::AnalyzeCleanerTask("CookieGlobRule", "cookie", [string]$cookiePathRule.Path, [string]$cookiePathRule.Search, "", "", "", "", [string]$cookiePathRule.Type, [System.Threading.CancellationToken]::None))
+              Compare-Rows -Label "cleanerML-cookie-glob direct" -Expected $cookieAcceleratedRows -Actual @(ConvertTo-RowSnapshot -Rows $cookieDirect)
+              $cookieDirectoryDirect = @([Wmt.Cleaner.CleanerScanner]::AnalyzeCleanerTask("CookieGlobRule", "cookie", $parserDataRoot, "walk.all", "", "", "", "", "", [System.Threading.CancellationToken]::None))
+              Assert (@($cookieDirectoryDirect | Where-Object { [string]$_.FilePath -eq (Join-Path $parserDataRoot "profile1") }).Count -eq 0) "Cookie analyze reported a directory as a removable cookie file."
 
               # --- Single target parity ---
               $singlePaths = @($lockedPath, $systemPath, (Join-Path $fixtureRoot "sub1"), (Join-Path $fixtureRoot "root.log"), (Join-Path $env:SystemRoot "System32\drivers\etc\hosts"), (Join-Path $env:SystemRoot "Logs"))
@@ -805,6 +848,31 @@ jobs:
                   Engine = "CleanerML"; RuleName = "ProcRule"; Command = "process"; Path = "[process] echo test"; Search = ""; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = ""
               }
               Assert (@(Invoke-TestWorkerTask -Task $processWorkerTask -Token $tokenNone).Count -eq 0) "Worker process task produced scan rows."
+
+              $unsupportedWorkerTask = [pscustomobject]@{
+                  Engine = "CleanerML"; RuleName = "UnsupportedRule"; Command = "unsupported.command"; Path = $fixtureRoot; Search = "walk.all"; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = ""
+              }
+              Assert (@(Invoke-TestWorkerTask -Task $unsupportedWorkerTask -Token $tokenNone).Count -eq 0) "Worker unsupported CleanerML command produced scan rows."
+
+              $sourceText = [System.IO.File]::ReadAllText($scriptPath)
+              if ($sourceText -notmatch '"delete"\s*\{\s*Invoke-CleanerMlClean\s+-Rule\s+\$rule\s+-RuleName\s+\$itemName\s*\}') {
+                  throw "Main CleanerML command switch lost its explicit delete dispatch."
+              }
+
+              $analyzeTaskItem = [pscustomobject]@{
+                  Name = "Analyze Task Filtering"
+                  IsCleanerML = $true
+                  Paths = @(
+                      [pscustomobject]@{ Command = "delete"; Path = (Join-Path $fixtureRoot "root.log"); Search = "file"; Type = "f"; Skipped = $false; Unsupported = $false },
+                      [pscustomobject]@{ Command = "unsupported.one"; Path = (Join-Path $fixtureRoot "root.txt"); Search = "file"; Type = ""; Skipped = $true; Unsupported = $false },
+                      [pscustomobject]@{ Command = "unsupported.two"; Path = (Join-Path $fixtureRoot "dot.tmp"); Search = "file"; Type = ""; Skipped = $false; Unsupported = $true }
+                  )
+              }
+              $analyzeTasks = @(New-WmtAnalyzeScanTasks -Items @($analyzeTaskItem))
+              Assert ($analyzeTasks.Count -eq 1) "New-WmtAnalyzeScanTasks did not filter skipped/unsupported rules (got $($analyzeTasks.Count))."
+              Assert ($analyzeTasks[0].Command -eq "delete" -and [string]$analyzeTasks[0].Path -eq (Join-Path $fixtureRoot "root.log")) "New-WmtAnalyzeScanTasks produced an unexpected task."
+              $cookieAnalyzeTasks = @(New-WmtAnalyzeScanTasks -Items @([pscustomobject]@{ Name = "Cookie Glob"; IsCleanerML = $true; Paths = @($cookiePathRule) }))
+              Assert ($cookieAnalyzeTasks.Count -eq 1 -and $cookieAnalyzeTasks[0].Command -eq "cookie" -and [string]$cookieAnalyzeTasks[0].Type -eq "f") "New-WmtAnalyzeScanTasks did not preserve cookie rule type."
 
               $winregWorkerTask = [pscustomobject]@{
                   Engine = "CleanerML"; RuleName = "WinRegRule"; Command = "winreg"; Path = "HKCU\Software\Microsoft"; Search = ""; Regex = ""; WholeRegex = ""; NRegex = ""; NWholeRegex = ""; Type = ""

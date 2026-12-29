@@ -6654,6 +6654,21 @@ jobs:
               Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
               Remove-Variable -Name WmtDriverCancelStopFlag -Scope Global -ErrorAction SilentlyContinue
           }
+          $dialogAst = $ast.Find({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $n.Name -eq 'Show-DriverUpdateScannerDialog'
+              }, $true)
+          if (-not $dialogAst) { throw 'Show-DriverUpdateScannerDialog is missing.' }
+          $dialogText = $dialogAst.Extent.Text
+          if ($dialogText -notmatch '\$scanState\s*=\s*@\{' -or
+              $dialogText -notmatch 'Add_Closed' -or
+              $dialogText -match '\$script:DriverUpdateScan(?:Timer|ProgressPath|StopFlagPath|LastStamp)' -or
+              $dialogText -notmatch '\$scanState\.Timer' -or
+              $dialogText -notmatch '\$scanState\.ProgressPath' -or
+              $dialogText -notmatch '\$scanState\.StopFlagPath') {
+              throw 'Driver update scanner dialog must isolate scan state per dialog and cancel scans on close.'
+          }
           Write-Host 'OK: driver update scanner cancellation marks unreached devices cancelled and keeps resolved rows.'
       - name: Smoke test Disk Usage Analyzer scanner, navigation and handler safety
         shell: powershell

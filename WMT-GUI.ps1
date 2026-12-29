@@ -22177,6 +22177,7 @@ namespace Wmt.Cleaner
                             CleanerPath pathRule = BuildPathRule("ini", expandedPath, search, action);
                             pathRule.Section = AttributeValue(action, "section");
                             pathRule.Parameter = AttributeValue(action, "parameter");
+                            if (String.IsNullOrEmpty(pathRule.Type)) { pathRule.Type = "f"; }
                             paths.Add(pathRule);
                         }
                         continue;
@@ -22192,6 +22193,7 @@ namespace Wmt.Cleaner
                             if (!TestWindowsPath(expandedPath)) { continue; }
                             CleanerPath pathRule = BuildPathRule("json", expandedPath, search, action);
                             pathRule.Address = AttributeValue(action, "address");
+                            if (String.IsNullOrEmpty(pathRule.Type)) { pathRule.Type = "f"; }
                             paths.Add(pathRule);
                         }
                         continue;
@@ -22206,6 +22208,7 @@ namespace Wmt.Cleaner
                         {
                             if (!TestWindowsPath(expandedPath)) { continue; }
                             CleanerPath pathRule = BuildPathRule("cookie", expandedPath, search, action);
+                            if (String.IsNullOrEmpty(pathRule.Type)) { pathRule.Type = "f"; }
                             paths.Add(pathRule);
                         }
                         continue;
@@ -22220,6 +22223,7 @@ namespace Wmt.Cleaner
                         {
                             if (!TestWindowsPath(expandedPath)) { continue; }
                             CleanerPath pathRule = BuildPathRule("office_registrymodifications", expandedPath, search, action);
+                            if (String.IsNullOrEmpty(pathRule.Type)) { pathRule.Type = "f"; }
                             paths.Add(pathRule);
                         }
                         continue;
@@ -23300,7 +23304,10 @@ namespace Wmt.Cleaner
                 if (target == null) { continue; }
                 bool isDirectory = target is DirectoryInfo;
 
-                if (commandText == "truncate" && isDirectory) { continue; }
+                bool fileOnlyCommand =
+                    commandText == "truncate" || commandText == "ini" || commandText == "json" ||
+                    commandText == "cookie" || commandText == "office_registrymodifications";
+                if (fileOnlyCommand && isDirectory) { continue; }
                 if (commandText == "sqlite.vacuum")
                 {
                     if (isDirectory) { continue; }
@@ -25188,7 +25195,7 @@ foreach ($option in @($cleaner.option)) {
                         WholeRegex  = ""
                         NRegex      = ""
                         NWholeRegex = ""
-                        Type        = "f"
+                        Type        = if ($action.type) { [string]$action.type } else { "f" }
                     })
             }
             continue
@@ -25210,7 +25217,7 @@ foreach ($option in @($cleaner.option)) {
                         WholeRegex  = ""
                         NRegex      = ""
                         NWholeRegex = ""
-                        Type        = "f"
+                        Type        = if ($action.type) { [string]$action.type } else { "f" }
                     })
             }
             continue
@@ -25230,7 +25237,7 @@ foreach ($option in @($cleaner.option)) {
                         WholeRegex  = ""
                         NRegex      = ""
                         NWholeRegex = ""
-                        Type        = "f"
+                        Type        = if ($action.type) { [string]$action.type } else { "f" }
                     })
             }
             continue
@@ -25250,7 +25257,7 @@ foreach ($option in @($cleaner.option)) {
                         WholeRegex  = ""
                         NRegex      = ""
                         NWholeRegex = ""
-                        Type        = "f"
+                        Type        = if ($action.type) { [string]$action.type } else { "f" }
                     })
             }
             continue
@@ -25588,7 +25595,7 @@ $allRules = New-Object System.Collections.Generic.List[object]
 $seenIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
 foreach ($src in $sourceList) {
-    $cacheVersion = if ($src -eq "BleachBit") { 1 } else { if ($IncludePending) { 11 } else { 10 } }
+    $cacheVersion = if ($src -eq "BleachBit") { 2 } else { if ($IncludePending) { 13 } else { 12 } }
     $srcRules = Get-WmtCleanerMlRulesForOneSource -Source $src `
         -CachePath (Join-Path $dataPath (if ($src -eq "BleachBit") { "bleachbit_cache.json" } else { "cleanerml_cache.json" })) `
         -CacheMetaPath (Join-Path $dataPath (if ($src -eq "BleachBit") { "bleachbit_cache.meta.json" } else { "cleanerml_cache.meta.json" })) `
@@ -26311,9 +26318,9 @@ try {
     $dataPath = Get-DataPath
     if ([bool]$settings.LoadWinapp2 -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "winapp2_cache.json") -MetaPath (Join-Path $dataPath "winapp2_cache.meta.json") -CacheVersion 2)) { return }
     if ([bool]$settings.LoadWinapp3 -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "winapp3_cache.json") -MetaPath (Join-Path $dataPath "winapp3_cache.meta.json") -CacheVersion 1)) { return }
-    $cleanerMlVersion = if ([bool]$settings.LoadCleanerMLPending) { 11 } else { 10 }
+    $cleanerMlVersion = if ([bool]$settings.LoadCleanerMLPending) { 13 } else { 12 }
     if ([bool]$settings.LoadCleanerML -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "cleanerml_cache.json") -MetaPath (Join-Path $dataPath "cleanerml_cache.meta.json") -CacheVersion $cleanerMlVersion)) { return }
-    if ([bool]$settings.LoadBleachBit -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "bleachbit_cache.json") -MetaPath (Join-Path $dataPath "bleachbit_cache.meta.json") -CacheVersion 1)) { return }
+    if ([bool]$settings.LoadBleachBit -and -not (Test-WmtCleanerLocalCacheFresh -CachePath (Join-Path $dataPath "bleachbit_cache.json") -MetaPath (Join-Path $dataPath "bleachbit_cache.meta.json") -CacheVersion 2)) { return }
 
     if ([bool]$settings.LoadWinapp2) { [void]@(Get-Winapp2Rules) }
     if ([bool]$settings.LoadWinapp3) { [void]@(Get-Winapp3Rules) }
@@ -27510,6 +27517,7 @@ if ($btnApplyCleanerIntervals) { $btnApplyCleanerIntervals.Add_Click({
         $currentSettings.CleanerRemoteCheckMinutes = $remoteMinutes
         $currentSettings.CleanerAutoCleanMinutes = $autoMinutes
         $currentSettings.LoadWinapp2 = $toggleState.Winapp2
+        $currentSettings.LoadWinapp3 = $toggleState.Winapp3
         $currentSettings.LoadBleachBit = $toggleState.BleachBit
         $currentSettings.LoadCleanerML = $toggleState.CleanerML
         $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
@@ -27649,9 +27657,10 @@ $submitCleanupSelection = {
 
     & $persistCleanerSelectionState
     $currentSettings.LoadWinapp2 = $toggleState.Winapp2
+    $currentSettings.LoadWinapp3 = $toggleState.Winapp3
+    $currentSettings.LoadBleachBit = $toggleState.BleachBit
     $currentSettings.LoadCleanerML = $toggleState.CleanerML
     $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
-    $currentSettings.LoadWinapp3 = $toggleState.Winapp3
     $currentSettings.SkipRuleDownloads = $toggleState.SkipDownloads
     $currentSettings.CacheOnly = $toggleState.CacheOnly
     $saved = Save-WmtSettings -Settings $currentSettings
@@ -29546,15 +29555,8 @@ function Invoke-CleanerMlProcessTerminate {
     try {
         Write-GuiLog "CleanerML process.terminate ($RuleName): $name (sameUser=$sameUser)"
         if ($isAnalyze) {
-            $previewList.Add([PSCustomObject]@{
-                    RuleName         = $RuleName
-                    FilePath         = $name
-                    EntryType        = "Action"
-                    RawBytes         = 0
-                    IsProtected      = $false
-                    ProtectionReason = "External process terminate; not executed during analysis"
-                })
-            $stats.Deleted++
+            # Process actions are represented once as non-deletable action rows
+            # before either analyzer path starts. Never terminate during analysis.
             return
         }
         if ($Automatic) {
@@ -29584,48 +29586,58 @@ function Invoke-CleanerMlIni {
     if ([string]::IsNullOrWhiteSpace($path) -or [string]::IsNullOrWhiteSpace($section) -or [string]::IsNullOrWhiteSpace($parameter)) { return }
     if (-not (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue)) { return }
 
-    if (-not $isAnalyze) {
-        $itemInfo = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-        $prot = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $itemInfo
-        if ($prot.IsProtected) {
-            Write-GuiLog "CleanerML ini: skipped protected file ${path}: $($prot.Reason)"
-            return
-        }
-        $bom = $false
-        try {
-            $head = [System.IO.File]::ReadAllBytes($path)
-            if ($head.Length -ge 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF) { $bom = $true }
-        }
-        catch {}
-        $lines = @(Get-Content -LiteralPath $path -Encoding UTF8 -ErrorAction SilentlyContinue)
-        $inSection = $false
-        $kept = [System.Collections.Generic.List[string]]::new()
-        foreach ($line in $lines) {
-            $trim = $line.Trim()
-            if ($trim -match '^\[(.+)\]\s*$') {
-                $inSection = [string]::Equals($Matches[1], $section, [System.StringComparison]::OrdinalIgnoreCase)
+    try {
+        if (-not $isAnalyze) {
+            $itemInfo = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            $prot = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $itemInfo
+            if ($prot.IsProtected) {
+                Write-GuiLog "CleanerML ini: skipped protected file ${path}: $($prot.Reason)"
+                return
+            }
+            $bom = $false
+            try {
+                $head = [System.IO.File]::ReadAllBytes($path)
+                if ($head.Length -ge 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF) { $bom = $true }
+            }
+            catch {}
+            $lines = @(Get-Content -LiteralPath $path -Encoding UTF8 -ErrorAction SilentlyContinue)
+            $inSection = $false
+            $changed = $false
+            $kept = [System.Collections.Generic.List[string]]::new()
+            foreach ($line in $lines) {
+                $trim = $line.Trim()
+                if ($trim -match '^\[(.+)\]\s*$') {
+                    $inSection = [string]::Equals($Matches[1], $section, [System.StringComparison]::OrdinalIgnoreCase)
+                    [void]$kept.Add($line)
+                    continue
+                }
+                if ($inSection -and $trim -match '^([^=]+)=\s*(.*)$') {
+                    if ([string]::Equals($Matches[1].Trim(), $parameter, [System.StringComparison]::OrdinalIgnoreCase)) { $changed = $true; continue }
+                }
                 [void]$kept.Add($line)
-                continue
             }
-            if ($inSection -and $trim -match '^([^=]+)=\s*(.*)$') {
-                if ([string]::Equals($Matches[1].Trim(), $parameter, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($changed) {
+                [System.IO.File]::WriteAllText($path, ($kept -join [Environment]::NewLine), (New-Object System.Text.UTF8Encoding $bom))
+                Write-GuiLog "CleanerML ini: removed $parameter from section $section in $path"
+                $stats.Deleted++
             }
-            [void]$kept.Add($line)
         }
-        [System.IO.File]::WriteAllText($path, ($kept -join [Environment]::NewLine), (New-Object System.Text.UTF8Encoding $bom))
-        Write-GuiLog "CleanerML ini: removed $parameter from section $section in $path"
-        $stats.Deleted++
+        else {
+            $itemInfo = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            $size = if ($itemInfo -and -not $itemInfo.PSIsContainer) { [int64]$itemInfo.Length } else { [int64]0 }
+            $protectionInfo = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $itemInfo
+            $previewList.Add([PSCustomObject]@{
+                    RuleName         = $RuleName
+                    FilePath         = $path
+                    RawBytes         = $size
+                    IsProtected      = [bool]$protectionInfo.IsProtected
+                    ProtectionReason = [string]$protectionInfo.Reason
+                })
+            $stats.Deleted++
+            $stats.Bytes += $size
+        }
     }
-    else {
-        $previewList.Add([PSCustomObject]@{
-                RuleName         = $RuleName
-                FilePath         = $path
-                RawBytes         = 0
-                IsProtected      = $false
-                ProtectionReason = "INI section/parameter; not executed during analysis"
-            })
-        $stats.Deleted++
-    }
+    catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML ini error ($path): $($_.Exception.Message)" } }
 }
 
 # --- json: delete an address path from a UTF-8 JSON file ---
@@ -29661,14 +29673,18 @@ function Invoke-CleanerMlJson {
         catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML json error ($path): $($_.Exception.Message)" } }
     }
     else {
+        $itemInfo = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        $size = if ($itemInfo -and -not $itemInfo.PSIsContainer) { [int64]$itemInfo.Length } else { [int64]0 }
+        $protectionInfo = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $itemInfo
         $previewList.Add([PSCustomObject]@{
                 RuleName         = $RuleName
                 FilePath         = $path
-                RawBytes         = 0
-                IsProtected      = $false
-                ProtectionReason = "JSON address; not executed during analysis"
+                RawBytes         = $size
+                IsProtected      = [bool]$protectionInfo.IsProtected
+                ProtectionReason = [string]$protectionInfo.Reason
             })
         $stats.Deleted++
+        $stats.Bytes += $size
     }
 }
 
@@ -29737,33 +29753,37 @@ function Invoke-CleanerMlCookie {
         [string]$RuleName
     )
 
-    $path = [Environment]::ExpandEnvironmentVariables([string]$Rule.Path) -replace '/', '\'
-    if ([string]::IsNullOrWhiteSpace($path)) { return }
-    if (-not (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue)) { return }
-
-    if (-not $isAnalyze) {
-        $itemInfo = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-        $prot = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $itemInfo
-        if ($prot.IsProtected) {
-            Write-GuiLog "CleanerML cookie: skipped protected file ${path}: $($prot.Reason)"
-            return
-        }
+    # Cookie rules may use search="glob" (e.g. SeaMonkey profiles); always
+    # resolve targets through the shared scanner instead of assuming one literal path.
+    foreach ($target in (Get-CleanerMlScanTargets -Rule $Rule)) {
+        if (-not $target -or $target -is [System.IO.DirectoryInfo]) { continue }
         try {
-            Remove-Item -LiteralPath $path -Force -ErrorAction Stop
-            Write-GuiLog "CleanerML cookie: removed $path"
-            $stats.Deleted++
+            $size = [int64]$target.Length
+            if (-not $isAnalyze) {
+                $prot = Get-WmtCleanupProtectionInfo -Path $target.FullName -ItemInfo $target
+                if ($prot.IsProtected) {
+                    Write-GuiLog "CleanerML cookie: skipped protected file $($target.FullName): $($prot.Reason)"
+                    continue
+                }
+                Remove-Item -LiteralPath $target.FullName -Force -ErrorAction Stop
+                Write-GuiLog "CleanerML cookie: removed $($target.FullName)"
+                $stats.Deleted++
+                $stats.Bytes += $size
+            }
+            else {
+                $protectionInfo = Get-WmtCleanupProtectionInfo -Path $target.FullName -ItemInfo $target
+                $previewList.Add([PSCustomObject]@{
+                        RuleName         = $RuleName
+                        FilePath         = $target.FullName
+                        RawBytes         = $size
+                        IsProtected      = [bool]$protectionInfo.IsProtected
+                        ProtectionReason = [string]$protectionInfo.Reason
+                    })
+                $stats.Deleted++
+                $stats.Bytes += $size
+            }
         }
-        catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML cookie error ($path): $($_.Exception.Message)" } }
-    }
-    else {
-        $previewList.Add([PSCustomObject]@{
-                RuleName         = $RuleName
-                FilePath         = $path
-                RawBytes         = 0
-                IsProtected      = $false
-                ProtectionReason = "Cookie database/file; not executed during analysis"
-            })
-        $stats.Deleted++
+        catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML cookie error ($($target.FullName)): $($_.Exception.Message)" } }
     }
 }
 
@@ -29795,20 +29815,24 @@ function Invoke-CleanerMlOfficeRegistryModifications {
             if ($removed -gt 0) {
                 $xml.Save($path)
                 Write-GuiLog "CleanerML office_registrymodifications: removed $removed item(s) from $path"
+                $stats.Deleted++
             }
-            $stats.Deleted++
         }
         catch { if ($script:WmtDebug) { Write-GuiLog "CleanerML office_registrymodifications error ($path): $($_.Exception.Message)" } }
     }
     else {
+        $itemInfo = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        $size = if ($itemInfo -and -not $itemInfo.PSIsContainer) { [int64]$itemInfo.Length } else { [int64]0 }
+        $protectionInfo = Get-WmtCleanupProtectionInfo -Path $path -ItemInfo $itemInfo
         $previewList.Add([PSCustomObject]@{
                 RuleName         = $RuleName
                 FilePath         = $path
-                RawBytes         = 0
-                IsProtected      = $false
-                ProtectionReason = "OpenOffice history modification; not executed during analysis"
+                RawBytes         = $size
+                IsProtected      = [bool]$protectionInfo.IsProtected
+                ProtectionReason = [string]$protectionInfo.Reason
             })
         $stats.Deleted++
+        $stats.Bytes += $size
     }
 }
 
@@ -29936,6 +29960,10 @@ function New-WmtAnalyzeScanTasks {
 
         if (Test-WmtCleanupObjectFlag -InputObject $item -Name "IsCleanerML") {
             foreach ($rule in $itemPaths) {
+                # Unsupported commands are previewed as skipped action rows by
+                # the analyze loop and never scanned or cleaned as file paths.
+                if (Test-WmtCleanupObjectFlag -InputObject $rule -Name "Skipped") { continue }
+                if (Test-WmtCleanupObjectFlag -InputObject $rule -Name "Unsupported") { continue }
                 $ruleCmd = [string](Get-WmtCleanupObjectValue -InputObject $rule -Name "Command" -Default "delete")
                 $path = ([string](Get-WmtCleanupObjectValue -InputObject $rule -Name "Path" -Default "")).Trim()
                 if ($ruleCmd -in @("winreg", "process", "process.terminate") -and [string]::IsNullOrWhiteSpace($path)) {
@@ -30397,6 +30425,7 @@ function Invoke-WmtOutOfProcessAnalyze {
                 Invoke-WorkerCleanerMlWinreg -Task $Task
                 return
             }
+            if ($command -and $command -notin @("delete", "truncate", "sqlite.vacuum", "ini", "json", "cookie", "office_registrymodifications")) { return }
 
             $path = [Environment]::ExpandEnvironmentVariables([string]$Task.Path)
             if ([string]::IsNullOrWhiteSpace($path)) { return }
@@ -30511,7 +30540,7 @@ function Invoke-WmtOutOfProcessAnalyze {
 
             foreach ($target in @($targets.ToArray() | Sort-Object FullName -Unique)) {
                 if ($token.IsCancellationRequested) { return }
-                if ($command -eq "truncate" -or $command -eq "sqlite.vacuum") {
+                if ($command -in @("truncate", "sqlite.vacuum", "ini", "json", "cookie", "office_registrymodifications")) {
                     if ($target -is [System.IO.DirectoryInfo]) { continue }
                     if ($command -eq "sqlite.vacuum" -and
                         $target.Extension -ne ".db" -and $target.Extension -ne ".sqlite" -and
@@ -30695,6 +30724,22 @@ if ($isAnalyze) {
                     })
             }
         }
+        $itemPaths = @(Get-WmtCleanupItemPaths -Item $item)
+        foreach ($rule in $itemPaths) {
+            $ruleSkipped = ([bool](Get-WmtCleanupObjectValue -InputObject $rule -Name "Skipped" -Default $false)) -or ([bool](Get-WmtCleanupObjectValue -InputObject $rule -Name "Unsupported" -Default $false))
+            if (-not $ruleSkipped) { continue }
+            $ruleCmd = [string](Get-WmtCleanupObjectValue -InputObject $rule -Name "Command" -Default "")
+            $rulePath = [string](Get-WmtCleanupObjectValue -InputObject $rule -Name "Path" -Default "")
+            if ([string]::IsNullOrWhiteSpace($rulePath)) { $rulePath = $ruleCmd }
+            $previewList.Add([PSCustomObject]@{
+                    RuleName         = $itemName
+                    FilePath         = $rulePath
+                    EntryType        = "Action"
+                    RawBytes         = 0
+                    IsProtected      = $false
+                    ProtectionReason = "Skipped/unsupported action: $ruleCmd"
+                })
+        }
     }
 
     try {
@@ -30735,14 +30780,18 @@ try {
                 }
 
                 # Execute process actions first (e.g. net stop wuauserv before deleting files)
-                $cmProcessActions = @(Get-WmtCleanupObjectValue -InputObject $item -Name "ProcessActions" -Default @())
-                foreach ($procAction in $cmProcessActions) {
-                    $procCmd = [string](Get-WmtCleanupObjectValue -InputObject $procAction -Name "Command" -Default "process")
-                    if ($procCmd -eq "process.terminate") {
-                        Invoke-CleanerMlProcessTerminate -Action $procAction -RuleName $itemName
-                    }
-                    else {
-                        Invoke-CleanerMlProcess -Action $procAction -RuleName $itemName
+                # Process actions are surfaced once as preview rows before Analyze
+                # starts; never run or duplicate them during analysis.
+                if (-not $isAnalyze) {
+                    $cmProcessActions = @(Get-WmtCleanupObjectValue -InputObject $item -Name "ProcessActions" -Default @())
+                    foreach ($procAction in $cmProcessActions) {
+                        $procCmd = [string](Get-WmtCleanupObjectValue -InputObject $procAction -Name "Command" -Default "process")
+                        if ($procCmd -eq "process.terminate") {
+                            Invoke-CleanerMlProcessTerminate -Action $procAction -RuleName $itemName
+                        }
+                        else {
+                            Invoke-CleanerMlProcess -Action $procAction -RuleName $itemName
+                        }
                     }
                 }
 
@@ -30750,8 +30799,9 @@ try {
                 # unsupported commands are never silently deleted.
                 foreach ($rule in $itemPaths) {
                     $ruleCmd = [string](Get-WmtCleanupObjectValue -InputObject $rule -Name "Command" -Default "delete")
-                    $ruleSkipped = [bool](Get-WmtCleanupObjectValue -InputObject $rule -Name "Skipped" -Default $false)
+                    $ruleSkipped = ([bool](Get-WmtCleanupObjectValue -InputObject $rule -Name "Skipped" -Default $false)) -or ([bool](Get-WmtCleanupObjectValue -InputObject $rule -Name "Unsupported" -Default $false))
                     switch ($ruleCmd) {
+                        "delete"                { Invoke-CleanerMlClean -Rule $rule -RuleName $itemName }
                         "truncate"              { Invoke-CleanerMlTruncate -Rule $rule -RuleName $itemName }
                         "sqlite.vacuum"         { Invoke-CleanerMlSqliteVacuum -Rule $rule -RuleName $itemName }
                         "winreg"                { Invoke-CleanerMlWinreg -Rule $rule -RuleName $itemName }
@@ -30760,21 +30810,7 @@ try {
                         "cookie"                { Invoke-CleanerMlCookie -Rule $rule -RuleName $itemName }
                         "office_registrymodifications" { Invoke-CleanerMlOfficeRegistryModifications -Rule $rule -RuleName $itemName }
                         default {
-                            if ($ruleSkipped) {
-                                # Visibly report skipped/unsupported actions; never execute them.
-                                if ($isAnalyze) {
-                                    $rulePath = [string](Get-WmtCleanupObjectValue -InputObject $rule -Name "Path" -Default "")
-                                    $previewList.Add([PSCustomObject]@{
-                                            RuleName         = $itemName
-                                            FilePath         = $rulePath
-                                            EntryType        = "Action"
-                                            RawBytes         = 0
-                                            IsProtected      = $false
-                                            ProtectionReason = "Skipped/unsupported action: $ruleCmd"
-                                        })
-                                }
-                            }
-                            else {
+                            if (-not $ruleSkipped) {
                                 Write-GuiLog "CleanerML: unsupported command '$ruleCmd' for rule $itemName; no action taken."
                             }
                         }
@@ -78825,11 +78861,11 @@ if ([bool]$settings.LoadBleachBit) {
         SourcePath = Join-Path $dataPath "bleachbit_cleanerml\bleachbit-builtin-master\cleaners"
         CachePath = Join-Path $dataPath "bleachbit_cache.json"
         MetaPath = Join-Path $dataPath "bleachbit_cache.meta.json"
-        CacheVersion = 1
+        CacheVersion = 2
     }
 }
 if ([bool]$settings.LoadCleanerML) {
-    $cleanerMlVersion = if ([bool]$settings.LoadCleanerMLPending) { 11 } else { 10 }
+    $cleanerMlVersion = if ([bool]$settings.LoadCleanerMLPending) { 13 } else { 12 }
     $checks += [PSCustomObject]@{
         Source = "CleanerML"
         SourcePath = Join-Path $dataPath "bleachbit_cleanerml\cleanerml-master\release"
@@ -90320,6 +90356,16 @@ $setMainButtonLabel = {
     } catch {}
 }.GetNewClosure()
 
+# Per-dialog scan state: closures capture this hashtable reference so a late
+# completion callback from a closed dialog can never clobber a newer dialog's
+# timer or temp files.
+$scanState = @{
+    Timer        = $null
+    ProgressPath = ""
+    StopFlagPath = ""
+    LastStamp    = ""
+}
+
 $startScan = {
     $dialogRef = $dialog
     $lblStatusRef = $lblStatus
@@ -90330,14 +90376,17 @@ $startScan = {
     $itemsRef = $items
     $setMainButtonRef = $setMainButtonLabel
 
-    # Stop any progress timer left over from a previous scan.
-    if ($script:DriverUpdateScanTimer) { try { $script:DriverUpdateScanTimer.Stop() } catch {} $script:DriverUpdateScanTimer = $null }
-    $script:DriverUpdateScanLastStamp = ""
+    # Stop any progress timer left over from this dialog's previous scan.
+    if ($scanState.Timer) { try { $scanState.Timer.Stop() } catch {} }
+    $scanState.Timer = $null
+    $scanState.LastStamp = ""
 
     $scanId = [guid]::NewGuid().ToString("N")
-    $script:DriverUpdateScanProgressPath = Join-Path $env:TEMP ("WMT_DrvUpdScan_" + $scanId + ".json")
-    $script:DriverUpdateScanStopFlagPath = Join-Path $env:TEMP ("WMT_DrvUpdScan_" + $scanId + "_stop")
-    try { if (Test-Path -LiteralPath ([string]$script:DriverUpdateScanStopFlagPath)) { Remove-Item -LiteralPath ([string]$script:DriverUpdateScanStopFlagPath) -Force } } catch {}
+    $progressPath = Join-Path $env:TEMP ("WMT_DrvUpdScan_" + $scanId + ".json")
+    $stopFlagPath = Join-Path $env:TEMP ("WMT_DrvUpdScan_" + $scanId + "_stop")
+    $scanState.ProgressPath = $progressPath
+    $scanState.StopFlagPath = $stopFlagPath
+    try { if (Test-Path -LiteralPath $stopFlagPath) { Remove-Item -LiteralPath $stopFlagPath -Force } } catch {}
     $cachePath = ""
     try { $cachePath = [string](Get-WmtDriverUpdateScanCachePath) } catch { $cachePath = "" }
 
@@ -90349,14 +90398,14 @@ $startScan = {
 
     # Live progress: the worker rewrites the progress file after every device and
     # this timer repolls it, so the dialog never looks frozen during a slow scan.
-    $progressPathRef = [string]$script:DriverUpdateScanProgressPath
+    $progressPathRef = [string]$scanState.ProgressPath
     $timer = New-Object System.Windows.Threading.DispatcherTimer
     $timer.Interval = [TimeSpan]::FromMilliseconds(500)
     $timer.Add_Tick({
         try {
             if (-not $dialogRef.IsLoaded) {
-                try { $timer.Stop() } catch {}
-                if ($script:DriverUpdateScanTimer -eq $timer) { $script:DriverUpdateScanTimer = $null }
+                try { if ($scanState.Timer) { $scanState.Timer.Stop() } } catch {}
+                $scanState.Timer = $null
                 return
             }
             if (-not $progressPathRef -or -not (Test-Path -LiteralPath $progressPathRef)) { return }
@@ -90365,8 +90414,8 @@ $startScan = {
             $payload = $json | ConvertFrom-Json
             if (-not $payload) { return }
             $stamp = [string]$payload.UpdatedAt
-            if ($stamp -and $stamp -eq [string]$script:DriverUpdateScanLastStamp) { return }
-            $script:DriverUpdateScanLastStamp = $stamp
+            if ($stamp -and $stamp -eq [string]$scanState.LastStamp) { return }
+            $scanState.LastStamp = $stamp
             if (@($payload.Rows).Count -gt 0) {
                 $stateRef.Rows = @($payload.Rows)
                 & $refreshRef
@@ -90378,18 +90427,20 @@ $startScan = {
             else { $lblStatusRef.Text = "Checking $([int]$payload.Done)/$([int]$payload.Total) devices - $([string]$payload.Current)" }
         } catch {}
     }.GetNewClosure())
+    $scanState.Timer = $timer
     $timer.Start()
-    $script:DriverUpdateScanTimer = $timer
 
     $finishScan = {
         param($payload, $errorMsg)
-        try { if ($script:DriverUpdateScanTimer) { $script:DriverUpdateScanTimer.Stop() } } catch {}
-        $script:DriverUpdateScanTimer = $null
-        $script:DriverUpdateScanLastStamp = ""
-        try { if ($script:DriverUpdateScanProgressPath -and (Test-Path -LiteralPath ([string]$script:DriverUpdateScanProgressPath))) { Remove-Item -LiteralPath ([string]$script:DriverUpdateScanProgressPath) -Force } } catch {}
-        try { if ($script:DriverUpdateScanStopFlagPath -and (Test-Path -LiteralPath ([string]$script:DriverUpdateScanStopFlagPath))) { Remove-Item -LiteralPath ([string]$script:DriverUpdateScanStopFlagPath) -Force } } catch {}
-        $script:DriverUpdateScanProgressPath = $null
-        $script:DriverUpdateScanStopFlagPath = $null
+        try { if ($scanState.Timer) { $scanState.Timer.Stop() } } catch {}
+        $scanState.Timer = $null
+        $scanState.LastStamp = ""
+        $progressPathToDelete = [string]$scanState.ProgressPath
+        $stopFlagPathToDelete = [string]$scanState.StopFlagPath
+        $scanState.ProgressPath = ""
+        $scanState.StopFlagPath = ""
+        try { if ($progressPathToDelete -and (Test-Path -LiteralPath $progressPathToDelete)) { Remove-Item -LiteralPath $progressPathToDelete -Force } } catch {}
+        try { if ($stopFlagPathToDelete -and (Test-Path -LiteralPath $stopFlagPathToDelete)) { Remove-Item -LiteralPath $stopFlagPathToDelete -Force } } catch {}
         $btnRescanRef.IsEnabled = $true
         if ($btnCancelRef) { $btnCancelRef.Visibility = "Collapsed" }
         if (-not $dialogRef.IsLoaded) { return }
@@ -90438,18 +90489,22 @@ $startScan = {
     }.GetNewClosure()
 
     try {
-        $handle = Start-DriverUpdateScan -OnComplete $complete -OnError $failed -ProgressPath ([string]$script:DriverUpdateScanProgressPath) -StopFlagPath ([string]$script:DriverUpdateScanStopFlagPath) -CachePath ([string]$cachePath)
+        $handle = Start-DriverUpdateScan -OnComplete $complete -OnError $failed -ProgressPath ([string]$scanState.ProgressPath) -StopFlagPath ([string]$scanState.StopFlagPath) -CachePath ([string]$cachePath)
         if (-not $handle) {
-            try { if ($script:DriverUpdateScanTimer) { $script:DriverUpdateScanTimer.Stop() } } catch {}
-            $script:DriverUpdateScanTimer = $null
+            try { if ($scanState.Timer) { $scanState.Timer.Stop() } } catch {}
+            $scanState.Timer = $null
+            $scanState.ProgressPath = ""
+            $scanState.StopFlagPath = ""
             $lblStatusRef.Text = "A driver update scan is already running."
             $btnRescanRef.IsEnabled = $true
             if ($btnCancelRef) { $btnCancelRef.Visibility = "Collapsed" }
         }
     }
     catch {
-        try { if ($script:DriverUpdateScanTimer) { $script:DriverUpdateScanTimer.Stop() } } catch {}
-        $script:DriverUpdateScanTimer = $null
+        try { if ($scanState.Timer) { $scanState.Timer.Stop() } } catch {}
+        $scanState.Timer = $null
+        $scanState.ProgressPath = ""
+        $scanState.StopFlagPath = ""
         $lblStatusRef.Text = "Scan could not start: $($_.Exception.Message)"
         $btnRescanRef.IsEnabled = $true
         if ($btnCancelRef) { $btnCancelRef.Visibility = "Collapsed" }
@@ -90473,10 +90528,20 @@ if ($btnOpen) {
         catch { Show-WmtMessageBox -Owner $dialog -Message "Could not open the browser: $($_.Exception.Message)" -Title "Driver Update Scanner" -Image Error | Out-Null }
     }.GetNewClosure())
 }
+if ($dialog) {
+    $dialog.Add_Closed({
+        try { if ($scanState.Timer) { $scanState.Timer.Stop() } } catch {}
+        $scanState.Timer = $null
+        try {
+            $flag = [string]$scanState.StopFlagPath
+            if ($flag) { [System.IO.File]::WriteAllText($flag, "stop") }
+        } catch {}
+    }.GetNewClosure())
+}
 if ($btnCancel) {
     $btnCancel.Add_Click({
         try {
-            $flag = [string]$script:DriverUpdateScanStopFlagPath
+            $flag = [string]$scanState.StopFlagPath
             if ($flag) { [System.IO.File]::WriteAllText($flag, "stop") }
             $btnCancel.IsEnabled = $false
             $lblStatus.Text = "Cancelling after the current driver check..."
