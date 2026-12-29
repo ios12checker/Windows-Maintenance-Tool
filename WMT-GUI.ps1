@@ -88682,6 +88682,9 @@ try {
             if (-not $chosen) { return }
             $selInf = [string]$chosen.PublishedName
             $selPath = [string]$chosen._InfPath
+            # Nested GetNewClosure callbacks cannot see this closure's captures.
+            $installDeviceName = $devName
+            $installDeviceId = $devId
             $dialog.Close()
             $warn = "Install driver package '$selInf' on device '$devName'?`n`nThis stages the INF (pnputil /add-driver) and installs it on the device (SetupAPI DiInstallDevice). The device may restart or briefly stop working.`n`nDevice: $devId`nPackage: $selInf"
             $choice = Show-WmtMessageBox -Message $warn -Title "Install Driver" -Button YesNo -Image Question
@@ -88697,13 +88700,13 @@ try {
                         return
                     }
                     if ([bool]$r.Success) {
-                        Show-WmtMessageBox -Message "Driver '$selInf' installed on '$devName'.`n`n$([string]$r.Output)" -Title "Driver Installed" -Image Information | Out-Null
-                        Write-GuiLog "[Drivers] Installed $selInf on $devId."
+                        Show-WmtMessageBox -Message "Driver '$selInf' installed on '$installDeviceName'.`n`n$([string]$r.Output)" -Title "Driver Installed" -Image Information | Out-Null
+                        Write-GuiLog "[Drivers] Installed $selInf on $installDeviceId."
                         Start-DriverListLoad -Force
                     }
                     else {
-                        Show-WmtMessageBox -Message "Failed to install '$selInf' on '$devName':`n`n$([string]$r.Output)" -Title "Install Driver" -Image Error | Out-Null
-                        Write-GuiLog "[Drivers] Install of $selInf on $devId failed: $([string]$r.Output)"
+                        Show-WmtMessageBox -Message "Failed to install '$selInf' on '$installDeviceName':`n`n$([string]$r.Output)" -Title "Install Driver" -Image Error | Out-Null
+                        Write-GuiLog "[Drivers] Install of $selInf on $installDeviceId failed: $([string]$r.Output)"
                     }
                 } catch {
                     Write-GuiLog "[Drivers] Install completion callback failed: $($_.Exception.Message)"
