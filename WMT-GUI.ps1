@@ -27777,6 +27777,9 @@ if ($btnEventLogs) { $btnEventLogs.Add_Click({
         return
     }
 
+    # Nested GetNewClosure callbacks cannot see the handler's outer closure
+    # captures; keep a local reference for the completion callback.
+    $eventLogState = $eventLogStateVar
     $eventTest = { param($Operation) $state.Invocation -and $state.Invocation.IsCompleted }.GetNewClosure()
     $eventTick = {
         param($Operation)
@@ -27835,7 +27838,7 @@ if ($btnEventLogs) { $btnEventLogs.Add_Click({
                 try { if ($state.Button) { $state.Button.IsEnabled = $true; $state.Button.Content = "Clear Event Logs" } } catch {}
             }
             try {
-                if ([object]::ReferenceEquals($eventLogStateVar.Value, $state)) { $eventLogStateVar.Value = $null }
+                if ([object]::ReferenceEquals($eventLogState.Value, $state)) { $eventLogState.Value = $null }
             } catch {}
             $state.Dialog = $null; $state.Button = $null; $state.Bar = $null; $state.Panel = $null; $state.Status = $null
         }
