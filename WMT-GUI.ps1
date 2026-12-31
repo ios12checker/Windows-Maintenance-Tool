@@ -7162,6 +7162,189 @@ function ConvertFrom-WmtWingetTableRow {
 
     return $bestRow
 }
+
+function Test-WmtGitVfsFlavorMetadata {
+    param(
+        [string]$Publisher = "",
+        [string]$VersionOutput = ""
+    )
+
+    $publisherText = ([string]$Publisher).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($publisherText) -and
+        $publisherText -match '(?i)microsoft' -and
+        $publisherText -match '(?i)git') {
+        return $true
+    }
+
+    # Microsoft.Git builds report versions such as
+    # "git version 2.56.1.vfs.0.1" while Git for Windows reports
+    # "git version 2.56.1.windows.2".
+    $versionText = ([string]$VersionOutput).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($versionText) -and
+        $versionText -match '(?i)\.vfs\.') {
+        return $true
+    }
+
+    return $false
+}
+
+function Get-WmtGitVersionOutput {
+    param([string]$GitExecutablePath = "")
+
+    if ([string]::IsNullOrWhiteSpace($GitExecutablePath)) { return "" }
+    $process = $null
+    try {
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $GitExecutablePath
+        $startInfo.Arguments = "--version"
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $process = [System.Diagnostics.Process]::Start($startInfo)
+        if (-not $process) { return "" }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(5000)) {
+            try { $process.Kill() } catch {}
+            try { [void]$process.WaitForExit(1000) } catch {}
+            return ""
+        }
+        $stdout = ""
+        $stderr = ""
+        try { $stdout = $stdoutTask.GetAwaiter().GetResult() } catch {}
+        try { $stderr = $stderrTask.GetAwaiter().GetResult() } catch {}
+        return (([string]$stdout).Trim() + " " + ([string]$stderr).Trim()).Trim()
+    }
+    catch {
+        return ""
+    }
+    finally {
+        if ($process) { try { $process.Dispose() } catch {} }
+    }
+}
+
+function Get-WmtGitForWindowsVfsFlavorState {
+    param([string]$GitExecutablePath = "")
+
+    $state = [PSCustomObject]@{
+        IsVfs             = $false
+        DetectedBy        = ""
+        Publisher         = ""
+        DisplayVersion    = ""
+        VersionOutput     = ""
+        GitExecutablePath = ""
+    }
+
+    $registryKeys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Git_is1',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Git_is1',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Git_is1',
+        'HKCU:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Git_is1'
+    )
+
+    $foundRegistryEntry = $false
+    $registryGitExecutables = New-Object System.Collections.Generic.List[string]
+    foreach ($keyPath in $registryKeys) {
+        $properties = $null
+        try { $properties = Get-ItemProperty -LiteralPath $keyPath -ErrorAction Stop } catch { continue }
+        if (-not $properties) { continue }
+        $foundRegistryEntry = $true
+
+        $publisher = ""
+        $displayVersion = ""
+        $installLocation = ""
+        try { if ($properties.PSObject.Properties['Publisher']) { $publisher = ([string]$properties.Publisher).Trim() } } catch {}
+        try { if ($properties.PSObject.Properties['DisplayVersion']) { $displayVersion = ([string]$properties.DisplayVersion).Trim() } } catch {}
+        try { if ($properties.PSObject.Properties['InstallLocation']) { $installLocation = ([string]$properties.InstallLocation).Trim() } } catch {}
+
+        if ([string]::IsNullOrWhiteSpace([string]$state.Publisher) -and -not [string]::IsNullOrWhiteSpace($publisher)) {
+            $state.Publisher = $publisher
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$state.DisplayVersion) -and -not [string]::IsNullOrWhiteSpace($displayVersion)) {
+            $state.DisplayVersion = $displayVersion
+        }
+
+        if (Test-WmtGitVfsFlavorMetadata -Publisher $publisher) {
+            $state.IsVfs = $true
+            $state.DetectedBy = 'registry-publisher'
+            $state.Publisher = $publisher
+            $state.DisplayVersion = $displayVersion
+            return $state
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($installLocation)) {
+            foreach ($relativePath in @('cmd\git.exe', 'bin\git.exe')) {
+                try {
+                    $candidate = Join-Path $installLocation $relativePath
+                    if (-not $registryGitExecutables.Contains($candidate)) {
+                        [void]$registryGitExecutables.Add($candidate)
+                    }
+                }
+                catch {}
+            }
+        }
+    }
+
+    $versionCandidates = New-Object System.Collections.Generic.List[string]
+    $detectionSource = ""
+    if ($foundRegistryEntry) {
+        # The ARP registration identifies the Git installation WinGet is
+        # trying to upgrade. Do not let a different portable Git on PATH
+        # change the decision for the registered Git installation.
+        $detectionSource = 'registry-version'
+        foreach ($candidate in $registryGitExecutables) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                [void]$versionCandidates.Add($candidate)
+            }
+        }
+        if ($versionCandidates.Count -eq 0) { return $state }
+    }
+    else {
+        $detectionSource = 'path-version'
+        $resolvedPath = ([string]$GitExecutablePath).Trim()
+        if ([string]::IsNullOrWhiteSpace($resolvedPath)) {
+            try {
+                $gitCommand = Get-Command git.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+                if (-not $gitCommand) { $gitCommand = Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1 }
+                if ($gitCommand -and $gitCommand.Source) { $resolvedPath = [string]$gitCommand.Source }
+            }
+            catch {}
+        }
+        if (-not [string]::IsNullOrWhiteSpace($resolvedPath)) {
+            [void]$versionCandidates.Add($resolvedPath)
+        }
+    }
+
+    foreach ($candidate in $versionCandidates) {
+        $versionOutput = Get-WmtGitVersionOutput -GitExecutablePath $candidate
+        if ([string]::IsNullOrWhiteSpace($versionOutput)) { continue }
+        $state.VersionOutput = $versionOutput
+        $state.GitExecutablePath = $candidate
+        if (Test-WmtGitVfsFlavorMetadata -VersionOutput $versionOutput) {
+            $state.IsVfs = $true
+            $state.DetectedBy = $detectionSource
+            return $state
+        }
+    }
+
+    return $state
+}
+
+function Get-WmtWingetGitVfsMisidentificationMessage {
+    param(
+        [string]$ActionName = "",
+        [string]$Source = "",
+        [string]$Id = "",
+        [bool]$VfsFlavorInstalled = $false
+    )
+
+    if (-not [bool]$VfsFlavorInstalled) { return "" }
+    if (-not ([string]$ActionName).Trim().Equals('Update', [System.StringComparison]::OrdinalIgnoreCase)) { return "" }
+    if (-not ([string]$Source).Trim().Equals('winget', [System.StringComparison]::OrdinalIgnoreCase)) { return "" }
+    if (-not ([string]$Id).Trim().Equals('Git.Git', [System.StringComparison]::OrdinalIgnoreCase)) { return "" }
+    return "WinGet misidentifies the installed Microsoft.Git (VFS for Git flavor) as Git.Git; skipping the non-applicable Git.Git update."
+}
 '@
 
 Invoke-Expression $script:WmtSteamCommonHelpers
@@ -72937,11 +73120,22 @@ exit /b %WMT_EXIT%
                     $userCmd = if ($wingetRetryInstallerLogPath) { "$wingetUserCmdWithoutInstallerLog --log `"$wingetRetryInstallerLogPath`"" } else { $wingetUserCmdWithoutInstallerLog }
                 }
                 if ($act -eq "Update") {
-                    $wingetArgsWithoutInstallerLog = "upgrade --id `"$id`"$includeUnknownFlag $packageFlags"
-                    $wingetUserCmdWithoutInstallerLog = "winget upgrade --id `"$id`"$includeUnknownFlag $packageUserFlags"
-                    $wingetArgs = if ($wingetInstallerLogPath) { "$wingetArgsWithoutInstallerLog --log `"$wingetInstallerLogPath`"" } else { $wingetArgsWithoutInstallerLog }
-                    $cmd = "winget $wingetArgs"
-                    $userCmd = if ($wingetRetryInstallerLogPath) { "$wingetUserCmdWithoutInstallerLog --log `"$wingetRetryInstallerLogPath`"" } else { $wingetUserCmdWithoutInstallerLog }
+                    $gitVfsSkipReason = ""
+                    if ([string]::Equals($id.Trim(), "Git.Git", [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $vfsFlavorInstalled = $false
+                        try { $vfsFlavorInstalled = [bool](Get-WmtGitForWindowsVfsFlavorState).IsVfs } catch {}
+                        $gitVfsSkipReason = Get-WmtWingetGitVfsMisidentificationMessage -ActionName $act -Source $src -Id $id -VfsFlavorInstalled $vfsFlavorInstalled
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($gitVfsSkipReason)) {
+                        $skipReason = $gitVfsSkipReason
+                    }
+                    else {
+                        $wingetArgsWithoutInstallerLog = "upgrade --id `"$id`"$includeUnknownFlag $packageFlags"
+                        $wingetUserCmdWithoutInstallerLog = "winget upgrade --id `"$id`"$includeUnknownFlag $packageUserFlags"
+                        $wingetArgs = if ($wingetInstallerLogPath) { "$wingetArgsWithoutInstallerLog --log `"$wingetInstallerLogPath`"" } else { $wingetArgsWithoutInstallerLog }
+                        $cmd = "winget $wingetArgs"
+                        $userCmd = if ($wingetRetryInstallerLogPath) { "$wingetUserCmdWithoutInstallerLog --log `"$wingetRetryInstallerLogPath`"" } else { $wingetUserCmdWithoutInstallerLog }
+                    }
                 }
                 if ($act -eq "Uninstall") {
                     $wingetArgs = "uninstall --id `"$id`" $baseFlags"
@@ -80720,6 +80914,8 @@ $btnWingetScan.Add_Click({
                     if (-not [string]::IsNullOrWhiteSpace($out)) {
                         $lines = $out -split "`r`n"
                         $wingetColumns = $null
+                        $gitVfsFlavorChecked = $false
+                        $gitVfsFlavorInstalled = $false
                         foreach ($line in $lines) {
                             $line = $line.Trim()
                             if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -80739,6 +80935,26 @@ $btnWingetScan.Add_Click({
                             }
                             if (-not $row -or (Test-Ignored $row.Name $row.Id)) { continue }
                             if ($row.Version -match "^(?i)(unknown|inconnu)$") { $row.Version = "?" }
+
+                            # WinGet matches the Microsoft.Git installation to the
+                            # Git.Git manifest (winget-cli#4917), so it offers the
+                            # standard Git for Windows package as an update. The
+                            # standard installer refuses to switch away from the
+                            # VFS for Git flavor when its prompt is suppressed,
+                            # producing HRESULT 0x8a150006. Suppress that row only
+                            # when the installed Git is actually the VFS flavor.
+                            if ([string]::Equals(([string]$row.Id).Trim(), "Git.Git", [System.StringComparison]::OrdinalIgnoreCase)) {
+                                if (-not $gitVfsFlavorChecked) {
+                                    $gitVfsFlavorChecked = $true
+                                    try { $gitVfsFlavorInstalled = [bool](Get-WmtGitForWindowsVfsFlavorState).IsVfs } catch { $gitVfsFlavorInstalled = $false }
+                                }
+                                $gitVfsMessage = Get-WmtWingetGitVfsMisidentificationMessage -ActionName "Update" -Source ([string]$row.Source) -Id ([string]$row.Id) -VfsFlavorInstalled $gitVfsFlavorInstalled
+                                if (-not [string]::IsNullOrWhiteSpace($gitVfsMessage)) {
+                                    Write-Output "LOG:[Winget] $gitVfsMessage"
+                                    continue
+                                }
+                            }
+
                             $row
                         }
                     }

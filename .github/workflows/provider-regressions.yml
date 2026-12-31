@@ -1556,6 +1556,337 @@ jobs:
 
           Write-Host 'PASS: npm prefix errors, visible provider names, Microsoft Store Update All failures, and cross-provider duplicate rows are handled correctly.'
 
+      - name: Test Git VFS flavor update suppression
+        shell: powershell
+        run: |
+          # WinGet misidentifies Microsoft.Git (VFS for Git flavor) as Git.Git
+          # (winget-cli#4917). WMT must suppress that non-applicable update row
+          # and skip a stale Git.Git action instead of running the standard
+          # Git for Windows installer and failing with 0x8a150006.
+          $ErrorActionPreference = 'Stop'
+          $repoRoot = (Get-Location).Path
+          $sourcePath = Join-Path $repoRoot 'WMT-GUI.ps1'
+          $source = [System.IO.File]::ReadAllText($sourcePath)
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors -and $parseErrors.Count -gt 0) {
+              throw ('Parse failed: ' + (($parseErrors | ForEach-Object { $_.Message }) -join '; '))
+          }
+
+          function Assert-True([bool]$Condition, [string]$Message) {
+              if (-not $Condition) { throw $Message }
+          }
+
+          function Get-WmtFunctionSource([string]$Name) {
+              $functionAst = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq $Name
+                  }, $true)
+              if (-not $functionAst) { throw "Missing function $Name" }
+              return $functionAst.Extent.Text
+          }
+
+          function Get-WmtWorkerBlock([string]$Marker) {
+              $blocks = @($ast.FindAll({
+                          param($node)
+                          $node -is [System.Management.Automation.Language.ScriptBlockExpressionAst]
+                      }, $true))
+              $matchedBlocks = @($blocks | Where-Object { $_.Extent.Text.Contains($Marker) } | Sort-Object { $_.Extent.Text.Length })
+              if ($matchedBlocks.Count -eq 0) { throw "Missing worker block $Marker" }
+              $text = $matchedBlocks[0].Extent.Text.Trim()
+              if ($text.StartsWith('{') -and $text.EndsWith('}')) { $text = $text.Substring(1, $text.Length - 2) }
+              return [scriptblock]::Create($text)
+          }
+
+          $commonHelpersAssignment = $ast.Find({
+                  param($candidate)
+                  $candidate -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $candidate.Left.Extent.Text -eq '$script:WmtWingetCommonHelpers'
+              }, $true)
+          Assert-True ($null -ne $commonHelpersAssignment) 'The shared WinGet helper block is missing.'
+          Invoke-Expression $commonHelpersAssignment.Extent.Text
+          Invoke-Expression $script:WmtWingetCommonHelpers
+          Invoke-Expression (Get-WmtFunctionSource 'New-WmtProviderScanStatus')
+
+          # Publisher and git --version metadata detection.
+          Assert-True (Test-WmtGitVfsFlavorMetadata -Publisher 'The Git Client Team at Microsoft') 'The Microsoft.Git publisher was not detected as the VFS flavor.'
+          Assert-True (Test-WmtGitVfsFlavorMetadata -VersionOutput 'git version 2.56.1.vfs.0.1') 'The .vfs. git version was not detected as the VFS flavor.'
+          Assert-True (-not (Test-WmtGitVfsFlavorMetadata -Publisher 'The Git Development Community')) 'A standard Git for Windows publisher was misidentified as the VFS flavor.'
+          Assert-True (-not (Test-WmtGitVfsFlavorMetadata -VersionOutput 'git version 2.56.1.windows.2')) 'A standard Git for Windows version was misidentified as the VFS flavor.'
+          Assert-True (-not (Test-WmtGitVfsFlavorMetadata)) 'Empty Git metadata was misidentified as the VFS flavor.'
+
+          $gitVfsMessage = Get-WmtWingetGitVfsMisidentificationMessage -ActionName 'Update' -Source 'winget' -Id 'Git.Git' -VfsFlavorInstalled $true
+          Assert-True ($gitVfsMessage -match 'Microsoft\.Git' -and $gitVfsMessage -match 'Git\.Git') 'The Git VFS suppression message did not explain the misidentification.'
+          Assert-True ([string]::IsNullOrWhiteSpace((Get-WmtWingetGitVfsMisidentificationMessage -ActionName 'Install' -Source 'winget' -Id 'Git.Git' -VfsFlavorInstalled $true))) 'A Git install action was suppressed as a non-applicable update.'
+          Assert-True ([string]::IsNullOrWhiteSpace((Get-WmtWingetGitVfsMisidentificationMessage -ActionName 'Update' -Source 'winget' -Id 'Git.Git' -VfsFlavorInstalled $false))) 'A real standard Git update was suppressed.'
+          Assert-True ([string]::IsNullOrWhiteSpace((Get-WmtWingetGitVfsMisidentificationMessage -ActionName 'Update' -Source 'winget' -Id 'Microsoft.Git' -VfsFlavorInstalled $true))) 'An unrelated WinGet package update was suppressed.'
+
+          # Registry probe: the Microsoft publisher marks the VFS flavor, while
+          # the standard publisher must remain a normal Git update.
+          $registryFixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-fake-git-registry-' + [Guid]::NewGuid().ToString('N'))
+          $registryFixtureCmd = Join-Path $registryFixtureRoot 'cmd'
+          [void][System.IO.Directory]::CreateDirectory($registryFixtureCmd)
+          [System.IO.File]::WriteAllText(
+              (Join-Path $registryFixtureCmd 'git.exe'),
+              'fixture',
+              [System.Text.UTF8Encoding]::new($false)
+          )
+          $script:WmtFixtureGitPublisher = 'The Git Client Team at Microsoft'
+          $script:WmtFixtureGitDisplayVersion = '2.56.1.0.1'
+          $script:WmtFixtureGitInstallLocation = ''
+          $script:WmtFixtureGitVersionOutput = 'git version 2.56.1.vfs.0.1'
+          function Get-ItemProperty {
+              param([string]$LiteralPath, $ErrorAction)
+              if ($null -ne $script:WmtFixtureGitPublisher -and
+                  $LiteralPath -eq 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Git_is1') {
+                  return [pscustomobject]@{
+                      Publisher       = $script:WmtFixtureGitPublisher
+                      DisplayVersion  = $script:WmtFixtureGitDisplayVersion
+                      InstallLocation = $script:WmtFixtureGitInstallLocation
+                  }
+              }
+              throw 'missing fixture registry key'
+          }
+          function Get-Command {
+              param([string]$Name, $ErrorAction)
+              if ($Name -in @('git.exe', 'git')) { return [pscustomobject]@{ Source = 'C:\Fixture\Git\cmd\git.exe' } }
+              return $null
+          }
+          function Get-WmtGitVersionOutput {
+              param([string]$GitExecutablePath = "")
+              return [string]$script:WmtFixtureGitVersionOutput
+          }
+          try {
+              $vfsState = Get-WmtGitForWindowsVfsFlavorState
+              Assert-True ([bool]$vfsState.IsVfs -and [string]$vfsState.DetectedBy -eq 'registry-publisher') 'The VFS registry publisher did not mark the installed Git as the VFS flavor.'
+
+              $script:WmtFixtureGitPublisher = 'The Git Development Community'
+              $script:WmtFixtureGitDisplayVersion = '2.56.1.2'
+              $standardState = Get-WmtGitForWindowsVfsFlavorState
+              Assert-True (-not [bool]$standardState.IsVfs) 'The standard Git registry publisher was misidentified as the VFS flavor.'
+
+              # An unrecognized publisher still resolves the registered Git
+              # executable's --version output before allowing an update.
+              $script:WmtFixtureGitInstallLocation = $registryFixtureRoot
+              $registryVfsState = Get-WmtGitForWindowsVfsFlavorState
+              Assert-True ([bool]$registryVfsState.IsVfs -and [string]$registryVfsState.DetectedBy -eq 'registry-version' -and [string]$registryVfsState.GitExecutablePath -eq (Join-Path $registryFixtureCmd 'git.exe')) 'The registered Git executable --version fallback did not detect the VFS flavor.'
+
+              # A genuine Git for Windows registration and .windows. version
+              # output must remain a normal, updateable package.
+              $script:WmtFixtureGitVersionOutput = 'git version 2.56.1.windows.2'
+              $registryStandardState = Get-WmtGitForWindowsVfsFlavorState
+              Assert-True (-not [bool]$registryStandardState.IsVfs -and [string]$registryStandardState.VersionOutput -eq 'git version 2.56.1.windows.2') 'A genuine Git for Windows installation was misidentified as the VFS flavor.'
+
+              # No Git ARP registration: fall back to git --version from PATH.
+              $script:WmtFixtureGitPublisher = $null
+              $script:WmtFixtureGitInstallLocation = ''
+              $script:WmtFixtureGitVersionOutput = 'git version 2.56.1.vfs.0.1'
+              $pathVfsState = Get-WmtGitForWindowsVfsFlavorState
+              Assert-True ([bool]$pathVfsState.IsVfs -and [string]$pathVfsState.DetectedBy -eq 'path-version' -and [string]$pathVfsState.VersionOutput -match '\.vfs\.') 'The PATH git --version fallback did not detect the VFS flavor.'
+
+              $script:WmtFixtureGitVersionOutput = 'git version 2.56.1.windows.2'
+              $pathStandardState = Get-WmtGitForWindowsVfsFlavorState
+              Assert-True (-not [bool]$pathStandardState.IsVfs) 'The PATH git --version fallback misidentified standard Git as the VFS flavor.'
+          }
+          finally {
+              Remove-Item -LiteralPath 'Function:\Get-ItemProperty' -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath 'Function:\Get-Command' -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath 'Function:\Get-WmtGitVersionOutput' -Force -ErrorAction SilentlyContinue
+              Remove-Item Variable:\WmtFixtureGitPublisher -ErrorAction SilentlyContinue
+              Remove-Item Variable:\WmtFixtureGitDisplayVersion -ErrorAction SilentlyContinue
+              Remove-Item Variable:\WmtFixtureGitInstallLocation -ErrorAction SilentlyContinue
+              Remove-Item Variable:\WmtFixtureGitVersionOutput -ErrorAction SilentlyContinue
+              try { Remove-Item -LiteralPath $registryFixtureRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+          }
+
+          # The standard WinGet action worker must use the same guard for a
+          # stale Git.Git update row instead of launching the installer.
+          $actionWorkerAssignment = $ast.Find({
+                  param($candidate)
+                  $candidate -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $candidate.Left.Extent.Text -eq '$wingetWorkerScript'
+              }, $true)
+          Assert-True ($null -ne $actionWorkerAssignment) 'The WinGet action worker is missing.'
+          $actionWorkerText = $actionWorkerAssignment.Right.Extent.Text
+          Assert-True ($actionWorkerText -match 'Get-WmtGitForWindowsVfsFlavorState') 'The WinGet action worker does not detect the Microsoft.Git VFS flavor.'
+          Assert-True ($actionWorkerText -match 'Get-WmtWingetGitVfsMisidentificationMessage') 'The WinGet action worker does not skip a stale Git.Git update row.'
+
+          # Execute the production WinGet action worker against stubbed
+          # dispatch. A stale Git.Git update must be skipped when the VFS
+          # flavor is installed, while a standard Git update still runs.
+          $actionWorkerLiteralText = [string]$actionWorkerAssignment.Right.Expression.Extent.Text
+          $actionWorkerBodyText = $actionWorkerLiteralText.Substring(1, $actionWorkerLiteralText.Length - 2)
+          # Keep the production runners available for source-level checks, but
+          # observe the worker's actual dispatch arguments in this test.
+          $actionWorkerBodyText = $actionWorkerBodyText.Replace('function Invoke-VisibleCmd {', 'function Invoke-VisibleCmdProduction {')
+          $actionWorkerBodyText = $actionWorkerBodyText.Replace('function Invoke-WingetLive {', 'function Invoke-WingetLiveProduction {')
+          $actionWorkerScript = [ScriptBlock]::Create($actionWorkerBodyText)
+
+          $script:WmtGitActionVisibleCalls = New-Object System.Collections.Generic.List[object]
+          $script:WmtGitActionLiveCalls = New-Object System.Collections.Generic.List[object]
+          function Invoke-VisibleCmd {
+              param(
+                  [string]$command,
+                  [string]$title,
+                  [int]$HoldSeconds = 0,
+                  [int]$TimeoutSeconds = 7200,
+                  [string]$TranscriptPath = ''
+              )
+              $script:WmtGitActionVisibleCalls.Add([pscustomobject]@{
+                      Command = [string]$command
+                      Title   = [string]$title
+                  })
+              return [pscustomobject]@{ ExitCode = 0; TimedOut = $false }
+          }
+          function Invoke-WingetLive {
+              param(
+                  [string]$Command,
+                  [string]$TranscriptPath = ''
+              )
+              $script:WmtGitActionLiveCalls.Add([string]$Command)
+              return [pscustomobject]@{ ExitCode = 0; TimedOut = $false }
+          }
+
+          $gitActionItem = [pscustomobject]@{
+              Source                  = 'winget'
+              Name                    = 'Git'
+              Id                      = 'Git.Git'
+              Version                 = '2.56.1.0.1'
+              Available               = '2.56.1.2'
+              ProviderLogFilesEnabled = $false
+              ProviderHeadlessEnabled = $false
+              WmtActionIndex          = 1
+          }
+          $gitActionWorkerArgs = @{
+              Items                      = @($gitActionItem)
+              TotalItems                 = 1
+              ProviderKey                = 'winget'
+              ActionName                 = 'Update'
+              CmdTemplate                = ''
+              TempPath                   = [System.IO.Path]::GetTempPath()
+              PackageInstallLogRoot     = [System.IO.Path]::GetTempPath()
+              WingetIncludeUnknown       = $false
+              SilentUpdateInstallEnabled = $false
+              PythonExePath              = ''
+              LegendaryExePath          = ''
+              GogdlExePath               = ''
+              GogdlAuthConfigPath        = ''
+              WmtProcessPath             = ''
+              WmtIsCompiledExe           = $false
+              WmtWingetPackageId         = ''
+              WmtWingetExeName           = ''
+              WmtWingetCommandExeName    = ''
+          }
+          $script:WmtFixtureVfsDetected = $true
+          function Get-WmtGitForWindowsVfsFlavorState {
+              param([string]$GitExecutablePath = "")
+              return [pscustomobject]@{ IsVfs = [bool]$script:WmtFixtureVfsDetected; DetectedBy = 'fixture' }
+          }
+          function Invoke-WmtGitActionWorker([bool]$VfsFlavorInstalled) {
+              $script:WmtFixtureVfsDetected = $VfsFlavorInstalled
+              $queue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+              & $actionWorkerScript $gitActionWorkerArgs $queue
+              $lines = New-Object System.Collections.Generic.List[string]
+              $line = $null
+              while ($queue.TryDequeue([ref]$line)) { $lines.Add([string]$line) }
+              return @($lines.ToArray())
+          }
+          try {
+              $script:WmtGitActionVisibleCalls.Clear()
+              $script:WmtGitActionLiveCalls.Clear()
+              $gitSuppressedOutput = @(Invoke-WmtGitActionWorker $true)
+              $gitSuppressedText = $gitSuppressedOutput -join "`n"
+              Assert-True ($gitSuppressedText -match 'RESULT:1:SKIPPED:Git') 'A stale Git.Git update was not skipped for a VFS-flavor installation.'
+              Assert-True ($gitSuppressedText -match 'SKIPPED: Git - WinGet misidentifies the installed Microsoft\.Git') 'The stale Git.Git skip did not explain the Microsoft.Git misidentification.'
+              Assert-True ($script:WmtGitActionVisibleCalls.Count -eq 0 -and $script:WmtGitActionLiveCalls.Count -eq 0) 'The skipped Git.Git update still dispatched a WinGet command.'
+              Assert-True ($gitSuppressedText -notmatch 'Starting:') 'The skipped Git.Git update still entered command execution.'
+
+              $script:WmtGitActionVisibleCalls.Clear()
+              $script:WmtGitActionLiveCalls.Clear()
+              $gitNormalOutput = @(Invoke-WmtGitActionWorker $false)
+              $gitNormalText = $gitNormalOutput -join "`n"
+              Assert-True ($script:WmtGitActionVisibleCalls.Count -eq 1) 'A standard Git update was not dispatched after skipping VFS mode.'
+              Assert-True ([string]$script:WmtGitActionVisibleCalls[0].Command -match 'winget upgrade --id "Git\.Git"') 'The standard Git update did not launch the normal WinGet upgrade command.'
+              Assert-True ($gitNormalText -match 'RESULT:1:SUCCESS:Git') 'The standard Git update did not complete successfully in the action worker.'
+          }
+          finally {
+              Remove-Item -LiteralPath 'Function:\Get-WmtGitForWindowsVfsFlavorState' -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath 'Function:\Invoke-VisibleCmd' -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath 'Function:\Invoke-WingetLive' -Force -ErrorAction SilentlyContinue
+              Remove-Item Variable:\WmtFixtureVfsDetected -ErrorAction SilentlyContinue
+              Remove-Item Variable:\WmtGitActionVisibleCalls -ErrorAction SilentlyContinue
+              Remove-Item Variable:\WmtGitActionLiveCalls -ErrorAction SilentlyContinue
+          }
+
+          # Run the real WinGet scan worker against a fake winget.exe.
+          $fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-fake-winget-git-' + [Guid]::NewGuid().ToString('N'))
+          [void][System.IO.Directory]::CreateDirectory($fixtureRoot)
+          $oldPath = $env:PATH
+          try {
+              $fakeSourcePath = Join-Path $fixtureRoot 'FakeWinget.cs'
+              $fakeExePath = Join-Path $fixtureRoot 'winget.exe'
+              $fakeSourceLines = @(
+                  'using System;',
+                  'class FakeWinget',
+                  '{',
+                  '    static int Main(string[] args)',
+                  '    {',
+                  '        string joined = string.Join(" ", args);',
+                  '        if (joined.IndexOf("list --upgrade-available", StringComparison.OrdinalIgnoreCase) < 0) return 0;',
+                  '        Console.WriteLine("{0,-12}{1,-22}{2,-16}{3,-16}{4}", "Name", "Id", "Version", "Available", "Source");',
+                  '        Console.WriteLine("{0,-12}{1,-22}{2,-16}{3,-16}{4}", "----", "--", "-------", "---------", "------");',
+                  '        Console.WriteLine("{0,-12}{1,-22}{2,-16}{3,-16}{4}", "Git", "Git.Git", "2.56.1.0.1", "2.56.1.2", "winget");',
+                  '        Console.WriteLine("{0,-12}{1,-22}{2,-16}{3,-16}{4}", "Acme App", "Acme.App", "1.0", "2.0", "winget");',
+                  '        return 0;',
+                  '    }',
+                  '}'
+              )
+              [System.IO.File]::WriteAllText($fakeSourcePath, ($fakeSourceLines -join "`r`n"), [System.Text.UTF8Encoding]::new($false))
+              $cscPath = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+              Assert-True (Test-Path -LiteralPath $cscPath -PathType Leaf) 'The .NET Framework C# compiler was not found.'
+              & $cscPath '/nologo' "/out:$fakeExePath" $fakeSourcePath
+              Assert-True ($LASTEXITCODE -eq 0) 'The fake winget compiler failed.'
+
+              $env:PATH = $fixtureRoot + ';' + $oldPath
+              $wingetWorkerBlock = Get-WmtWorkerBlock 'source preflight already completed; starting scan...'
+              $script:WmtFixtureVfsDetected = $true
+              function Get-WmtGitForWindowsVfsFlavorState {
+                  param([string]$GitExecutablePath = "")
+                  return [pscustomobject]@{ IsVfs = [bool]$script:WmtFixtureVfsDetected; DetectedBy = 'fixture' }
+              }
+              try {
+                  $suppressedOutput = @(& $wingetWorkerBlock 'winget' @() $false)
+                  $suppressedRows = @($suppressedOutput | Where-Object {
+                          $_ -is [pscustomobject] -and $_.PSObject.Properties['Source'] -and [string]$_.Source -eq 'winget'
+                      })
+                  $suppressedLogs = @($suppressedOutput | Where-Object { $_ -is [string] })
+                  Assert-True (@($suppressedRows | Where-Object { [string]$_.Id -eq 'Git.Git' }).Count -eq 0) 'The WinGet scan worker kept the bogus Git.Git update for a VFS-flavor installation.'
+                  Assert-True (@($suppressedRows | Where-Object { [string]$_.Id -eq 'Acme.App' }).Count -eq 1) 'The WinGet scan worker dropped an unrelated update while suppressing Git.Git.'
+                  Assert-True (@($suppressedLogs | Where-Object { $_ -match 'Microsoft\.Git' -and $_ -match 'Git\.Git' }).Count -ge 1) 'The WinGet scan worker did not log why Git.Git was suppressed.'
+                  Assert-True (@($suppressedLogs | Where-Object { $_ -match 'exited with code|check failed' }).Count -eq 0) 'The fake WinGet scan worker reported a scan failure.'
+
+                  $script:WmtFixtureVfsDetected = $false
+                  $normalOutput = @(& $wingetWorkerBlock 'winget' @() $false)
+                  $normalRows = @($normalOutput | Where-Object {
+                          $_ -is [pscustomobject] -and $_.PSObject.Properties['Source'] -and [string]$_.Source -eq 'winget'
+                      })
+                  Assert-True (@($normalRows | Where-Object { [string]$_.Id -eq 'Git.Git' }).Count -eq 1) 'The WinGet scan worker suppressed a real standard Git update.'
+                  Assert-True (@($normalRows | Where-Object { [string]$_.Id -eq 'Acme.App' }).Count -eq 1) 'The WinGet scan worker dropped an unrelated update in standard Git mode.'
+                  Assert-True (@($normalOutput | Where-Object { $_ -is [string] -and $_ -match 'Microsoft\.Git' }).Count -eq 0) 'The WinGet scan worker logged a VFS suppression for standard Git.'
+              }
+              finally {
+                  Remove-Item Variable:\WmtFixtureVfsDetected -ErrorAction SilentlyContinue
+              }
+          }
+          finally {
+              $env:PATH = $oldPath
+              try { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+          }
+
+          Write-Host 'PASS: Microsoft.Git VFS-flavor detection suppresses the bogus Git.Git update scan row and action.'
+
       - name: Test running-application update preflight
         shell: powershell
         run: |
