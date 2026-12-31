@@ -268,10 +268,15 @@ $minifiedInput = Remove-WmtCommentsFromScript -Path $resolvedInput
 $stagingOutput = Join-Path $outputDirectory (
     "{0}.build-{1}.exe" -f [System.IO.Path]::GetFileNameWithoutExtension($resolvedOutput), [System.Guid]::NewGuid().ToString("N")
 )
-# PS2EXE writes the -LongPaths configuration beside the staged EXE, so it must
-# be renamed along with the executable or the final EXE loses its config.
+# PS2EXE writes the .NET long-path switches to <exe>.config. The manifest
+# alone is not enough for .NET Framework to accept paths over 260, so the
+# config must stay beside the EXE and ship with releases.
 $stagingConfig = $stagingOutput + ".config"
 $resolvedConfig = $resolvedOutput + ".config"
+# File.Replace renames a running destination to <name>~RF<id>.TMP because the
+# mapped image cannot be deleted. Windows leaves that artifact behind even
+# after the process exits, so each build retries the cleanup.
+$replaceArtifactPattern = "{0}~RF*.TMP" -f [System.IO.Path]::GetFileName($resolvedOutput)
 
 try {
     $invokeArguments = @{
@@ -309,6 +314,16 @@ try {
         throw "Build produced an empty EXE: $stagingOutput"
     }
 
+    if (-not (Test-Path -LiteralPath $stagingConfig -PathType Leaf)) {
+        throw "PS2EXE did not generate the long-path config file: $stagingConfig"
+    }
+
+    $stagingConfigText = Get-Content -LiteralPath $stagingConfig -Raw
+    if ($stagingConfigText -notmatch 'Switch\.System\.IO\.UseLegacyPathHandling=false' -or
+        $stagingConfigText -notmatch 'Switch\.System\.IO\.BlockLongPaths=false') {
+        throw "PS2EXE generated a config without the long-path AppContext switches: $stagingConfig"
+    }
+
     $stagedVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($stagingOutput).FileVersion
     if ($stagedVersion -ne $fileVersion) {
         throw "Build produced file version '$stagedVersion'; expected '$fileVersion'."
@@ -324,8 +339,16 @@ try {
         Move-Item -LiteralPath $stagingOutput -Destination $resolvedOutput
     }
 
-    if (Test-Path -LiteralPath $stagingConfig -PathType Leaf) {
-        Move-Item -LiteralPath $stagingConfig -Destination $resolvedConfig -Force
+    # Install the config produced for this build. Move-Item -Force replaces a
+    # config left by an older build instead of leaving the two out of sync.
+    Move-Item -LiteralPath $stagingConfig -Destination $resolvedConfig -Force
+
+    # Remove a WMT.ico sidecar left by an older build. The icon is embedded in
+    # the EXE and is not shipped next to it.
+    $resolvedSidecarIcon = Join-Path $outputDirectory ([System.IO.Path]::GetFileName($resolvedIcon))
+    if (-not $resolvedSidecarIcon.Equals($resolvedIcon, [System.StringComparison]::OrdinalIgnoreCase) -and
+        (Test-Path -LiteralPath $resolvedSidecarIcon -PathType Leaf)) {
+        Remove-Item -LiteralPath $resolvedSidecarIcon -Force
     }
 
     Write-Host "Built: $resolvedOutput"
@@ -337,6 +360,18 @@ finally {
 
     if (Test-Path -LiteralPath $stagingConfig -PathType Leaf) {
         Remove-Item -LiteralPath $stagingConfig -Force
+    }
+
+    # Remove ReplaceFile artifacts left when the previous EXE was running.
+    # If the old process still holds the image, leave the file for the next
+    # build instead of failing this one.
+    foreach ($artifact in @(Get-ChildItem -LiteralPath $outputDirectory -Filter $replaceArtifactPattern -File -ErrorAction SilentlyContinue)) {
+        try {
+            Remove-Item -LiteralPath $artifact.FullName -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Could not remove replace artifact '$($artifact.FullName)': $($_.Exception.Message) The next build will retry."
+        }
     }
 
     if ($minifiedInput -ne $resolvedInput -and (Test-Path -LiteralPath $minifiedInput -PathType Leaf)) {

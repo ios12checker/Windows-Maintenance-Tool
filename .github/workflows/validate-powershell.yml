@@ -80,6 +80,43 @@ jobs:
               throw "PowerShell syntax validation failed."
           }
 
+      - name: Smoke test XAML nav structure
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = [IO.File]::ReadAllText((Resolve-Path '.\WMT-GUI.ps1').Path)
+
+          $navBtnRegex = [regex]'Style\s*=\s*"\{StaticResource NavBtn\}"[^>]*?\bTag\s*=\s*"(?<tag>[^"\s]+)"'
+          $tags = @($navBtnRegex.Matches($source) | ForEach-Object { $_.Groups['tag'].Value })
+          if ($tags.Count -eq 0) {
+              throw 'No navigation buttons with Style="{StaticResource NavBtn}" and Tag= were found in WMT-GUI.ps1.'
+          }
+          $missing = @()
+          foreach ($tag in $tags) {
+              if ($source -notmatch [regex]::Escape('Name="' + $tag + '"')) {
+                  $missing += $tag
+              }
+          }
+          if ($missing.Count -gt 0) {
+              throw "Navigation button Tag(s) have no matching panel Name: $($missing -join ', ')"
+          }
+
+          $corePanels = @(
+              'pnlUpdates', 'pnlTweaks', 'pnlHealth', 'pnlNetwork', 'pnlFirewall',
+              'pnlDrivers', 'pnlCleanup', 'pnlUtils', 'pnlMyDevice', 'pnlSupport'
+          )
+          foreach ($panel in $corePanels) {
+              if ($source -notmatch [regex]::Escape('Name="' + $panel + '"')) {
+                  throw "Core panel missing from WMT-GUI.ps1: Name='$panel'"
+              }
+          }
+
+          if ($source -notmatch '<StackPanel\s[^>]*?\bName\s*=\s*"pnlNavButtons"') {
+              throw 'The pnlNavButtons StackPanel was not found in WMT-GUI.ps1.'
+          }
+
+          Write-Host ('PASS: {0} navigation button Tag(s) resolve to panel Names; all core panels and the pnlNavButtons StackPanel exist.' -f $tags.Count)
+
       - name: Smoke test WinGet comparator-version rows
         shell: powershell
         run: |
@@ -534,7 +571,7 @@ jobs:
           $ast = [System.Management.Automation.Language.Parser]::ParseFile(
               (Resolve-Path '.\\WMT-GUI.ps1').Path, [ref]$tokens, [ref]$parseErrors)
           if ($parseErrors.Count -ne 0) { throw 'WMT must parse before search matching tests.' }
-          foreach ($name in @('ConvertTo-WmtQuickFindTokens', 'Get-WmtQuickFindMatchRank')) {
+          foreach ($name in @('Start-WmtQuickFindAccel', 'ConvertTo-WmtQuickFindTokens', 'Get-WmtQuickFindMatchRank')) {
               $functionAst = $ast.Find({
                   param($node)
                   $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -885,7 +922,7 @@ jobs:
           if ($ruleCache.Count -ne 1 -or -not $ruleCache.ContainsKey('latest-signature') -or $ruleCache.ContainsKey('new-signature')) {
               throw 'Cleaner rule cache grew beyond one source signature.'
           }
-          if ($source -match '\\$script:(?:CleanerMlRulesMemoryCache|Winapp2RulesMemoryCache|Winapp3RulesMemoryCache)\\[\\$memoryKey\\]\\s*=') {
+          if ($source -match '\\$script:(?:CleanerMlRulesMemoryCache|BleachBitRulesMemoryCache|Winapp2RulesMemoryCache|Winapp3RulesMemoryCache)\\[\\$memoryKey\\]\\s*=') {
               throw 'Cleaner rule memory cache once again retains unbounded historical signatures.'
           }
           Write-Host 'PASS: cleaner rule memory caches retain only the latest definition snapshot.'
@@ -2006,6 +2043,7 @@ jobs:
               'Get-WmtEffectiveProviderAutoUpdate',
               'Test-WmtAnyProviderAutoUpdateEnabled',
               'Get-WmtCanonicalProviderKey',
+              'Get-WmtProviderDisplayName',
               'Get-WmtProviderKeyForPackageSource',
               'Get-WingetListedUpdateItems',
               'ConvertTo-WmtUpdateAllActionItems',
@@ -2527,7 +2565,11 @@ jobs:
           $pnpmFixtureDir = Join-Path $env:RUNNER_TEMP ('wmt-pnpm-' + [Guid]::NewGuid().ToString('N'))
           [void][IO.Directory]::CreateDirectory($pnpmFixtureDir)
           $oldPnpmPath = $env:PATH
+          $oldPnpmCurrentDirectory = [Environment]::CurrentDirectory
           try {
+              [Environment]::CurrentDirectory = $pnpmFixtureDir
+              # The worker only scans a local project when a manifest exists.
+              '{"name":"wmt-pnpm-fixture","version":"1.0.0"}' | Set-Content -LiteralPath (Join-Path $pnpmFixtureDir 'package.json') -Encoding UTF8
               @'
           @echo off
           if "%~2"=="-g" (
@@ -2580,21 +2622,26 @@ jobs:
           }
           finally {
               $env:PATH = $oldPnpmPath
+              [Environment]::CurrentDirectory = $oldPnpmCurrentDirectory
               Remove-Item -LiteralPath $pnpmFixtureDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-          # A missing local manifest is a successful empty local pnpm scan, not
-          # a provider failure. A real global failure must retain its stderr.
+          # A missing local manifest is detected before pnpm runs, so the worker
+          # does not create package.json. A real global failure must retain its
+          # stderr.
           $pnpmFixtureDir = Join-Path $env:RUNNER_TEMP ('wmt-pnpm-' + [Guid]::NewGuid().ToString('N'))
           [void][IO.Directory]::CreateDirectory($pnpmFixtureDir)
           $oldPnpmPath = $env:PATH
+          $oldPnpmCurrentDirectory = [Environment]::CurrentDirectory
           try {
+              [Environment]::CurrentDirectory = $pnpmFixtureDir
               @'
           @echo off
           if "%~2"=="-g" (
             echo ERROR simulated global failure 1>&2
             exit /b 1
           )
+          echo {} > package.json
           echo ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND No package.json was found. 1>&2
           exit /b 1
           '@ | Set-Content -LiteralPath (Join-Path $pnpmFixtureDir 'pnpm.cmd') -Encoding Ascii
@@ -2607,19 +2654,26 @@ jobs:
                   @($pnpmWorkerOutput | Where-Object { [string]$_ -match 'Pnpm local scan skipped: no package manifest' }).Count -ne 1) {
                   throw 'The pnpm worker did not distinguish a missing local manifest from a real global command failure.'
               }
+              if (Test-Path -LiteralPath (Join-Path $pnpmFixtureDir 'package.json')) {
+                  throw 'The pnpm worker ran pnpm without a manifest and created package.json.'
+              }
           }
           finally {
               $env:PATH = $oldPnpmPath
+              [Environment]::CurrentDirectory = $oldPnpmCurrentDirectory
               Remove-Item -LiteralPath $pnpmFixtureDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
           # pnpm 10 writes the missing-manifest marker to stdout instead of
-          # stderr (leaving stderr empty). Both local and global scans must skip
-          # rather than report a provider failure.
+          # stderr (leaving stderr empty). The local scan must be skipped before
+          # pnpm runs, and the global marker must also skip rather than report a
+          # provider failure.
           $pnpmFixtureDir = Join-Path $env:RUNNER_TEMP ('wmt-pnpm-' + [Guid]::NewGuid().ToString('N'))
           [void][IO.Directory]::CreateDirectory($pnpmFixtureDir)
           $oldPnpmPath = $env:PATH
+          $oldPnpmCurrentDirectory = [Environment]::CurrentDirectory
           try {
+              [Environment]::CurrentDirectory = $pnpmFixtureDir
               @'
           @echo off
           echo ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND No package.json was found.
@@ -2636,6 +2690,7 @@ jobs:
           }
           finally {
               $env:PATH = $oldPnpmPath
+              [Environment]::CurrentDirectory = $oldPnpmCurrentDirectory
               Remove-Item -LiteralPath $pnpmFixtureDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
@@ -2720,6 +2775,10 @@ jobs:
           foreach ($name in @(
               'Get-WmtCanonicalProviderKey',
               'Get-WmtCustomCommandSourceKey',
+              'Get-WmtUpdateItemKey',
+              'Get-WmtUpdateSourceKey',
+              'Test-WmtUpdateCrossProviderDuplicate',
+              'Remove-WmtUpdateCrossProviderDuplicates',
               'Get-WmtCustomCommandEntrySourceKey',
               'Get-WmtCustomCommandManagerEntries',
               'Get-WmtCustomUpdateCommands',
@@ -2832,6 +2891,100 @@ jobs:
           }
           if ($script:WmtScanProviderFailures.ContainsKey('good')) {
               throw 'The successful provider was incorrectly marked as failed.'
+          }
+
+          # Cross-provider WinGet/Microsoft Store duplicates collapse to one
+          # visible row, preferring the exact WinGet package row.
+          $storeDuplicatePs = [System.Management.Automation.PowerShell]::Create()
+          [void]$storeDuplicatePs.AddScript({
+                  [pscustomobject]@{
+                      Source = 'msstore'
+                      Name = 'Windows Terminal'
+                      Id = '9N0DX20HK701'
+                      Version = '1.25.3131.0'
+                      Available = 'Update available'
+                  }
+              })
+          $storeDuplicateAsync = $storeDuplicatePs.BeginInvoke()
+          $storeDuplicateDeadline = [DateTime]::UtcNow.AddSeconds(5)
+          while (-not $storeDuplicateAsync.IsCompleted -and [DateTime]::UtcNow -lt $storeDuplicateDeadline) {
+              Start-Sleep -Milliseconds 10
+          }
+          Receive-WmtProviderScanWorker -Task ([pscustomobject]@{
+                  PowerShell = $storeDuplicatePs
+                  AsyncResult = $storeDuplicateAsync
+                  Name = 'msstore'
+              })
+          $wingetDuplicatePs = [System.Management.Automation.PowerShell]::Create()
+          [void]$wingetDuplicatePs.AddScript({
+                  [pscustomobject]@{
+                      Source = 'winget'
+                      Name = 'Windows Terminal'
+                      Id = 'Microsoft.WindowsTerminal'
+                      Version = '1.25.3131.0'
+                      Available = '1.25.3521.0'
+                  }
+              })
+          $wingetDuplicateAsync = $wingetDuplicatePs.BeginInvoke()
+          $wingetDuplicateDeadline = [DateTime]::UtcNow.AddSeconds(5)
+          while (-not $wingetDuplicateAsync.IsCompleted -and [DateTime]::UtcNow -lt $wingetDuplicateDeadline) {
+              Start-Sleep -Milliseconds 10
+          }
+          Receive-WmtProviderScanWorker -Task ([pscustomobject]@{
+                  PowerShell = $wingetDuplicatePs
+                  AsyncResult = $wingetDuplicateAsync
+                  Name = 'winget'
+              })
+          $terminalRows = @($lstWinget.Items | Where-Object { [string]$_.Name -eq 'Windows Terminal' })
+          if ($terminalRows.Count -ne 1 -or [string]$terminalRows[0].Source -ne 'winget' -or
+              [string]$terminalRows[0].Id -ne 'Microsoft.WindowsTerminal') {
+              throw 'A cross-provider WinGet/Microsoft Store duplicate was not collapsed to the WinGet row.'
+          }
+
+          # Reverse arrival order must produce the same single WinGet row.
+          $wingetFirstPs = [System.Management.Automation.PowerShell]::Create()
+          [void]$wingetFirstPs.AddScript({
+                  [pscustomobject]@{
+                      Source = 'winget'
+                      Name = 'Reverse Terminal'
+                      Id = 'Microsoft.ReverseTerminal'
+                      Version = '2.0.0'
+                      Available = '2.1.0'
+                  }
+              })
+          $wingetFirstAsync = $wingetFirstPs.BeginInvoke()
+          $wingetFirstDeadline = [DateTime]::UtcNow.AddSeconds(5)
+          while (-not $wingetFirstAsync.IsCompleted -and [DateTime]::UtcNow -lt $wingetFirstDeadline) {
+              Start-Sleep -Milliseconds 10
+          }
+          Receive-WmtProviderScanWorker -Task ([pscustomobject]@{
+                  PowerShell = $wingetFirstPs
+                  AsyncResult = $wingetFirstAsync
+                  Name = 'winget'
+              })
+          $storeSecondPs = [System.Management.Automation.PowerShell]::Create()
+          [void]$storeSecondPs.AddScript({
+                  [pscustomobject]@{
+                      Source = 'msstore'
+                      Name = 'Reverse Terminal'
+                      Id = ''
+                      Version = '2.0.0'
+                      Available = 'Update available'
+                  }
+              })
+          $storeSecondAsync = $storeSecondPs.BeginInvoke()
+          $storeSecondDeadline = [DateTime]::UtcNow.AddSeconds(5)
+          while (-not $storeSecondAsync.IsCompleted -and [DateTime]::UtcNow -lt $storeSecondDeadline) {
+              Start-Sleep -Milliseconds 10
+          }
+          Receive-WmtProviderScanWorker -Task ([pscustomobject]@{
+                  PowerShell = $storeSecondPs
+                  AsyncResult = $storeSecondAsync
+                  Name = 'msstore'
+              })
+          $reverseRows = @($lstWinget.Items | Where-Object { [string]$_.Name -eq 'Reverse Terminal' })
+          if ($reverseRows.Count -ne 1 -or [string]$reverseRows[0].Source -ne 'winget') {
+              throw 'A Store row arriving after its WinGet duplicate was not collapsed.'
           }
 
           # Canonical provider identity must not overwrite an operational source
@@ -4435,11 +4588,38 @@ jobs:
           foreach ($name in @('Invoke-WmtLegendaryLibraryJson', 'Invoke-WmtLegendaryInstalledData',
                   'Get-WmtLegendaryCachedLibrary', 'Merge-WmtLegendaryCachedDetails',
                   'Get-WmtLegendaryGameVersion', 'Test-WmtLegendaryUeAsset', 'Test-WmtLegendaryGameIsUe',
-                  'Set-WmtJsonCacheFile', 'New-WmtRunspaceInitialState', 'Start-WmtLibraryCacheBuilder', 'Get-WmtLibraryItemInstallDir')) {
+                  'Set-WmtJsonCacheFile', 'Get-WmtRunspaceHelperSignature', 'New-WmtRunspaceInitialState',
+                  'Start-WmtLibraryCacheBuilder', 'Get-WmtLibraryItemInstallDir')) {
               $fn = $ast.Find({ param($n)
                   $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
               }, $true)
               if ($fn) { Invoke-Expression $fn.Extent.Text }
+          }
+          # The PyPI cache-path helpers live in the shared PyPI helper block,
+          # not as top-level functions; load it the same way the GUI does.
+          # The scheduler calls these helpers from the main session, so guard
+          # that the block is actually loaded there and not only in runspaces.
+          $pypiLoader = $ast.Find({ param($n)
+              $n -is [System.Management.Automation.Language.CommandAst] -and
+              $n.Extent.Text -eq 'Invoke-Expression $script:WmtPypiCommonHelpers'
+          }, $true)
+          if (-not $pypiLoader) { throw 'The PyPI helper block is not loaded into the main session.' }
+          $pypiHelpers = $ast.Find({ param($n)
+              $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+              $n.Left.Extent.Text -eq '$script:WmtPypiCommonHelpers'
+          }, $true)
+          if (-not $pypiHelpers) { throw 'Missing $script:WmtPypiCommonHelpers' }
+          Invoke-Expression $pypiHelpers.Extent.Text
+          Invoke-Expression $script:WmtPypiCommonHelpers
+          # New-WmtRunspaceInitialState reads these lists to register the shared
+          # helpers, so load their declarations before any pooled worker starts.
+          foreach ($listName in @('$script:WmtRunspaceSharedHelperNames', '$script:WmtRunspaceOptionalHelperNames')) {
+              $listAst = $ast.Find({ param($n)
+                  $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $n.Left.Extent.Text -eq $listName
+              }, $true)
+              if (-not $listAst) { throw "Missing $listName" }
+              Invoke-Expression $listAst.Extent.Text
           }
           $builder = $ast.Find({ param($n)
               $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-WmtLibraryCacheBuilder'
@@ -4620,7 +4800,7 @@ jobs:
               function Unregister-WmtUiPollOperation { param($Name) }
               function Start-WmtLibraryScan { param([switch]$Silent) }
               function Register-WmtUiPollOperation {
-                  param($Name, $IntervalMs, $TestComplete, $OnComplete)
+                  param($Name, $IntervalMs, $TimeoutMs, $TestComplete, $OnComplete, $OnTimeout)
                   $script:testOnComplete = $OnComplete
               }
               function New-WmtPooledPowerShell {
@@ -4678,12 +4858,20 @@ jobs:
           $ast = [System.Management.Automation.Language.Parser]::ParseFile(
               (Join-Path $repoRoot 'WMT-GUI.ps1'), [ref]$tokens, [ref]$parseErrors)
           if ($parseErrors.Count) { throw ($parseErrors.Message -join '; ') }
-          foreach ($name in @('Get-WmtGogInstalledMap', 'New-WmtRunspaceInitialState', 'Test-WmtLegendaryUeAsset')) {
+          foreach ($name in @('Get-WmtGogInstalledMap', 'Get-WmtRunspaceHelperSignature', 'New-WmtRunspaceInitialState', 'Test-WmtLegendaryUeAsset')) {
               $fn = $ast.Find({ param($n)
                   $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
               }, $true)
               if (-not $fn) { throw "Missing helper: $name" }
               Invoke-Expression $fn.Extent.Text
+          }
+          foreach ($listName in @('$script:WmtRunspaceSharedHelperNames', '$script:WmtRunspaceOptionalHelperNames')) {
+              $listAst = $ast.Find({ param($n)
+                  $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                  $n.Left.Extent.Text -eq $listName
+              }, $true)
+              if (-not $listAst) { throw "Missing $listName" }
+              Invoke-Expression $listAst.Extent.Text
           }
 
           # Background workers must be able to resolve the GOG helper themselves.
@@ -4817,6 +5005,15 @@ jobs:
               throw "WMT-GUI.ps1 unexpectedly failed AST parsing in settings smoke test."
           }
 
+          foreach ($cacheHelperName in @('Get-WmtCompiledTypeCacheDirectory', 'Add-WmtCachedType')) {
+              $cacheHelperAst = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq $cacheHelperName
+                  }, $true)
+              if (-not $cacheHelperAst) { throw "Missing type cache helper: $cacheHelperName" }
+              Invoke-Expression $cacheHelperAst.Extent.Text
+          }
           $acceleratorStart = $source.IndexOf('# --- IGNORED UPDATE NAME ACCELERATOR ---', [System.StringComparison]::Ordinal)
           $acceleratorEnd = $source.IndexOf('$startupProc = $null', $acceleratorStart, [System.StringComparison]::Ordinal)
           if ($acceleratorStart -lt 0 -or $acceleratorEnd -le $acceleratorStart) {
@@ -4827,6 +5024,7 @@ jobs:
           $needed = @(
               "Get-WmtCanonicalProviderKey",
               "Get-WmtSettingsFileStamp",
+              "Read-WmtSettingsText",
               "Test-WmtSettingsMember",
               "Get-WmtSettingsMember",
               "ConvertTo-WmtSettingsBoolean",
@@ -5131,6 +5329,15 @@ jobs:
           # Load the production compiled accelerator so this regression test
           # exercises the same fast path used by the GUI, including JSON maps
           # represented as PSCustomObject values.
+          foreach ($cacheHelperName in @('Get-WmtCompiledTypeCacheDirectory', 'Add-WmtCachedType')) {
+              $cacheHelperAst = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq $cacheHelperName
+                  }, $true)
+              if (-not $cacheHelperAst) { throw "Missing type cache helper: $cacheHelperName" }
+              Invoke-Expression $cacheHelperAst.Extent.Text
+          }
           $acceleratorStart = $source.IndexOf('# --- IGNORED UPDATE NAME ACCELERATOR ---', [System.StringComparison]::Ordinal)
           $acceleratorEnd = $source.IndexOf('$startupProc = $null', $acceleratorStart, [System.StringComparison]::Ordinal)
           if ($acceleratorStart -lt 0 -or $acceleratorEnd -le $acceleratorStart) {
@@ -5166,6 +5373,7 @@ jobs:
               'Get-WmtSettingsMember',
               'Test-WmtSettingsMember',
               'Get-WmtSettingsMapMember',
+              'Read-WmtSettingsText',
               'Test-WmtIgnoredNamesAccelerator',
               'Get-WmtIgnoredPackageNamePairs',
               'ConvertTo-WmtIgnoredPackageNameMap',
@@ -5405,6 +5613,62 @@ jobs:
               throw 'Successful operation result/state was not preserved.'
           }
 
+          # Each operation must run in its own session scope. Before this
+          # regression test existed, AddScript ran every worker in the reused
+          # runspace's global scope. A typed parameter from one worker then
+          # leaked into later workers: param([string]$Operation) coerced the
+          # next worker's $operation loop variable to a string, so the ignore
+          # save silently applied no list/map operations.
+          $scopePool = [runspacefactory]::CreateRunspacePool(1, 1, ([System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()), $Host)
+          $scopePool.ThreadOptions = 'ReuseThread'
+          $scopePool.Open()
+          try {
+              $script:scopeTypedResult = $null
+              $poisonId = Start-WmtBackgroundOperation -Name 'ci-scope-poison' -ScriptBlock {
+                  param([string]$Operation)
+                  Start-Sleep -Milliseconds 50
+                  return $Operation
+              } -ArgumentList @('Refresh') -TimeoutSeconds 10 -RunspacePool $scopePool -OnCompleted {
+                  param($record) $script:scopeTypedResult = $record
+              } -Quiet
+              $deadline = [DateTime]::UtcNow.AddSeconds(10)
+              while ($null -eq $script:scopeTypedResult -and [DateTime]::UtcNow -lt $deadline) {
+                  [void](Update-WmtBackgroundOperations)
+                  Start-Sleep -Milliseconds 25
+              }
+              if (-not $script:scopeTypedResult -or $script:scopeTypedResult.State -ne 'Completed') { throw 'Scope poison operation did not complete.' }
+
+              $script:scopeLoopResult = $null
+              $loopId = Start-WmtBackgroundOperation -Name 'ci-scope-check' -ScriptBlock {
+                  $rows = @([pscustomobject]@{ Property = 'WingetIgnore'; Action = 'Add'; Values = @('pkg.test') })
+                  foreach ($operation in $rows) {
+                      return $operation.GetType().FullName
+                  }
+                  return '<no rows>'
+              } -TimeoutSeconds 10 -RunspacePool $scopePool -OnCompleted {
+                  param($record) $script:scopeLoopResult = $record
+              } -Quiet
+              $deadline = [DateTime]::UtcNow.AddSeconds(10)
+              while ($null -eq $script:scopeLoopResult -and [DateTime]::UtcNow -lt $deadline) {
+                  [void](Update-WmtBackgroundOperations)
+                  Start-Sleep -Milliseconds 25
+              }
+              if (-not $script:scopeLoopResult -or $script:scopeLoopResult.State -ne 'Completed') { throw 'Scope check operation did not complete.' }
+              $loopType = [string]@($script:scopeLoopResult.Result)[0]
+              if ($loopType -ne 'System.Management.Automation.PSCustomObject') {
+                  throw "Background workers leaked a typed variable into a later runspace reuse (loop item became '$loopType')."
+              }
+          }
+          finally {
+              try { $scopePool.Close() } catch {}
+              try { $scopePool.Dispose() } catch {}
+              $deadline = [DateTime]::UtcNow.AddSeconds(10)
+              while (@(Get-WmtBackgroundOperationSnapshot).Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+                  [void](Update-WmtBackgroundOperations)
+                  Start-Sleep -Milliseconds 25
+              }
+          }
+
           $cancelId = Start-WmtBackgroundOperation -Name 'ci-cancel' -ScriptBlock {
               Start-Sleep -Seconds 20
               return 'should-not-finish-normally'
@@ -5523,8 +5787,7 @@ jobs:
               'Optimize-Volume', 'Register-DnsClient', 'Remove-AppxPackage', 'Remove-BitsTransfer',
               'Remove-NetFirewallRule', 'Remove-WindowsCapability', 'Restart-NetAdapter', 'Restart-Service',
               'Restore-Computer', 'Set-Acl', 'Set-CimInstance', 'Set-DnsClientServerAddress',
-              'Set-NetFirewallRule', 'Set-Service', 'Start-Service', 'Stop-Service',
-              'Update-PnpDevice'
+              'Set-NetFirewallRule', 'Set-Service', 'Start-Service', 'Stop-Service'
           )
 
           $missing = @{}
@@ -5964,6 +6227,28 @@ jobs:
               throw "New-WmtRunspaceInitialState was not found."
           }
 
+          # The shared helper names and the state fingerprint live outside the
+          # builder now. Load them so the real implementation can register the
+          # helper functions this smoke test exercises.
+          foreach ($listName in @('$script:WmtRunspaceSharedHelperNames', '$script:WmtRunspaceOptionalHelperNames')) {
+              $listAst = $ast.Find({
+                      param($node)
+                      $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $node.Left.Extent.Text -eq $listName
+                  }, $true)
+              if (-not $listAst) { throw "Missing shared runspace helper list: $listName" }
+              Invoke-Expression $listAst.Extent.Text
+          }
+          $signatureFn = $ast.Find({
+                  param($node)
+                  $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                  $node.Name -eq "Get-WmtRunspaceHelperSignature"
+              }, $true)
+          if (-not $signatureFn) {
+              throw "Get-WmtRunspaceHelperSignature was not found."
+          }
+          Invoke-Expression $signatureFn.Extent.Text
+
           # Pull the Steam helper here-string without executing the GUI application.
           $marker = '$script:WmtSteamCommonHelpers = @' + [char]39
           $markerIndex = $source.IndexOf($marker, [System.StringComparison]::Ordinal)
@@ -5984,6 +6269,7 @@ jobs:
           # Assert that production declarations are top-level and precede the
           # first session-state builder before loading them for this test.
           $requiredPoolHelpers = @(
+              'Invoke-WmtProcess',
               'ConvertTo-Int',
               'Get-WmtCapabilityStateInfo',
               'Get-WmtOptionalFeatureStateInfo',
@@ -5994,12 +6280,25 @@ jobs:
               'ConvertFrom-WmtScoopStatus',
               'New-WmtProviderScanStatus',
               'ConvertFrom-WmtPnpmOutdatedJson',
+              'Invoke-WmtInstallDriverOnDevice',
+              'Test-WmtNpmMissingGlobalPrefixError',
+              'New-WmtStoreGuiNoUpdateResult',
               'Start-WmtProviderProcess',
               'Complete-WmtProviderProcess',
               'Resolve-WmtProviderCommandPath',
               'Get-WmtProviderActionPath',
               'Start-WmtProviderCommand',
-              'Get-WmtProviderProcessFailureDetail'
+              'Get-WmtProviderProcessFailureDetail',
+              'Get-WmtCompiledTypeCacheDirectory',
+              'Add-WmtCachedType',
+              'Read-WmtSettingsText',
+              'Get-WmtPythonExecutablePath',
+              'ConvertTo-WmtPipPackageKey',
+              'ConvertFrom-WmtPipCheckText',
+              'Get-WmtPipDependencyState',
+              'Compare-WmtPipDependencyState',
+              'Get-WmtPipCandidateConstraintConflicts',
+              'Get-WmtPipUpdateItemsSortedByDependency'
           )
           foreach ($helperName in $requiredPoolHelpers) {
               $helperAst = $ast.Find({
@@ -6063,6 +6362,62 @@ jobs:
           $tableRows = @(ConvertFrom-WmtScoopStatus -Output $tableOutput)
           $providerStatus = New-WmtProviderScanStatus -Provider "scoop" -Success $false -Message "exit code 7"
           $pnpmParsed = ConvertFrom-WmtPnpmOutdatedJson -Output '{"pooled-tool":{"current":"1.0.0","latest":"2.0.0"}}'
+          $settingsReadPath = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-settings-" + [Guid]::NewGuid().ToString("N") + ".json")
+          $settingsReadOk = $false
+          try {
+              [System.IO.File]::WriteAllText($settingsReadPath, '{"Theme":"dark"}', [System.Text.UTF8Encoding]::new($false))
+              $settingsReadOk = ((Read-WmtSettingsText -Path $settingsReadPath) -match '"Theme":"dark"')
+          }
+          finally {
+              try { Remove-Item -LiteralPath $settingsReadPath -Force -ErrorAction SilentlyContinue } catch {}
+          }
+          $pipPackageKey = ConvertTo-WmtPipPackageKey -Name 'Backports.ZSTD'
+          $pipConflicts = @(ConvertFrom-WmtPipCheckText -Text 'parent 1.0 has requirement child<2.0, but you have child 1.0.')
+          $pipBefore = [pscustomobject]@{ VerificationFailed = $false; Conflicts = @(); Error = '' }
+          $pipAfter = [pscustomobject]@{ VerificationFailed = $false; Conflicts = @($pipConflicts[0]); Error = '' }
+          $pipComparison = Compare-WmtPipDependencyState -Before $pipBefore -After $pipAfter -PackageId 'child'
+          $pipDependencyState = Get-WmtPipDependencyState
+          $pipCandidateRuntimeState = Get-WmtPipCandidateConstraintConflicts -Packages @(
+              [pscustomobject]@{ Name = 'wmt-pooled-pip-probe'; Available = '1.0' }
+          )
+          $pipSortItems = @(
+              [pscustomobject]@{ Source = 'pip'; Id = 'child'; Name = 'child'; Available = '2.0' },
+              [pscustomobject]@{ Source = 'pip'; Id = 'parent'; Name = 'parent'; Available = '2.0' }
+          )
+          $pipSortConflict = [pscustomobject]@{ dependent_key = 'parent'; package_key = 'child' }
+          $pipSortedItems = @(Get-WmtPipUpdateItemsSortedByDependency -Items $pipSortItems -Conflicts @($pipSortConflict))
+          $storeGuiCurrent = New-WmtStoreGuiNoUpdateResult -TargetFound $true -DisplayName 'Current Store App'
+          $storeGuiMissing = New-WmtStoreGuiNoUpdateResult -TargetFound $false -DisplayName 'Missing Store App'
+          $missingNpmPrefix = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-missing-npm-" + [Guid]::NewGuid().ToString("N"))
+          $npmMissingPrefixError = [pscustomobject]@{
+              code = 'ENOENT'
+              summary = "lstat '$($missingNpmPrefix.Replace('\', '/'))'"
+          }
+          $npmMissingPrefixDetected = Test-WmtNpmMissingGlobalPrefixError -ErrorObject $npmMissingPrefixError -GlobalPrefix $missingNpmPrefix
+          $missingDriverInf = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-missing-driver-" + [Guid]::NewGuid().ToString("N") + ".inf")
+          $driverInstallResult = Invoke-WmtInstallDriverOnDevice -DeviceId 'WMT_TEST_DEVICE' -InfFullPath $missingDriverInf
+          $probeDriverInf = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-driver-probe-" + [Guid]::NewGuid().ToString("N") + ".inf")
+          $driverProbeResult = $null
+          try {
+              [System.IO.File]::WriteAllText($probeDriverInf, "; WMT pooled driver probe`n")
+              $driverProbeResult = Invoke-WmtInstallDriverOnDevice -DeviceId 'ROOT\WMT_NONEXISTENT_DEVICE\0000' -InfFullPath $probeDriverInf
+          }
+          finally {
+              try { Remove-Item -LiteralPath $probeDriverInf -Force -ErrorAction SilentlyContinue } catch {}
+          }
+          $poolCacheDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("wmt-pooled-type-cache-" + [Guid]::NewGuid().ToString("N"))
+          $poolCacheSource = "namespace WmtPooledCacheSmoke { public static class Probe { public static int Value { get { return 7; } } } }"
+          $poolCacheCompiled = $null
+          $poolCacheHit = $null
+          $poolCacheValue = 0
+          try {
+              $poolCacheCompiled = Add-WmtCachedType -TypeDefinition $poolCacheSource -CacheTag "pool-smoke" -CacheDirectory $poolCacheDirectory -ErrorAction Stop -PassThru
+              $poolCacheHit = Add-WmtCachedType -TypeDefinition $poolCacheSource -CacheTag "pool-smoke" -CacheDirectory $poolCacheDirectory -ErrorAction Stop -PassThru
+              $poolCacheValue = [WmtPooledCacheSmoke.Probe]::Value
+          }
+          finally {
+              try { Remove-Item -LiteralPath $poolCacheDirectory -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+          }
           [pscustomobject]@{
               Integer = ConvertTo-Int "42" 0
               CapabilityPending = $capability.Pending
@@ -6079,6 +6434,27 @@ jobs:
               PnpmValid = $pnpmParsed.Valid
               PnpmRows = @($pnpmParsed.Rows).Count
               PnpmName = $pnpmParsed.Rows[0].Name
+              SettingsTextOk = $settingsReadOk
+              PipPackageKey = $pipPackageKey
+              PipConflictCount = $pipConflicts.Count
+              PipConflictDetected = $pipComparison.HasIssues
+              PipDependencyVerified = ([bool]$pipDependencyState.Success -and -not [bool]$pipDependencyState.VerificationFailed)
+              PipCandidateRuntimeSuccess = [bool]$pipCandidateRuntimeState.Success
+              PipSortedFirst = [string]$pipSortedItems[0].Id
+              StoreGuiCurrentExitCode = [int]$storeGuiCurrent.ExitCode
+              StoreGuiCurrentAlreadyCurrent = [bool]$storeGuiCurrent.AlreadyCurrent
+              StoreGuiMissingExitCode = [int]$storeGuiMissing.ExitCode
+              StoreGuiMissingMessage = [string]$storeGuiMissing.Message
+              NpmMissingPrefixDetected = [bool]$npmMissingPrefixDetected
+              DriverInstallSuccess = [bool]$driverInstallResult.Success
+              DriverInstallExitCode = [int]$driverInstallResult.ExitCode
+              DriverInstallOutput = [string]$driverInstallResult.Output
+              DriverProbeSuccess = [bool]$driverProbeResult.Success
+              DriverProbeExitCode = [int]$driverProbeResult.ExitCode
+              DriverProbeOutput = [string]$driverProbeResult.Output
+              PoolCacheCompiled = ([bool]$poolCacheCompiled -and [string]$poolCacheCompiled.Status -eq 'compiled' -and -not [bool]$poolCacheCompiled.CacheHit)
+              PoolCacheHit = ([bool]$poolCacheHit -and [string]$poolCacheHit.Status -eq 'hit' -and [bool]$poolCacheHit.CacheHit)
+              PoolCacheValue = [int]$poolCacheValue
           }
           '@
               [void]$helperPs.AddScript($sharedScanHelperScript)
@@ -6100,10 +6476,33 @@ jobs:
                   $helperResult[0].ProviderStatusSuccess -or
                   -not $helperResult[0].PnpmValid -or
                   $helperResult[0].PnpmRows -ne 1 -or
-                  $helperResult[0].PnpmName -ne 'pooled-tool') {
-                  throw "Shared scan helper runspace smoke test returned unexpected output: $($helperResult -join ', ')"
+                  $helperResult[0].PnpmName -ne 'pooled-tool' -or
+                  -not $helperResult[0].SettingsTextOk -or
+                  $helperResult[0].PipPackageKey -ne 'backports-zstd' -or
+                  $helperResult[0].PipConflictCount -ne 1 -or
+                  -not $helperResult[0].PipConflictDetected -or
+                  -not $helperResult[0].PipDependencyVerified -or
+                  -not $helperResult[0].PipCandidateRuntimeSuccess -or
+                  $helperResult[0].PipSortedFirst -ne 'parent' -or
+                  $helperResult[0].StoreGuiCurrentExitCode -ne 0 -or
+                  -not $helperResult[0].StoreGuiCurrentAlreadyCurrent -or
+                  $helperResult[0].StoreGuiMissingExitCode -eq 0 -or
+                  $helperResult[0].StoreGuiMissingMessage -notmatch 'Missing Store App' -or
+                  -not $helperResult[0].NpmMissingPrefixDetected -or
+                  $helperResult[0].DriverInstallSuccess -or
+                  $helperResult[0].DriverInstallExitCode -ne -1 -or
+                  $helperResult[0].DriverInstallOutput -notmatch 'INF not found' -or
+                  $helperResult[0].DriverProbeSuccess -or
+                  $helperResult[0].DriverProbeExitCode -eq 0 -or
+                  $helperResult[0].DriverProbeOutput -notmatch 'Could not open device' -or
+                  $helperResult[0].DriverProbeOutput -notmatch 'pnputil /add-driver exited with code' -or
+                  -not $helperResult[0].PoolCacheCompiled -or
+                  -not $helperResult[0].PoolCacheHit -or
+                  $helperResult[0].PoolCacheValue -ne 7) {
+                  $helperResultJson = ConvertTo-Json -InputObject @($helperResult) -Depth 6 -Compress
+                  throw "Shared scan helper runspace smoke test returned unexpected output: $helperResultJson"
               }
-              Write-Host "OK: shared conversion, servicing-state, Scoop-table, pnpm-JSON, and provider-status helpers execute inside the pooled InitialSessionState."
+              Write-Host "OK: shared conversion, settings-read, servicing-state, Scoop-table, pnpm-JSON, provider-status, npm-prefix, Store-GUI result, driver-install, type-cache, and pip runtime/conflict/order helpers execute inside the pooled InitialSessionState."
           }
           finally {
               try { if ($helperPs) { $helperPs.Dispose() } } catch {}
@@ -6111,6 +6510,166 @@ jobs:
               try { if ($pool) { $pool.Close() } } catch {}
               try { if ($pool) { $pool.Dispose() } } catch {}
           }
+      - name: Smoke test native driver install helper
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = [System.IO.File]::ReadAllText((Resolve-Path '.\WMT-GUI.ps1').Path)
+          if ($source -match 'Update-PnpDevice') {
+              throw 'WMT-GUI.ps1 still references the nonexistent Update-PnpDevice cmdlet.'
+          }
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -ne 0) { throw 'WMT-GUI.ps1 failed to parse.' }
+          $installFn = $ast.Find({
+                  param($node)
+                  $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $node.Name -eq 'Invoke-WmtInstallDriverOnDevice'
+              }, $true)
+          if (-not $installFn) { throw 'Invoke-WmtInstallDriverOnDevice is missing.' }
+          $nativeAssign = $installFn.Find({
+                  param($node)
+                  $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $node.Left.Extent.Text -eq '$nativeSource'
+              }, $true)
+          if (-not $nativeAssign) { throw 'Embedded native driver installer source is missing.' }
+          $nativeSource = [string]$nativeAssign.Right.Expression.Value
+          foreach ($marker in @(
+                  'SetupDiCreateDeviceInfoList', 'SetupDiOpenDeviceInfoW',
+                  'SetupDiGetDeviceInstallParamsW', 'SetupDiSetDeviceInstallParamsW',
+                  'SetupDiBuildDriverInfoList', 'SetupDiEnumDriverInfoW',
+                  'SetupDiGetDriverInstallParamsW', 'SetupDiDestroyDriverInfoList',
+                  'SetupDiDestroyDeviceInfoList', 'DiInstallDevice',
+                  'DI_ENUMSINGLEINF', 'DI_QUIETINSTALL', 'DI_FLAGSEX_ALLOWEXCLUDEDDRVS',
+                  'DIIDFLAG_NOFINISHINSTALLUI'
+              )) {
+              if ($nativeSource -notmatch [regex]::Escape($marker)) {
+                  throw "Embedded native driver installer is missing $marker."
+              }
+          }
+          $addTypeArgs = @{ TypeDefinition = $nativeSource; Language = 'CSharp'; ErrorAction = 'Stop' }
+          if ($PSVersionTable.PSVersion.Major -ge 6) { $addTypeArgs['CompilerOptions'] = @('/langversion:5') }
+          Add-Type @addTypeArgs
+          if (-not ('WmtDriverInstall.Native' -as [type])) { throw 'Native driver installer type did not load.' }
+          $missingInfPath = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-missing-driver-' + [guid]::NewGuid().ToString('N') + '.inf')
+          $missingResult = [WmtDriverInstall.Native]::InstallDriver('ROOT\WMT_NONEXISTENT_DEVICE\0000', $missingInfPath)
+          if ($missingResult.Success -or $missingResult.ErrorCode -eq 0 -or $missingResult.Message -notmatch 'INF not found') {
+              throw 'Native driver installer did not reject a missing INF path with useful detail.'
+          }
+          $tempInf = Join-Path ([System.IO.Path]::GetTempPath()) ('wmt-driver-probe-' + [guid]::NewGuid().ToString('N') + '.inf')
+          try {
+              [System.IO.File]::WriteAllText($tempInf, "; WMT native helper test`r`n")
+              $missingDeviceResult = [WmtDriverInstall.Native]::InstallDriver('ROOT\WMT_NONEXISTENT_DEVICE\0000', $tempInf)
+              if ($missingDeviceResult.Success -or $missingDeviceResult.ErrorCode -eq 0) {
+                  throw 'Native driver installer unexpectedly reported success for a nonexistent device.'
+              }
+              if ([string]$missingDeviceResult.Message -notmatch 'Could not open device' -or
+                  [string]$missingDeviceResult.Message -notmatch 'Win32 error -?\d+ \(0x[0-9A-F]{8}\):') {
+                  throw "Native driver installer did not report device-open failure details: $($missingDeviceResult.Message)"
+              }
+          }
+          finally {
+              try { Remove-Item -LiteralPath $tempInf -Force -ErrorAction SilentlyContinue } catch {}
+          }
+          Write-Host 'OK: native driver installer source compiles and reports Win32 failure details without modifying devices.'
+      - name: Smoke test driver update scanner cancellation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = [System.IO.File]::ReadAllText((Resolve-Path '.\WMT-GUI.ps1').Path)
+          $tokens = $null; $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count) { throw 'WMT-GUI.ps1 failed to parse.' }
+          $fn = $ast.Find({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $n.Name -eq 'Get-WmtDriverUpdateScanWorkerScript'
+              }, $true)
+          if (-not $fn) { throw 'Get-WmtDriverUpdateScanWorkerScript is missing.' }
+          $assign = $fn.Find({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                      $n.Left.Extent.Text -eq '$workerTemplate'
+              }, $true)
+          if (-not $assign) { throw 'Driver update scan worker template is missing.' }
+          $template = [string]$assign.Right.Expression.Value
+          $injected = @'
+          function Get-WmtNormalizedDriverHardwareId { param([string]$DeviceId) return $DeviceId }
+          function Get-WmtDriverUpdateScanUserAgent { return 'WMT-Test' }
+          function Get-WmtDriverVersionObject {
+              param([string]$VersionText)
+              if ([string]::IsNullOrWhiteSpace($VersionText)) { return $null }
+              $v = $null
+              if ([version]::TryParse($VersionText.Trim(), [ref]$v)) { return $v }
+              return $null
+          }
+          function Get-WmtCatalogBestMatch {
+              param([object[]]$Rows)
+              $r = @($Rows)[0]
+              return [pscustomobject]@{ Row = $r; Version = [version]'2.0'; Date = [datetime]'2024-01-02' }
+          }
+          function Get-WmtDriverUpdateScanDevices {
+              return @(
+                  [pscustomobject]@{ DeviceId='A'; Device='Dev A'; Provider='P'; CurrentVersion='1.0'; CurrentDate='2020-01-01'; InfName='oem1.inf'; HardwareId='PCI\VEN_1' },
+                  [pscustomobject]@{ DeviceId='B'; Device='Dev B'; Provider='P'; CurrentVersion='1.0'; CurrentDate='2020-01-01'; InfName='oem2.inf'; HardwareId='PCI\VEN_2' },
+                  [pscustomobject]@{ DeviceId='C'; Device='Dev C'; Provider='P'; CurrentVersion='1.0'; CurrentDate='2020-01-01'; InfName='oem3.inf'; HardwareId='PCI\VEN_3' }
+              )
+          }
+          function Get-WmtCatalogSearchRows {
+              param([string]$HardwareId, [string]$UserAgent, [int]$TimeoutSec = 20)
+              if ($HardwareId -eq 'PCI\VEN_1') {
+                  $row = [pscustomobject]@{ Guid='g1'; Title='Dev A'; Products='P'; Class='Display'; DateText='1/2/2024'; Version='2.0'; Size='1 MB' }
+                  return [pscustomobject]@{ HasResultsTable = $true; Rows = @($row) }
+              }
+              if ($HardwareId -eq 'PCI\VEN_2') {
+                  [System.IO.File]::WriteAllText($global:WmtDriverCancelStopFlag, 'stop')
+                  return [pscustomobject]@{ HasResultsTable = $true; Rows = @() }
+              }
+              throw 'The worker queried a device after cancellation.'
+          }
+          '@
+          $workerScript = $template.Replace('__WMT_DRIVER_UPDATE_FUNCTIONS__', $injected)
+          $sb = [scriptblock]::Create($workerScript)
+          $tmp = Join-Path $env:TEMP ('wmt-driver-scan-cancel-' + [guid]::NewGuid().ToString('N'))
+          [void](New-Item -ItemType Directory -Path $tmp -Force)
+          $stopPath = Join-Path $tmp 'stop.flag'
+          $progressPath = Join-Path $tmp 'progress.json'
+          $cachePath = Join-Path $tmp 'cache.json'
+          $global:WmtDriverCancelStopFlag = $stopPath
+          try {
+              $result = & $sb $stopPath $progressPath $cachePath
+              $rows = @($result.Rows)
+              $rowA = @($rows | Where-Object { [string]$_.DeviceId -eq 'A' }) | Select-Object -First 1
+              $rowB = @($rows | Where-Object { [string]$_.DeviceId -eq 'B' }) | Select-Object -First 1
+              $rowC = @($rows | Where-Object { [string]$_.DeviceId -eq 'C' }) | Select-Object -First 1
+              if (-not $rowA -or [string]$rowA.Status -ne 'Update available') { throw 'The resolved device before cancellation lost its update status.' }
+              if (-not $rowB -or [string]$rowB.Status -ne 'Not checked (cancelled)') { throw "The device being checked at cancellation had status '$($rowB.Status)'." }
+              if (-not $rowC -or [string]$rowC.Status -ne 'Not checked (cancelled)') { throw "An unreached device kept phantom status '$($rowC.Status)' after cancellation." }
+              if (-not [bool]$result.StoppedEarly) { throw 'The cancelled scan did not report StoppedEarly.' }
+              $cached = Get-Content -Raw -LiteralPath $cachePath | ConvertFrom-Json
+              if (@($cached.Rows | Where-Object { [string]$_.Status -eq 'Checking...' }).Count -ne 0) { throw 'The saved partial cache still contains Checking... rows.' }
+          }
+          finally {
+              Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+              Remove-Variable -Name WmtDriverCancelStopFlag -Scope Global -ErrorAction SilentlyContinue
+          }
+          $dialogAst = $ast.Find({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $n.Name -eq 'Show-DriverUpdateScannerDialog'
+              }, $true)
+          if (-not $dialogAst) { throw 'Show-DriverUpdateScannerDialog is missing.' }
+          $dialogText = $dialogAst.Extent.Text
+          if ($dialogText -notmatch '\$scanState\s*=\s*@\{' -or
+              $dialogText -notmatch 'Add_Closed' -or
+              $dialogText -match '\$script:DriverUpdateScan(?:Timer|ProgressPath|StopFlagPath|LastStamp)' -or
+              $dialogText -notmatch '\$scanState\.Timer' -or
+              $dialogText -notmatch '\$scanState\.ProgressPath' -or
+              $dialogText -notmatch '\$scanState\.StopFlagPath') {
+              throw 'Driver update scanner dialog must isolate scan state per dialog and cancel scans on close.'
+          }
+          Write-Host 'OK: driver update scanner cancellation marks unreached devices cancelled and keeps resolved rows.'
       - name: Smoke test Disk Usage Analyzer scanner, navigation and handler safety
         shell: powershell
         run: |
@@ -6647,6 +7206,116 @@ jobs:
           Assert-Wmt ($invalid.Width -eq 750 -and $invalid.Height -eq 550) 'saved dimensions below the dialog minimum are ignored'
           Write-Host "Subwindow bounds and state tests passed: $script:passed assertions."
 
+      - name: Unit test PS2EXE build helper functions
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          
+          $script:passed = 0
+          function Assert-Wmt([bool]$Condition, [string]$Message) {
+              if (-not $Condition) { throw "FAILED: $Message" }
+              $script:passed++
+              Write-Host "PASS: $Message"
+          }
+          
+          # Build-Exe.ps1 runs its top-level build logic immediately (param
+          # defaults, path resolution, input/icon existence checks), so it
+          # cannot be dot-sourced in a test. Parse the file with the AST
+          # parser and compile each function body into a scriptblock, the
+          # same Import-WmtFunction pattern used for WMT-GUI.ps1 tests.
+          $sourcePath = Resolve-Path '.\PS2EXE\Build-Exe.ps1'
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+              $sourcePath.Path, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count) {
+              throw "Build-Exe.ps1 parse failed: $($parseErrors[0].Message)"
+          }
+          
+          function Import-PS2EXEFunction([string]$Name) {
+              $node = $ast.Find({
+                  param($n)
+                  $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                      $n.Name -eq $Name
+              }, $true)
+              if (-not $node) { throw "Build-Exe function missing: $Name" }
+              $bodyText = $node.Body.Extent.Text
+              $bodyText = $bodyText.Substring(1, $bodyText.Length - 2)
+              Set-Item -Path ("Function:script:" + $Name) -Value ([scriptblock]::Create($bodyText))
+          }
+          
+          foreach ($name in @(
+              'Get-WmtSourceVersion',
+              'ConvertTo-WmtVersionText',
+              'ConvertTo-WmtFileVersion',
+              'Resolve-WmtBuildPath',
+              'Add-WmtPS2EXEValue',
+              'Add-WmtPS2EXESwitch'
+          )) { Import-PS2EXEFunction $name }
+          
+          # --- Get-WmtSourceVersion ---
+          $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('wmt-ps2exe-version-' + [guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($tempRoot)
+          try {
+              $singleQuote = Join-Path $tempRoot 'single-quote.ps1'
+              $doubleQuote = Join-Path $tempRoot 'double-quote.ps1'
+              $scriptScope = Join-Path $tempRoot 'script-scope.ps1'
+              $globalScope = Join-Path $tempRoot 'global-scope.ps1'
+              $noQuotes = Join-Path $tempRoot 'no-quotes.ps1'
+              $missing = Join-Path $tempRoot 'missing.ps1'
+              [IO.File]::WriteAllText($singleQuote, '$AppVersion = ''1.2.3''')
+              [IO.File]::WriteAllText($doubleQuote, '$AppVersion = "4.5.6.7"')
+              [IO.File]::WriteAllText($scriptScope, '$script:AppVersion = ''7.8.9''')
+              [IO.File]::WriteAllText($globalScope, '$global:AppVersion = ''10.11.12''')
+              [IO.File]::WriteAllText($noQuotes, '$AppVersion = 13.0')
+              [IO.File]::WriteAllText($missing, '$SomethingElse = 1')
+          
+              Assert-Wmt ((Get-WmtSourceVersion -Path $singleQuote) -eq '1.2.3') 'Get-WmtSourceVersion reads single-quoted $AppVersion'
+              Assert-Wmt ((Get-WmtSourceVersion -Path $doubleQuote) -eq '4.5.6.7') 'Get-WmtSourceVersion reads double-quoted $AppVersion'
+              Assert-Wmt ((Get-WmtSourceVersion -Path $scriptScope) -eq '7.8.9') 'Get-WmtSourceVersion reads $script:AppVersion'
+              Assert-Wmt ((Get-WmtSourceVersion -Path $globalScope) -eq '10.11.12') 'Get-WmtSourceVersion reads $global:AppVersion'
+              Assert-Wmt ((Get-WmtSourceVersion -Path $noQuotes) -eq '13.0') 'Get-WmtSourceVersion reads unquoted $AppVersion'
+              $threw = $false
+              try { Get-WmtSourceVersion -Path $missing } catch { $threw = $true }
+              Assert-Wmt $threw 'Get-WmtSourceVersion throws when $AppVersion is absent'
+          } finally { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+          
+          # --- ConvertTo-WmtVersionText ---
+          Assert-Wmt ((ConvertTo-WmtVersionText -Version 'v1.2.3') -eq '1.2.3') 'ConvertTo-WmtVersionText strips leading v from v1.2.3'
+          Assert-Wmt ((ConvertTo-WmtVersionText -Version '  2.0  ') -eq '2.0') 'ConvertTo-WmtVersionText trims whitespace'
+          $threw = $false
+          try { ConvertTo-WmtVersionText -Version 'not-a-version' } catch { $threw = $true }
+          Assert-Wmt $threw 'ConvertTo-WmtVersionText throws on invalid version'
+          $threw = $false
+          try { ConvertTo-WmtVersionText -Version '1.2.3.4.5' } catch { $threw = $true }
+          Assert-Wmt $threw 'ConvertTo-WmtVersionText throws on too many segments'
+          
+          # --- ConvertTo-WmtFileVersion ---
+          Assert-Wmt ((ConvertTo-WmtFileVersion -Version '1.2') -eq '1.2.0.0') 'ConvertTo-WmtFileVersion pads 1.2 to 1.2.0.0'
+          Assert-Wmt ((ConvertTo-WmtFileVersion -Version '3.4.5') -eq '3.4.5.0') 'ConvertTo-WmtFileVersion pads 3.4.5 to 3.4.5.0'
+          Assert-Wmt ((ConvertTo-WmtFileVersion -Version '6.7.8.9') -eq '6.7.8.9') 'ConvertTo-WmtFileVersion keeps four segments'
+          
+          # --- Resolve-WmtBuildPath ---
+          Assert-Wmt ((Resolve-WmtBuildPath -Path 'sub\file.txt' -BasePath 'C:\base') -eq 'C:\base\sub\file.txt') 'Resolve-WmtBuildPath resolves relative path against BasePath'
+          Assert-Wmt ((Resolve-WmtBuildPath -Path 'C:\abs\file.txt' -BasePath 'C:\base') -eq 'C:\abs\file.txt') 'Resolve-WmtBuildPath leaves absolute path unchanged'
+          
+          # --- Add-WmtPS2EXEValue / Add-WmtPS2EXESwitch ---
+          $arguments = @{}
+          Add-WmtPS2EXEValue -Arguments $arguments -AvailableParameters @('InputFile','OutputFile','IconFile') -Name 'IconFile' -Value 'WMT.ico'
+          Assert-Wmt ($arguments.ContainsKey('IconFile') -and $arguments['IconFile'] -eq 'WMT.ico') 'Add-WmtPS2EXEValue adds value for an available parameter'
+          Add-WmtPS2EXEValue -Arguments $arguments -AvailableParameters @('InputFile','OutputFile','IconFile') -Name 'Version' -Value '1.0'
+          Assert-Wmt (-not $arguments.ContainsKey('Version')) 'Add-WmtPS2EXEValue skips unavailable parameters'
+          
+          $switches = @{}
+          Add-WmtPS2EXESwitch -Arguments $switches -AvailableParameters @('NoConsole','STA','RequireAdmin') -Name 'STA'
+          Assert-Wmt ($switches.ContainsKey('STA') -and $switches['STA'] -eq $true) 'Add-WmtPS2EXESwitch adds switch for an available parameter'
+          Add-WmtPS2EXESwitch -Arguments $switches -AvailableParameters @('NoConsole','STA','RequireAdmin') -Name 'LongPaths'
+          Assert-Wmt (-not $switches.ContainsKey('LongPaths')) 'Add-WmtPS2EXESwitch skips unavailable switches'
+          
+          Write-Host "PS2EXE build helper unit tests passed: $script:passed assertions."
+          
+
   runtime-safety:
     name: Runtime and implementation safety contracts (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -6767,6 +7436,22 @@ jobs:
               $result = Invoke-WmtDriverCleanupBatch -Items @([pscustomobject]@{ PublishedName = 'invalid.inf'; OriginalName = 'invalid' }) -Mode NoBackup -BackupRoot $backupRoot
               Assert-Wmt ($result.Failed -eq 1 -and $script:ciProcessCalls.Count -eq 0) 'WMT driver cleanup rejects malformed published INF identifiers'
           } finally { Remove-Item -LiteralPath $backupRoot -Recurse -Force -ErrorAction SilentlyContinue }
+          # Verify the embedded SetupAPI/NewDev installer compiles under the C# 5
+          # language level forced for PowerShell 7 and reports failures cleanly.
+          $driverInstallFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-WmtInstallDriverOnDevice' }, $true)
+          Assert-Wmt ($null -ne $driverInstallFn) 'driver install helper is defined'
+          $driverNativeAssign = $driverInstallFn.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$nativeSource' }, $true)
+          Assert-Wmt ($null -ne $driverNativeAssign) 'driver install helper contains embedded native source'
+          $driverNativeSource = [string]$driverNativeAssign.Right.Expression.Value
+          $driverAddTypeArgs = @{ TypeDefinition = $driverNativeSource; Language = 'CSharp'; ErrorAction = 'Stop' }
+          if ($PSVersionTable.PSVersion.Major -ge 6) { $driverAddTypeArgs['CompilerOptions'] = @('/langversion:5') }
+          Add-Type @driverAddTypeArgs
+          $driverProbeInf = Join-Path ([IO.Path]::GetTempPath()) ('wmt-driver-probe-' + [guid]::NewGuid().ToString('N') + '.inf')
+          [IO.File]::WriteAllText($driverProbeInf, "; WMT native driver probe`n")
+          try {
+              $driverProbe = [WmtDriverInstall.Native]::InstallDriver('ROOT\WMT_NONEXISTENT_DEVICE\0000', $driverProbeInf)
+              Assert-Wmt (-not $driverProbe.Success -and $driverProbe.ErrorCode -ne 0 -and [string]$driverProbe.Message -match 'Could not open device') 'native driver installer compiles for PowerShell 7 and reports device-open failures'
+          } finally { Remove-Item -LiteralPath $driverProbeInf -Force -ErrorAction SilentlyContinue }
           # Exercise the real background-operation manager with isolated runspaces and no UI.
           foreach ($name in @('Write-WmtBackgroundOperationLog', 'Initialize-WmtBackgroundOperationManager', 'Start-WmtBackgroundOperation', 'Request-WmtBackgroundOperationCancellation', 'Update-WmtBackgroundOperations', 'Stop-WmtBackgroundOperationManager')) { Import-WmtFunction $name }
           $script:WmtBackgroundOperationState = [pscustomobject]@{
@@ -6798,3 +7483,65 @@ jobs:
           $rejected = $false; try { Start-WmtBackgroundOperation -Name 'after-shutdown' -ScriptBlock { 1 } } catch { $rejected = $true }
           Assert-Wmt $rejected 'WMT manager refuses new work after shutdown'
           Write-Host "WMT implementation integration tests passed: $script:passed assertions."
+
+      - name: Smoke test storage benchmark worker isolation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = [IO.File]::ReadAllText((Resolve-Path '.\WMT-GUI.ps1').Path)
+          $tokens = $null; $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseInput(
+              $source, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count) { throw 'WMT must parse before storage benchmark tests.' }
+
+          $scriptFunctions = @($ast.FindAll({
+              param($node)
+              $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+          }, $true) | ForEach-Object { $_.Name } | Sort-Object -Unique)
+
+          $benchmarkFunction = $ast.Find({
+              param($node)
+              $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                  $node.Name -eq 'Start-DriveBenchmark'
+          }, $true)
+          if (-not $benchmarkFunction) { throw 'Missing Start-DriveBenchmark.' }
+
+          $worker = $benchmarkFunction.FindAll({
+              param($node)
+              $node -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and
+                  $node.Extent.Text -match 'Initialize-NativeDiskBenchmark'
+          }, $true) | Sort-Object { $_.Extent.Text.Length } | Select-Object -First 1
+          if (-not $worker) { throw 'Missing storage benchmark worker scriptblock.' }
+
+          $workerFunctions = @($worker.FindAll({
+              param($node)
+              $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+          }, $true) | ForEach-Object { $_.Name } | Sort-Object -Unique)
+
+          $workerCommands = @($worker.FindAll({
+              param($node)
+              $node -is [System.Management.Automation.Language.CommandAst]
+          }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Sort-Object -Unique)
+
+          $leaked = @($workerCommands | Where-Object {
+              $scriptFunctions -contains $_ -and $workerFunctions -notcontains $_
+          })
+
+          if ($leaked.Count -gt 0) {
+              throw ('Storage benchmark worker depends on main-runspace helpers: ' + ($leaked -join ', '))
+          }
+          if ($source -notmatch 'CrystalDiskMark-compatible - best of 3') {
+              throw 'Missing CrystalDiskMark-compatible profile selector.'
+          }
+          if ($source -notmatch 'best of 3 measured passes' -or
+              $source -notmatch 'median of 3 measured passes') {
+              throw 'Storage benchmark profile reporting markers are missing.'
+          }
+          if ($worker.Extent.Text -notmatch 'SEQ128K' -or
+              $worker.Extent.Text -notmatch 'SEQ1M' -or
+              $worker.Extent.Text -notmatch 'RND4K Q32T8' -or
+              $worker.Extent.Text -notmatch 'RND4K Q32T1') {
+              throw 'Storage benchmark profile methodology markers are missing.'
+          }
+          Write-Host 'Storage benchmark worker is self-contained (no main-runspace helper calls).'
+          Write-Host 'Storage benchmark WMT and CDM-compatible profiles are present.'
