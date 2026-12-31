@@ -1041,3 +1041,88 @@ jobs:
           finally {
               Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
           }
+
+      - name: Test cleaner rule selection persistence on close
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Verifies that closing the Cleaner dialog saves checked rule state and
+          # source toggles together, so toggling a BleachBit rule and clicking the
+          # window close button persists it for the next open.
+          $scriptPath = (Resolve-Path ".\WMT-GUI.ps1").Path
+          $tokens = $null
+          $parseErrors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -gt 0) { throw "WMT must parse before cleaner close-save checks." }
+
+          $names = @("syncCleanerSettings", "persistCleanerSelectionState", "saveCleanerSelectionState")
+          $assignments = @{}
+          foreach ($node in $ast.FindAll({
+              param($n)
+              $n -is [System.Management.Automation.Language.AssignmentStatementAst]
+          }, $true)) {
+              if ($node.Left -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                  $name = $node.Left.VariablePath.UserPath
+                  if ($names -contains $name) { $assignments[$name] = $node.Extent.Text }
+              }
+          }
+          foreach ($name in $names) {
+              if (-not $assignments.ContainsKey($name)) { throw "Missing cleaner persistence helper: `$$name" }
+          }
+
+          $closingHandlers = @($ast.FindAll({
+              param($n)
+              $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                  $n.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                  $n.Member.Value -eq "Add_Closing" -and
+                  $n.Extent.Text.Contains("saveCleanerSelectionState")
+          }, $true))
+          if ($closingHandlers.Count -eq 0) {
+              throw "Cleaner dialog does not persist selections from its Closing handler."
+          }
+
+          $root = Join-Path $env:TEMP ("wmt-close-save-" + [guid]::NewGuid().ToString("N"))
+          [void][System.IO.Directory]::CreateDirectory($root)
+          $settingsFile = Join-Path $root "settings.json"
+          try {
+              function Write-GuiLog { param($Message) }
+              function Save-WmtSettings {
+                  param($Settings)
+                  $json = $Settings | ConvertTo-Json -Depth 8
+                  [System.IO.File]::WriteAllText($settingsFile, $json, [System.Text.UTF8Encoding]::new($false))
+                  return $true
+              }
+
+              $currentSettings = @{
+                  TempCleanup = [ordered]@{ "bb_rule" = $true; "other_rule" = $true }
+                  LoadWinapp2 = $false; LoadWinapp3 = $false; LoadBleachBit = $true
+                  LoadCleanerML = $false; LoadCleanerMLPending = $false
+                  SkipRuleDownloads = $false; CacheOnly = $false
+              }
+              $toggleState = @{
+                  Winapp2 = $false; Winapp3 = $false; BleachBit = $true
+                  CleanerML = $false; CleanerMLPending = $false; SkipDownloads = $false; CacheOnly = $false
+              }
+              $ruleVirtualState = @{ ViewModel = $null }
+              $cleanupCheckboxes = [ordered]@{
+                  "bb_rule" = [pscustomobject]@{ IsChecked = $false }
+                  "other_rule" = [pscustomobject]@{ IsChecked = $true }
+              }
+
+              Invoke-Expression $assignments["syncCleanerSettings"]
+              Invoke-Expression $assignments["persistCleanerSelectionState"]
+              Invoke-Expression $assignments["saveCleanerSelectionState"]
+
+              if (-not (& $saveCleanerSelectionState)) { throw "Cleaner selection save helper reported failure." }
+
+              $disk = [System.IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json
+              if ([bool]$disk.TempCleanup.bb_rule) { throw "Toggled BleachBit rule was not saved as off." }
+              if (-not [bool]$disk.TempCleanup.other_rule) { throw "Existing rule state was not preserved." }
+              if (-not [bool]$disk.LoadBleachBit) { throw "BleachBit source toggle was not saved." }
+              if ([bool]$disk.LoadWinapp2) { throw "Winapp2 source toggle unexpectedly changed." }
+              Write-Host "Cleaner close selection persistence passed."
+          }
+          finally {
+              Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }

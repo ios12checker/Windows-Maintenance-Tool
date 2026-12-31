@@ -21285,6 +21285,7 @@ namespace Wmt.Cleaner
             if (Regex.IsMatch(name, "^(Microsoft Edge|Edge)\\b", RegexOptions.IgnoreCase)) { return "Microsoft Edge"; }
             if (Regex.IsMatch(name, "^(Mozilla Firefox|Firefox)\\b", RegexOptions.IgnoreCase)) { return "Mozilla Firefox"; }
             if (Regex.IsMatch(name, "^Brave\\b", RegexOptions.IgnoreCase)) { return "Brave"; }
+            if (Regex.IsMatch(name, "^Opera\\s*GX\\b", RegexOptions.IgnoreCase)) { return "Opera GX"; }
             if (Regex.IsMatch(name, "^Opera\\b", RegexOptions.IgnoreCase)) { return "Opera"; }
             if (Regex.IsMatch(name, "^SeaMonkey\\b", RegexOptions.IgnoreCase)) { return "SeaMonkey"; }
             if (Regex.IsMatch(name, "^Vivaldi\\b", RegexOptions.IgnoreCase)) { return "Vivaldi"; }
@@ -21358,7 +21359,7 @@ namespace Wmt.Cleaner
         private static bool IsBrowserGroup(string group)
         {
             return EqualsIgnoreCase(group, "Google Chrome") || EqualsIgnoreCase(group, "Microsoft Edge") || EqualsIgnoreCase(group, "Mozilla Firefox") ||
-                EqualsIgnoreCase(group, "Brave") || EqualsIgnoreCase(group, "Opera") || EqualsIgnoreCase(group, "SeaMonkey") || EqualsIgnoreCase(group, "Vivaldi") ||
+                EqualsIgnoreCase(group, "Brave") || EqualsIgnoreCase(group, "Opera") || EqualsIgnoreCase(group, "Opera GX") || EqualsIgnoreCase(group, "SeaMonkey") || EqualsIgnoreCase(group, "Vivaldi") ||
                 EqualsIgnoreCase(group, "Waterfox") || EqualsIgnoreCase(group, "Pale Moon") || EqualsIgnoreCase(group, "Iridium") || EqualsIgnoreCase(group, "Comodo IceDragon");
         }
 
@@ -21399,6 +21400,7 @@ namespace Wmt.Cleaner
             map["Browsers / Internet|Mozilla Firefox"] = 2;
             map["Browsers / Internet|Brave"] = 3;
             map["Browsers / Internet|Opera"] = 4;
+            map["Browsers / Internet|Opera GX"] = 5;
             map["Productivity|Microsoft Office"] = 0;
             map["Productivity|Microsoft Outlook"] = 1;
             map["Productivity|Microsoft PowerToys"] = 2;
@@ -25596,16 +25598,32 @@ $seenIds = [System.Collections.Generic.HashSet[string]]::new([System.StringCompa
 
 foreach ($src in $sourceList) {
     $cacheVersion = if ($src -eq "BleachBit") { 2 } else { if ($IncludePending) { 13 } else { 12 } }
+    $cacheFileName = if ($src -eq "BleachBit") { "bleachbit_cache.json" } else { "cleanerml_cache.json" }
+    $cacheMetaFileName = if ($src -eq "BleachBit") { "bleachbit_cache.meta.json" } else { "cleanerml_cache.meta.json" }
     $srcRules = Get-WmtCleanerMlRulesForOneSource -Source $src `
-        -CachePath (Join-Path $dataPath (if ($src -eq "BleachBit") { "bleachbit_cache.json" } else { "cleanerml_cache.json" })) `
-        -CacheMetaPath (Join-Path $dataPath (if ($src -eq "BleachBit") { "bleachbit_cache.meta.json" } else { "cleanerml_cache.meta.json" })) `
+        -CachePath (Join-Path $dataPath $cacheFileName) `
+        -CacheMetaPath (Join-Path $dataPath $cacheMetaFileName) `
         -CacheVersion $cacheVersion `
         -IncludePending:$IncludePending `
         -Download:$Download `
         -SkipDownloads:$SkipDownloads `
         -CacheOnly:$CacheOnly
     foreach ($rule in @($srcRules)) {
-        $ruleId = [string](Get-WmtCleanupObjectValue -InputObject $rule -Name "ID" -Default "")
+        # Get-WmtCleanupObjectValue is scoped inside Invoke-TempCleanup, so read
+        # the ID directly here for both typed cache objects and dictionaries.
+        $ruleId = ""
+        if ($null -ne $rule) {
+            try {
+                if ($rule -is [System.Collections.IDictionary]) {
+                    if ($rule.Contains("ID")) { $ruleId = [string]$rule["ID"] }
+                }
+                else {
+                    $idProperty = $rule.PSObject.Properties["ID"]
+                    if ($idProperty) { $ruleId = [string]$idProperty.Value }
+                }
+            }
+            catch {}
+        }
         if (-not [string]::IsNullOrWhiteSpace($ruleId) -and -not $seenIds.Add($ruleId)) { continue }
         [void]$allRules.Add($rule)
     }
@@ -26705,6 +26723,7 @@ $internalRules = @(
     [PSCustomObject]@{ Section = "Browsers / Internet"; AppGroup = "Mozilla Firefox"; Name = "Cache (Internal)"; Key = "Firefox"; Desc = "Standard Cache"; IsInternal = $true }
     [PSCustomObject]@{ Section = "Browsers / Internet"; AppGroup = "Brave"; Name = "Cache (Internal)"; Key = "Brave"; Desc = "Standard Cache"; IsInternal = $true }
     [PSCustomObject]@{ Section = "Browsers / Internet"; AppGroup = "Opera"; Name = "Cache (Internal)"; Key = "Opera"; Desc = "Standard Cache"; IsInternal = $true }
+    [PSCustomObject]@{ Section = "Browsers / Internet"; AppGroup = "Opera GX"; Name = "Cache (Internal)"; Key = "OperaGX"; Desc = "Standard Cache"; IsInternal = $true }
 )
 
 $cleanupCheckboxes = [ordered]@{}
@@ -26731,6 +26750,7 @@ $preferredGroupOrder = @{
     "Browsers / Internet|Mozilla Firefox" = 2
     "Browsers / Internet|Brave"           = 3
     "Browsers / Internet|Opera"           = 4
+    "Browsers / Internet|Opera GX"        = 5
     "Productivity|Microsoft Office"       = 0
     "Productivity|Microsoft Outlook"      = 1
     "Productivity|Microsoft PowerToys"    = 2
@@ -26763,6 +26783,7 @@ $getCleanerDisplayGroup = {
         "^(Microsoft Edge|Edge)\b" { return "Microsoft Edge" }
         "^(Mozilla Firefox|Firefox)\b" { return "Mozilla Firefox" }
         "^Brave\b" { return "Brave" }
+        "^Opera\s*GX\b" { return "Opera GX" }
         "^Opera\b" { return "Opera" }
         "^SeaMonkey\b" { return "SeaMonkey" }
         "^Vivaldi\b" { return "Vivaldi" }
@@ -26830,7 +26851,7 @@ $getCleanerDisplaySection = {
         if (-not [string]::IsNullOrWhiteSpace($rawSection)) { return $rawSection }
         return "System"
     }
-    if ($group -in @("Google Chrome", "Microsoft Edge", "Mozilla Firefox", "Brave", "Opera", "SeaMonkey", "Vivaldi", "Waterfox", "Pale Moon", "Iridium", "Comodo IceDragon")) { return "Browsers / Internet" }
+    if ($group -in @("Google Chrome", "Microsoft Edge", "Mozilla Firefox", "Brave", "Opera", "Opera GX", "SeaMonkey", "Vivaldi", "Waterfox", "Pale Moon", "Iridium", "Comodo IceDragon")) { return "Browsers / Internet" }
     if ($group -in @("Discord", "Spotify", "Trillian", "Telegram", "Skype")) { return "Internet & Chat" }
     if ($group -in @("Steam", "Epic Games", "Xbox") -or $rawSection -eq "Games") { return "Games" }
     if ($group -in @("Microsoft Office", "Microsoft Outlook", "Microsoft PowerToys", "Adobe", "Visual Studio", "SourceTree", "Notepad++", "NetBeans IDE", "Calibre", "VLC", "HandBrake")) { return "Productivity" }
@@ -27266,6 +27287,25 @@ $persistCleanerSelectionState = {
     }
 }.GetNewClosure()
 
+# Persist rule check states and source toggles together. Used by Analyze/Clean,
+# Apply, and window close so toggling a rule and closing the dialog keeps it.
+$saveCleanerSelectionState = {
+    try {
+        & $syncCleanerSettings
+        & $persistCleanerSelectionState
+        $saved = Save-WmtSettings -Settings $currentSettings
+        if (-not $saved) {
+            Start-Sleep -Milliseconds 200
+            $saved = Save-WmtSettings -Settings $currentSettings
+        }
+        return [bool]$saved
+    }
+    catch {
+        try { Write-GuiLog "Cleaner selection save failed: $($_.Exception.Message)" } catch {}
+        return $false
+    }
+}.GetNewClosure()
+
 & $renderCurrentCleanerRules
 
 $loadExternalCleanerRules = {
@@ -27540,22 +27580,10 @@ if ($btnApplyCleanerIntervals) { $btnApplyCleanerIntervals.Add_Click({
         # Persist the currently visible cleaner selection together with the
         # schedule. Auto-clean therefore uses exactly the checked rules shown in
         # this dialog even if the user has not pressed Analyze/Clean yet.
-        & $persistCleanerSelectionState
         $currentSettings.CleanerLocalRefreshMinutes = $localMinutes
         $currentSettings.CleanerRemoteCheckMinutes = $remoteMinutes
         $currentSettings.CleanerAutoCleanMinutes = $autoMinutes
-        $currentSettings.LoadWinapp2 = $toggleState.Winapp2
-        $currentSettings.LoadWinapp3 = $toggleState.Winapp3
-        $currentSettings.LoadBleachBit = $toggleState.BleachBit
-        $currentSettings.LoadCleanerML = $toggleState.CleanerML
-        $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
-        $currentSettings.SkipRuleDownloads = $toggleState.SkipDownloads
-        $currentSettings.CacheOnly = $toggleState.CacheOnly
-        $saved = Save-WmtSettings -Settings $currentSettings
-        if (-not $saved) {
-            Start-Sleep -Milliseconds 200
-            $saved = Save-WmtSettings -Settings $currentSettings
-        }
+        $saved = & $saveCleanerSelectionState
         if (-not $saved) {
             $detail = ""
             $saveError = Get-WmtLastSettingsSaveError
@@ -27683,19 +27711,7 @@ $submitCleanupSelection = {
         return
     }
 
-    & $persistCleanerSelectionState
-    $currentSettings.LoadWinapp2 = $toggleState.Winapp2
-    $currentSettings.LoadWinapp3 = $toggleState.Winapp3
-    $currentSettings.LoadBleachBit = $toggleState.BleachBit
-    $currentSettings.LoadCleanerML = $toggleState.CleanerML
-    $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
-    $currentSettings.SkipRuleDownloads = $toggleState.SkipDownloads
-    $currentSettings.CacheOnly = $toggleState.CacheOnly
-    $saved = Save-WmtSettings -Settings $currentSettings
-    if (-not $saved) {
-        Start-Sleep -Milliseconds 200
-        $saved = Save-WmtSettings -Settings $currentSettings
-    }
+    $saved = & $saveCleanerSelectionState
     if (-not $saved) {
         $detail = ""
         $saveError = Get-WmtLastSettingsSaveError
@@ -27714,6 +27730,29 @@ $submitCleanupSelection = {
 if ($btnClean) { $btnClean.Add_Click({ & $submitCleanupSelection "Clean" }.GetNewClosure()) }
 if ($btnAnalyze) { $btnAnalyze.Add_Click({ & $submitCleanupSelection "Analyze" }.GetNewClosure()) }
 if ($btnCancel) { $btnCancel.Add_Click({ $dialog.Close() }.GetNewClosure()) }
+
+# Closing via the window X or Cancel should still remember rule toggles.
+# Analyze/Clean already saved before setting the dialog result, so skip the
+# duplicate write on those paths.
+$dialog.Add_Closing({
+        param($s, $e)
+        if ($selectionState.Result) { return }
+        $saved = $false
+        try { $saved = [bool](& $saveCleanerSelectionState) } catch { $saved = $false }
+        if ($saved) { return }
+        $detail = ""
+        try {
+            $saveError = Get-WmtLastSettingsSaveError
+            if (-not [string]::IsNullOrWhiteSpace($saveError)) { $detail = "`n`nDetails: $saveError" }
+        }
+        catch {}
+        try { $lblStatus.Text = "Could not save cleaner selections. The dialog was kept open so you can try again." } catch {}
+        $e.Cancel = $true
+        try {
+            Show-WmtMessageBox -Owner $s -Message ("WMT could not verify that your cleaner selections were saved. The dialog will remain open so you can try again." + $detail) -Title "Cleaner Settings Not Saved" -Image Error | Out-Null
+        }
+        catch {}
+    }.GetNewClosure())
 
 # Script-scope identity prevents reopening Cleaner from overwriting a live event-log job.
 if (-not (Get-Variable -Name WmtEventLogClearState -Scope Script -ErrorAction SilentlyContinue)) {
