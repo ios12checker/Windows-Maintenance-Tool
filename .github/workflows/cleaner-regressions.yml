@@ -970,3 +970,74 @@ jobs:
                   Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
               }
           }
+
+      - name: Test sequential different-cleaner toggle persistence
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Verifies that toggling CleanerML off then BleachBit off persists
+          # both flags in settings.json. Without the sync helper, the second
+          # toggle would re-enable the first cleaner because only the clicked
+          # flag was copied into currentSettings before Save-WmtSettings.
+          $root = Join-Path $env:TEMP ("wmt-toggle-seq-" + [guid]::NewGuid().ToString("N"))
+          [void][System.IO.Directory]::CreateDirectory($root)
+          $settingsPath = Join-Path $root "settings.json"
+          $dataPath = Join-Path $root "data"
+          [void][System.IO.Directory]::CreateDirectory($dataPath)
+
+          try {
+              $settingsJson = @{ LoadWinapp2=$true; LoadWinapp3=$true; LoadCleanerML=$true; LoadBleachBit=$true; LoadCleanerMLPending=$true; SkipRuleDownloads=$false; CacheOnly=$false } | ConvertTo-Json
+              [System.IO.File]::WriteAllText($settingsPath, $settingsJson, [System.Text.UTF8Encoding]::new($false))
+
+              function Get-DataPath { return $dataPath }
+              $script:WmtSettingsCache = $null
+              $script:WmtSettingsCacheStamp = $null
+
+              function Get-WmtSettings { param() $raw = [System.IO.File]::ReadAllText($settingsPath); return $raw | ConvertFrom-Json -ErrorAction Stop }
+
+              function Save-WmtSettings { param($Settings) $json = $Settings | ConvertTo-Json -Depth 8; [System.IO.File]::WriteAllText($settingsPath, $json, [System.Text.UTF8Encoding]::new($false)); return $true }
+
+              $currentSettings = Get-WmtSettings
+              $toggleState = @{ Winapp2=[bool]$currentSettings.LoadWinapp2; BleachBit=[bool]$currentSettings.LoadBleachBit; CleanerML=[bool]$currentSettings.LoadCleanerML; CleanerMLPending=[bool]$currentSettings.LoadCleanerMLPending; Winapp3=[bool]$currentSettings.LoadWinapp3; SkipDownloads=[bool]$currentSettings.SkipRuleDownloads; CacheOnly=[bool]$currentSettings.CacheOnly }
+
+              $syncCleanerSettings = {
+                  $currentSettings.LoadWinapp2 = $toggleState.Winapp2
+                  $currentSettings.LoadWinapp3 = $toggleState.Winapp3
+                  $currentSettings.LoadBleachBit = $toggleState.BleachBit
+                  $currentSettings.LoadCleanerML = $toggleState.CleanerML
+                  $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
+                  $currentSettings.SkipRuleDownloads = $toggleState.SkipDownloads
+                  $currentSettings.CacheOnly = $toggleState.CacheOnly
+              }
+
+              # Toggle 1: CleanerML off
+              $toggleState.CleanerML = -not $toggleState.CleanerML
+              $currentSettings.LoadCleanerML = $toggleState.CleanerML
+              & $syncCleanerSettings
+              $saved = Save-WmtSettings -Settings $currentSettings
+              if (-not $saved) { throw "CleanerML toggle save failed." }
+
+              $disk = [System.IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
+              if ([bool]$disk.LoadCleanerML) { throw "CleanerML not persisted as false after toggle 1." }
+              if (-not [bool]$disk.LoadBleachBit) { throw "BleachBit unexpectedly changed by CleanerML toggle." }
+              Write-Host "Toggle 1 (CleanerML off): CleanerML=$($disk.LoadCleanerML) BleachBit=$($disk.LoadBleachBit)"
+
+              # Toggle 2: BleachBit off (sequential, different cleaner)
+              $toggleState.BleachBit = -not $toggleState.BleachBit
+              $currentSettings.LoadBleachBit = $toggleState.BleachBit
+              & $syncCleanerSettings
+              $saved = Save-WmtSettings -Settings $currentSettings
+              if (-not $saved) { throw "BleachBit toggle save failed." }
+
+              $disk = [System.IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
+              if ([bool]$disk.LoadBleachBit) { throw "BleachBit not persisted as false after toggle 2." }
+              if ([bool]$disk.LoadCleanerML) { throw "CleanerML unexpectedly re-enabled by BleachBit toggle." }
+              Write-Host "Toggle 2 (BleachBit off): CleanerML=$($disk.LoadCleanerML) BleachBit=$($disk.LoadBleachBit)"
+
+              if (-not [bool]$disk.LoadCleanerMLPending) { throw "CleanerMLPending was changed." }
+              Write-Host "Sequential toggle regression passed."
+          }
+          finally {
+              Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }

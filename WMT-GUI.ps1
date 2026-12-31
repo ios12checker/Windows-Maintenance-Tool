@@ -26675,6 +26675,20 @@ $setCleanerToggle = {
 & $setCleanerToggle $chkSkipDownloads $toggleState.SkipDownloads
 & $setCleanerToggle $chkCacheOnly $toggleState.CacheOnly
 
+# Synchronize every cleaner toggle flag from $toggleState into $currentSettings
+# before an individual save. This matches the Apply/Submit path and ensures a
+# sequential toggle of different cleaners persists every flag, not just the one
+# that was clicked. Handles both IDictionary and PSCustomObject settings objects.
+$syncCleanerSettings = {
+    $currentSettings.LoadWinapp2 = $toggleState.Winapp2
+    $currentSettings.LoadWinapp3 = $toggleState.Winapp3
+    $currentSettings.LoadBleachBit = $toggleState.BleachBit
+    $currentSettings.LoadCleanerML = $toggleState.CleanerML
+    $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
+    $currentSettings.SkipRuleDownloads = $toggleState.SkipDownloads
+    $currentSettings.CacheOnly = $toggleState.CacheOnly
+}
+
 $internalRules = @(
     [PSCustomObject]@{ Section = "System"; AppGroup = "Windows"; Name = "Temporary Files"; Key = "TempFiles"; Desc = "User and System Temp"; IsInternal = $true }
     [PSCustomObject]@{ Section = "System"; AppGroup = "Windows"; Name = "Recycle Bin"; Key = "RecycleBin"; Desc = "Empties Recycle Bin"; IsInternal = $true }
@@ -27391,9 +27405,11 @@ if ($refreshActiveAtOpen) { $refreshWatchTimer.Start() }
 if ($chkToggleWinapp2) { $chkToggleWinapp2.Add_Click({
         $toggleState.Winapp2 = -not $toggleState.Winapp2
         $currentSettings.LoadWinapp2 = $toggleState.Winapp2
+        & $syncCleanerSettings
         if (-not (Save-WmtSettings -Settings $currentSettings)) {
             $toggleState.Winapp2 = -not $toggleState.Winapp2
             $currentSettings.LoadWinapp2 = $toggleState.Winapp2
+            & $syncCleanerSettings
             & $setCleanerToggle $chkToggleWinapp2 $toggleState.Winapp2
             $lblStatus.Text = "Could not save Winapp2 setting. The previous value was restored."
             return
@@ -27407,9 +27423,11 @@ if ($chkToggleWinapp2) { $chkToggleWinapp2.Add_Click({
 if ($chkToggleBleachBit) { $chkToggleBleachBit.Add_Click({
         $toggleState.BleachBit = -not $toggleState.BleachBit
         $currentSettings.LoadBleachBit = $toggleState.BleachBit
+        & $syncCleanerSettings
         if (-not (Save-WmtSettings -Settings $currentSettings)) {
             $toggleState.BleachBit = -not $toggleState.BleachBit
             $currentSettings.LoadBleachBit = $toggleState.BleachBit
+            & $syncCleanerSettings
             & $setCleanerToggle $chkToggleBleachBit $toggleState.BleachBit
             $lblStatus.Text = "Could not save BleachBit setting. The previous value was restored."
             return
@@ -27423,9 +27441,11 @@ if ($chkToggleBleachBit) { $chkToggleBleachBit.Add_Click({
 if ($chkToggleCleanerML) { $chkToggleCleanerML.Add_Click({
         $toggleState.CleanerML = -not $toggleState.CleanerML
         $currentSettings.LoadCleanerML = $toggleState.CleanerML
+        & $syncCleanerSettings
         if (-not (Save-WmtSettings -Settings $currentSettings)) {
             $toggleState.CleanerML = -not $toggleState.CleanerML
             $currentSettings.LoadCleanerML = $toggleState.CleanerML
+            & $syncCleanerSettings
             & $setCleanerToggle $chkToggleCleanerML $toggleState.CleanerML
             $lblStatus.Text = "Could not save CleanerML setting. The previous value was restored."
             return
@@ -27439,9 +27459,11 @@ if ($chkToggleCleanerML) { $chkToggleCleanerML.Add_Click({
 if ($chkToggleCleanerMLPending) { $chkToggleCleanerMLPending.Add_Click({
         $toggleState.CleanerMLPending = -not $toggleState.CleanerMLPending
         $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
+        & $syncCleanerSettings
         if (-not (Save-WmtSettings -Settings $currentSettings)) {
             $toggleState.CleanerMLPending = -not $toggleState.CleanerMLPending
             $currentSettings.LoadCleanerMLPending = $toggleState.CleanerMLPending
+            & $syncCleanerSettings
             & $setCleanerToggle $chkToggleCleanerMLPending $toggleState.CleanerMLPending
             $lblStatus.Text = "Could not save pending CleanerML setting. The previous value was restored."
             return
@@ -27453,9 +27475,11 @@ if ($chkToggleCleanerMLPending) { $chkToggleCleanerMLPending.Add_Click({
 if ($chkToggleWinapp3) { $chkToggleWinapp3.Add_Click({
         $toggleState.Winapp3 = -not $toggleState.Winapp3
         $currentSettings.LoadWinapp3 = $toggleState.Winapp3
+        & $syncCleanerSettings
         if (-not (Save-WmtSettings -Settings $currentSettings)) {
             $toggleState.Winapp3 = -not $toggleState.Winapp3
             $currentSettings.LoadWinapp3 = $toggleState.Winapp3
+            & $syncCleanerSettings
             & $setCleanerToggle $chkToggleWinapp3 $toggleState.Winapp3
             $lblStatus.Text = "Could not save Winapp3 setting. The previous value was restored."
             return
@@ -27467,9 +27491,11 @@ if ($chkToggleWinapp3) { $chkToggleWinapp3.Add_Click({
 if ($chkSkipDownloads) { $chkSkipDownloads.Add_Click({
         $toggleState.SkipDownloads = -not $toggleState.SkipDownloads
         $currentSettings.SkipRuleDownloads = $toggleState.SkipDownloads
+        & $syncCleanerSettings
         if (-not (Save-WmtSettings -Settings $currentSettings)) {
             $toggleState.SkipDownloads = -not $toggleState.SkipDownloads
             $currentSettings.SkipRuleDownloads = $toggleState.SkipDownloads
+            & $syncCleanerSettings
             & $setCleanerToggle $chkSkipDownloads $toggleState.SkipDownloads
             $lblStatus.Text = "Could not save Skip Downloads. The previous value was restored."
             return
@@ -27481,9 +27507,11 @@ if ($chkSkipDownloads) { $chkSkipDownloads.Add_Click({
 if ($chkCacheOnly) { $chkCacheOnly.Add_Click({
         $toggleState.CacheOnly = -not $toggleState.CacheOnly
         $currentSettings.CacheOnly = $toggleState.CacheOnly
+        & $syncCleanerSettings
         if (-not (Save-WmtSettings -Settings $currentSettings)) {
             $toggleState.CacheOnly = -not $toggleState.CacheOnly
             $currentSettings.CacheOnly = $toggleState.CacheOnly
+            & $syncCleanerSettings
             & $setCleanerToggle $chkCacheOnly $toggleState.CacheOnly
             $lblStatus.Text = "Could not save Cache Only. The previous value was restored."
             return
